@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "2.6.1"
+__version__ = "2.7.0"
 
 _DEFAULT_CODEX_HOME = os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
 DEFAULT_SESSIONS_DIR = str(Path(_DEFAULT_CODEX_HOME) / "sessions")
@@ -1169,8 +1169,54 @@ def agent_message_text(content: object) -> tuple[str, bool]:
     return "\n".join(parts), encrypted
 
 
-def initial_session_message(path: Path, record: dict) -> dict | None:
-    """Return the first user request for a main session or NEW_TASK for a subagent."""
+def parent_spawn_prompt(path: Path | None, child_id: str) -> dict | None:
+    """Read a V1 spawn prompt from the parent event that names this child."""
+    if path is None:
+        return None
+    try:
+        with open_transcript_text(path) as stream:
+            for line_number, line in enumerate(stream, 1):
+                try:
+                    obj = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                payload = obj.get("payload") or {}
+                if not isinstance(payload, dict) or obj.get("type") != "event_msg":
+                    continue
+                if payload.get("type") != "item_completed":
+                    continue
+                item = payload.get("item") or {}
+                if not isinstance(item, dict) or item.get("type") != "collab_agent_tool_call":
+                    continue
+                if item.get("tool") != "spawn_agent":
+                    continue
+                receiver_ids = item.get("receiver_thread_ids") or []
+                if child_id not in {str(receiver_id) for receiver_id in receiver_ids}:
+                    continue
+                prompt = item.get("prompt")
+                if not isinstance(prompt, str) or not prompt:
+                    continue
+                return {
+                    "kind": "spawn_prompt_preview",
+                    "id": item.get("id") or f"line:{line_number}",
+                    "line": line_number,
+                    "timestamp": obj.get("timestamp"),
+                    "text": prompt,
+                    "encrypted": False,
+                    "source": "parent_collab_agent_tool_call",
+                    "content_scope": "persisted input preview; non-text inputs may be represented by markers",
+                }
+    except (OSError, EOFError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def initial_session_message(
+    path: Path,
+    record: dict,
+    parent_path: Path | None = None,
+) -> dict | None:
+    """Return the first user request or the first recorded subagent task."""
     agent_type = str(record.get("agent_type") or "")
     is_subagent = bool(record.get("parent_thread_id")) or agent_type not in ("", "user")
     if not is_subagent:
@@ -1188,6 +1234,7 @@ def initial_session_message(path: Path, record: dict) -> dict | None:
         }
 
     agent_path = str(record.get("agent_path") or "").strip()
+    encrypted_task = None
     try:
         with open_transcript_text(path) as stream:
             for line_number, line in enumerate(stream, 1):
@@ -1206,17 +1253,24 @@ def initial_session_message(path: Path, record: dict) -> dict | None:
                 text, encrypted = agent_message_text(payload.get("content"))
                 if "Message Type: NEW_TASK" not in text:
                     continue
-                return {
+                task = {
                     "kind": "new_task",
                     "id": payload.get("id") or f"line:{line_number}",
                     "line": line_number,
                     "timestamp": obj.get("timestamp"),
                     "text": text,
                     "encrypted": encrypted,
+                    "source": "child_agent_message",
                 }
+                if not encrypted:
+                    return task
+                encrypted_task = task
+                break
     except (OSError, EOFError, subprocess.SubprocessError):
-        return None
-    return None
+        pass
+    # V1 spawn persists the input preview in the parent's completed tool-call
+    # event; the child may not contain a NEW_TASK AgentMessage at all.
+    return parent_spawn_prompt(parent_path, str(record.get("id") or "")) or encrypted_task
 
 
 def completed_session_message(path: Path, record: dict) -> dict | None:
@@ -1337,9 +1391,9 @@ def overview_record_from_header(header: dict, index_entries: dict[str, dict[str,
     }
 
 
-def overview_entry(record: dict, depth: int) -> dict:
+def overview_entry(record: dict, depth: int, parent_path: Path | None = None) -> dict:
     path = record.get("path")
-    first = initial_session_message(path, record) if path else None
+    first = initial_session_message(path, record, parent_path) if path else None
     final = completed_session_message(path, record) if path else None
     is_subagent = bool(record.get("parent_thread_id")) or record.get("agent_type") not in ("", "user")
     return {
@@ -1407,7 +1461,8 @@ def collect_overview(
         else:
             record = build_index_only_record(selected_id, index_entries[selected_id])
         if record:
-            entries.append(overview_entry(record, depth))
+            parent_path = headers.get(record.get("parent_thread_id"), {}).get("path")
+            entries.append(overview_entry(record, depth, parent_path))
 
     return {
         "root_session_id": session_id,
@@ -1437,7 +1492,17 @@ def render_overview(report: dict) -> str:
         ])
         first = entry.get("first_message")
         if first:
-            lines.append(f"First message ({first['kind']}, line {first['line']}):")
+            source = first.get("source")
+            source_label = (
+                " from parent spawn prompt preview"
+                if source == "parent_collab_agent_tool_call"
+                else " from child agent message"
+                if source == "child_agent_message"
+                else ""
+            )
+            lines.append(
+                f"First message ({first['kind']}{source_label}, line {first['line']}):"
+            )
             lines.append(first["text"])
         else:
             lines.append("First message: unavailable in the local session log.")

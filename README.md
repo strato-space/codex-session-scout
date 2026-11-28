@@ -197,18 +197,25 @@ discoverable direct and nested subagents:
 
 For a main session, the first message is the first explicitly user-authored
 request. For a subagent, it is the first recorded `NEW_TASK` assignment, not an
-inherited request from the parent transcript. A completed session shows its
-recorded terminal answer. An incomplete (`running` or `stale`) session shows its
-status but no final answer; the command does not substitute an earlier answer
-or an intermediate assistant message.
+inherited request from the parent transcript. If the child log has no readable
+assignment (as with V1 `spawn_agent`), Scout matches the child's id to the
+parent's completed `CollabAgentToolCall.prompt` record. That field is a persisted
+input preview: for text-only tasks it contains the readable task text; images,
+audio, and other non-text input may be represented by markers. JSON output
+identifies this fallback as `spawn_prompt_preview` from
+`parent_collab_agent_tool_call`.
+
+A completed session shows its recorded terminal answer. An incomplete (`running`
+or `stale`) session shows its status but no final answer; the command does not
+substitute an earlier answer or an intermediate assistant message.
 
 Codex inter-agent logs can store the assignment as an `EncryptedContent` block.
-The overview preserves its readable header (such as message type and task path)
-and displays an explicit encrypted-payload-unavailable marker instead of
-printing ciphertext. This is not assumed to be plain Base64, and the command
-does not attempt decryption. The local Codex protocol treats this as a distinct
-encrypted-content variant; a decryption key/API is not available to Session
-Scout.
+If no linked parent spawn preview is available, the overview preserves the
+readable header (such as message type and task path) and displays an explicit
+encrypted-payload-unavailable marker instead of printing ciphertext. This is
+not assumed to be plain Base64, and the command does not attempt decryption.
+The local Codex protocol treats this as a distinct encrypted-content variant;
+a decryption key/API is not available to Session Scout.
 
 `running`, `completed`, and `stale` are derived from local log activity and a
 terminal `task_complete` event. They are not a direct check of process liveness.

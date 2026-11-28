@@ -1,7 +1,8 @@
-## Unreleased
+## 2026-11-29 v2.7.0
 
 ### FEATURE IMPLEMENTED
 - Added `overview SESSION_ID` to show a session's first user request or subagent `NEW_TASK`, its recorded final answer when completed, derived status, and discoverable nested subagents in one report.
+- Added a linked-parent fallback for V1 subagents: read the child's first task from the parent's persisted `CollabAgentToolCall.prompt` when the child log lacks a readable `NEW_TASK`. The value is identified as an input preview, not misrepresented as a complete multimodal dump.
 - Added the version-controlled `close-session` skill at `skills/close-session`, using the latest 2026-11-28 revision and preserving its audit notes and baseline.
 
 ### SAFETY

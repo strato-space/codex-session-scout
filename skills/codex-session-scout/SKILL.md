@@ -133,17 +133,24 @@ uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout overview 
 
 For the main session, `overview` selects the first explicitly user-authored
 request. For a subagent, it selects the first recorded `NEW_TASK` assignment,
-not an inherited parent request. It shows a final answer only when the session
-has a recorded terminal `task_complete`; otherwise it reports derived status
-without treating an earlier or intermediate assistant message as the final.
-Subagent membership is reconstructed from local `thread_spawn.parent_thread_id`
-metadata and includes discoverable descendants.
+not an inherited parent request. If the child log has no readable assignment,
+it matches the child thread id to the parent's completed
+`CollabAgentToolCall.prompt` record. This is a persisted input preview, exact
+for text-only tasks; non-text input may appear as markers. JSON output marks
+this source as `parent_collab_agent_tool_call` and the kind as
+`spawn_prompt_preview`. Subagent membership is reconstructed from local
+`thread_spawn.parent_thread_id` metadata and includes discoverable descendants.
+
+It shows a final answer only when the session has a recorded terminal
+`task_complete`; otherwise it reports derived status without treating an
+earlier or intermediate assistant message as the final.
 
 Native Codex `EncryptedContent` blocks are opaque encrypted payloads, not
-assumed-to-be-plain-Base64 text. Preserve any readable message header and show
-an unavailable marker for the payload; do not attempt to decrypt or print the
-ciphertext. The status labels are inferred from local log time and terminal
-events, not a direct process-liveness check.
+assumed-to-be-plain-Base64 text. If no linked parent spawn preview exists,
+preserve any readable message header and show an unavailable marker for the
+payload; do not attempt to decrypt or print the ciphertext. The status labels
+are inferred from local log time and terminal events, not a direct
+process-liveness check.
 
 The first command lists chronological user-authored messages without tool output;
 select one or more exact IDs (repeat `--message`) to include available final

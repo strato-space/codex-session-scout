@@ -183,6 +183,17 @@ class SessionOverviewTests(unittest.TestCase):
                 {'type': 'encrypted_content', 'encrypted_content': encrypted},
             ]}}
 
+    @staticmethod
+    def parent_spawn(recipient_id, prompt='plain V1 task text'):
+        return event('item_completed', turn_id='parent-turn', item={
+            'type': 'collab_agent_tool_call',
+            'id': 'spawn-call',
+            'tool': 'spawn_agent',
+            'status': 'completed',
+            'receiver_thread_ids': [recipient_id],
+            'prompt': prompt,
+        })
+
     def test_main_first_user_message_and_child_task_assignment(self):
         with tempfile.TemporaryDirectory() as directory:
             main_path = self.write_session(directory, 'main.jsonl', 'main', events=[
@@ -224,6 +235,64 @@ class SessionOverviewTests(unittest.TestCase):
             self.assertEqual(completed['text'], 'recorded final answer')
             self.assertIsNone(running)
 
+    def test_v1_subagent_task_falls_back_to_parent_spawn_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent_path = self.write_session(directory, 'main.jsonl', 'main', events=[
+                self.parent_spawn('child-1', 'first line\nsecond line'),
+            ])
+            child_path = self.write_session(directory, 'child.jsonl', 'child-1', parent='main',
+                agent_path='/root/child', events=[])
+
+            task = scout.initial_session_message(child_path, {
+                'id': 'child-1',
+                'agent_type': 'executor',
+                'agent_path': '/root/child',
+                'parent_thread_id': 'main',
+            }, parent_path)
+
+            self.assertEqual(task['kind'], 'spawn_prompt_preview')
+            self.assertEqual(task['source'], 'parent_collab_agent_tool_call')
+            self.assertEqual(task['text'], 'first line\nsecond line')
+            self.assertIn('preview', task['content_scope'])
+
+    def test_parent_spawn_prompt_replaces_opaque_child_assignment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent_path = self.write_session(directory, 'main.jsonl', 'main', events=[
+                self.parent_spawn('child-1', 'readable sender-side task'),
+            ])
+            child_path = self.write_session(directory, 'child.jsonl', 'child-1', parent='main',
+                agent_path='/root/child', events=[self.assignment('/root/child')])
+
+            task = scout.initial_session_message(child_path, {
+                'id': 'child-1',
+                'agent_type': 'executor',
+                'agent_path': '/root/child',
+                'parent_thread_id': 'main',
+            }, parent_path)
+
+            self.assertEqual(task['kind'], 'spawn_prompt_preview')
+            self.assertEqual(task['text'], 'readable sender-side task')
+            self.assertNotIn('gAAAA', task['text'])
+
+    def test_parent_spawn_prompt_requires_matching_spawn_and_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent_path = self.write_session(directory, 'main.jsonl', 'main', events=[
+                event('item_completed', turn_id='t', item={
+                    'type': 'collab_agent_tool_call', 'tool': 'send_message',
+                    'receiver_thread_ids': ['child-1'], 'prompt': 'not a spawn task',
+                }),
+                self.parent_spawn('another-child', 'wrong recipient'),
+            ])
+            child_path = self.write_session(directory, 'child.jsonl', 'child-1', parent='main',
+                agent_path='/root/child', events=[])
+
+            task = scout.initial_session_message(child_path, {
+                'id': 'child-1', 'agent_type': 'executor', 'agent_path': '/root/child',
+                'parent_thread_id': 'main',
+            }, parent_path)
+
+            self.assertIsNone(task)
+
     def test_encryption_is_detected_from_protocol_shape_not_base64_looking_text(self):
         text, encrypted = scout.agent_message_text([
             {'type': 'input_text', 'text': 'gAAAA-this-is-ordinary-visible-text'},
@@ -242,13 +311,12 @@ class SessionOverviewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.write_session(directory, 'main.jsonl', 'main', events=[
                 user('u-main', 'turn-main', 'main request'),
+                self.parent_spawn('child', 'task from parent spawn record'),
                 final('turn-main', 'main final'),
                 event('task_complete', turn_id='turn-main'),
             ])
             self.write_session(directory, 'child.jsonl', 'child', parent='main',
-                agent_path='/root/child', agent_role='architect', events=[
-                    self.assignment('/root/child'),
-                ])
+                agent_path='/root/child', agent_role='architect', events=[])
             self.write_session(directory, 'grandchild.jsonl', 'grandchild', parent='child',
                 agent_path='/root/child/tester', agent_role='test-engineer', events=[
                     self.assignment('/root/child/tester'),
@@ -275,10 +343,13 @@ class SessionOverviewTests(unittest.TestCase):
             self.assertEqual(report['sessions'][0]['final_message']['text'], 'main final')
             self.assertEqual(report['sessions'][1]['status'], 'running')
             self.assertIsNone(report['sessions'][1]['final_message'])
+            self.assertEqual(report['sessions'][1]['first_message']['kind'], 'spawn_prompt_preview')
+            self.assertEqual(report['sessions'][1]['first_message']['text'], 'task from parent spawn record')
             self.assertEqual(report['sessions'][2]['status'], 'completed')
             self.assertEqual(report['sessions'][2]['final_message']['text'], 'grandchild final')
             rendered = scout.render_overview(report)
             self.assertIn('Status (derived): running', rendered)
+            self.assertIn('First message (spawn_prompt_preview from parent spawn prompt preview, line ', rendered)
             self.assertIn('Final message: not shown; no completed final is recorded (status: running).', rendered)
             self.assertNotIn('gAAAA-encrypted-token', rendered)
 
