@@ -1186,7 +1186,7 @@ def parent_spawn_prompt(path: Path | None, child_id: str) -> dict | None:
                 if payload.get("type") != "item_completed":
                     continue
                 item = payload.get("item") or {}
-                if not isinstance(item, dict) or item.get("type") != "collab_agent_tool_call":
+                if not isinstance(item, dict) or item.get("type") != "CollabAgentToolCall":
                     continue
                 if item.get("tool") != "spawn_agent":
                     continue

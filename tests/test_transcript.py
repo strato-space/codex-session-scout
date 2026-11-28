@@ -186,7 +186,7 @@ class SessionOverviewTests(unittest.TestCase):
     @staticmethod
     def parent_spawn(recipient_id, prompt='plain V1 task text'):
         return event('item_completed', turn_id='parent-turn', item={
-            'type': 'collab_agent_tool_call',
+            'type': 'CollabAgentToolCall',
             'id': 'spawn-call',
             'tool': 'spawn_agent',
             'status': 'completed',
@@ -278,7 +278,7 @@ class SessionOverviewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             parent_path = self.write_session(directory, 'main.jsonl', 'main', events=[
                 event('item_completed', turn_id='t', item={
-                    'type': 'collab_agent_tool_call', 'tool': 'send_message',
+                    'type': 'CollabAgentToolCall', 'tool': 'send_message',
                     'receiver_thread_ids': ['child-1'], 'prompt': 'not a spawn task',
                 }),
                 self.parent_spawn('another-child', 'wrong recipient'),
