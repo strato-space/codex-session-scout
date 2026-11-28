@@ -1,4 +1,4 @@
 interface:
   display_name: "Codex Session Scout"
-  short_description: "Inspect sessions, transcripts, context, and hook failures"
-  default_prompt: "Use $codex-session-scout to find sessions by title, id, agent, cwd, or repo; inspect complete extracted request/reply text without truncation; or diagnose hook failures."
+  short_description: "Inspect sessions, subagent trees, transcripts, and hook failures"
+  default_prompt: "Use $codex-session-scout to find sessions by title, id, agent, cwd, or repo; inspect first/final messages for a session and its subagents; review complete extracted request/reply text; or diagnose hook failures."

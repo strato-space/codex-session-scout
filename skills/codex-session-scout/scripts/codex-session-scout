@@ -239,6 +239,20 @@ def extract_agent_nickname(meta: dict) -> str:
     return str(spawn.get("agent_nickname") or "").strip()
 
 
+def extract_agent_path(meta: dict) -> str:
+    agent_path = str(meta.get("agent_path") or "").strip()
+    if agent_path:
+        return agent_path
+    spawn = source_subagent_spawn(meta.get("source"))
+    return str(spawn.get("agent_path") or "").strip()
+
+
+def extract_parent_thread_id(meta: dict) -> str:
+    spawn = source_subagent_spawn(meta.get("source"))
+    parent_thread_id = str(spawn.get("parent_thread_id") or meta.get("parent_thread_id") or "").strip()
+    return parent_thread_id
+
+
 def format_age(ts: datetime, now: datetime) -> str:
     seconds = max(0, int((now - ts).total_seconds()))
     if seconds < 60:
@@ -374,6 +388,8 @@ def session_info(
     repo = ""
     agent_type = ""
     agent_nickname = ""
+    agent_path = ""
+    parent_thread_id = ""
     try:
         with open_session_text(path) as f:
             for line_number, line in enumerate(f, start=1):
@@ -402,6 +418,10 @@ def session_info(
                         agent_type = extract_agent_type(payload)
                     if not agent_nickname:
                         agent_nickname = extract_agent_nickname(payload)
+                    if not agent_path:
+                        agent_path = extract_agent_path(payload)
+                    if not parent_thread_id:
+                        parent_thread_id = extract_parent_thread_id(payload)
                 elif obj.get("type") == "event_msg":
                     if payload.get("type") == "user_message" and not preview:
                         preview = extract_title_from_message(payload.get("message") or "")
@@ -439,6 +459,8 @@ def session_info(
         "repo": repo,
         "agent_type": agent_type,
         "agent_nickname": agent_nickname,
+        "agent_path": agent_path,
+        "parent_thread_id": parent_thread_id,
         "source": source_name,
         "path": path,
         "started_at": started_at,
@@ -1125,6 +1147,330 @@ def compact_transcript(records: list[dict]) -> str:
     return "\n\n".join(blocks)
 
 
+def agent_message_text(content: object) -> tuple[str, bool]:
+    """Extract readable agent-message text and replace opaque encrypted blocks with a marker."""
+    if isinstance(content, str):
+        return content, False
+    if not isinstance(content, list):
+        return "", False
+    parts = []
+    encrypted = False
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        block_type = str(block.get("type") or "")
+        if block_type == "encrypted_content" or "encrypted_content" in block:
+            encrypted = True
+            parts.append("[encrypted payload unavailable; Codex stores this as EncryptedContent]")
+        elif isinstance(block.get("text"), str):
+            parts.append(block["text"])
+        elif block_type:
+            parts.append(f"[non-text content omitted: {block_type}]")
+    return "\n".join(parts), encrypted
+
+
+def initial_session_message(path: Path, record: dict) -> dict | None:
+    """Return the first user request for a main session or NEW_TASK for a subagent."""
+    agent_type = str(record.get("agent_type") or "")
+    is_subagent = bool(record.get("parent_thread_id")) or agent_type not in ("", "user")
+    if not is_subagent:
+        user_messages, _ = transcript(path)
+        if not user_messages:
+            return None
+        first = user_messages[0]
+        return {
+            "kind": "user_request",
+            "id": first["id"],
+            "line": first["line"],
+            "timestamp": first["timestamp"],
+            "text": first["text"] or "[No extracted text; attachment may be present.]",
+            "encrypted": False,
+        }
+
+    agent_path = str(record.get("agent_path") or "").strip()
+    try:
+        with open_transcript_text(path) as stream:
+            for line_number, line in enumerate(stream, 1):
+                try:
+                    obj = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                payload = obj.get("payload") or {}
+                if not isinstance(payload, dict):
+                    continue
+                if not (obj.get("type") == "response_item" and payload.get("type") == "agent_message"):
+                    continue
+                recipient = str(payload.get("recipient") or "").strip()
+                if agent_path and recipient and recipient != agent_path:
+                    continue
+                text, encrypted = agent_message_text(payload.get("content"))
+                if "Message Type: NEW_TASK" not in text:
+                    continue
+                return {
+                    "kind": "new_task",
+                    "id": payload.get("id") or f"line:{line_number}",
+                    "line": line_number,
+                    "timestamp": obj.get("timestamp"),
+                    "text": text,
+                    "encrypted": encrypted,
+                }
+    except (OSError, EOFError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def completed_session_message(path: Path, record: dict) -> dict | None:
+    """Return a final answer only when the session's terminal event proves completion."""
+    if not record.get("completed"):
+        return None
+    finals: dict[str, list[dict]] = {}
+    completions = []
+    try:
+        with open_transcript_text(path) as stream:
+            for line_number, line in enumerate(stream, 1):
+                try:
+                    obj = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                payload = obj.get("payload") or {}
+                if not isinstance(payload, dict):
+                    continue
+                metadata = payload.get("internal_chat_message_metadata_passthrough") or {}
+                turn = payload.get("turn_id") or (
+                    metadata.get("turn_id") if isinstance(metadata, dict) else None
+                )
+                if (obj.get("type") == "response_item" and payload.get("type") == "message"
+                        and payload.get("role") == "assistant" and payload.get("phase") == "final_answer"):
+                    finals.setdefault(str(turn or ""), []).append({
+                        "kind": "final_answer",
+                        "id": payload.get("id") or f"line:{line_number}",
+                        "line": line_number,
+                        "timestamp": obj.get("timestamp"),
+                        "text": content_text(payload.get("content")),
+                    })
+                elif obj.get("type") == "event_msg" and payload.get("type") == "task_complete":
+                    completions.append({
+                        "turn_id": str(turn or ""),
+                        "id": f"line:{line_number}",
+                        "line": line_number,
+                        "timestamp": obj.get("timestamp"),
+                        "text": str(payload.get("last_agent_message") or ""),
+                    })
+    except (OSError, EOFError, subprocess.SubprocessError):
+        return None
+    if not completions:
+        return None
+    completion = completions[-1]
+    if completion["text"]:
+        return {key: completion[key] for key in ("id", "line", "timestamp", "text")} | {
+            "kind": "task_complete"
+        }
+    candidates = finals.get(completion["turn_id"], []) if completion["turn_id"] else []
+    return candidates[-1] if candidates and candidates[-1]["text"] else None
+
+
+def read_session_header(path: Path, source_name: str) -> dict:
+    """Read only the first session metadata record needed to build a parent/child index."""
+    header = {
+        "id": extract_id_from_filename(path.name),
+        "path": path,
+        "source": source_name,
+        "parent_thread_id": "",
+        "agent_type": "",
+        "agent_nickname": "",
+        "agent_path": "",
+        "started_at": None,
+        "cwd": "",
+        "repo": "",
+    }
+    try:
+        with open_transcript_text(path) as stream:
+            for line_number, line in enumerate(stream, 1):
+                if line_number > SESSION_INFO_SCAN_LIMIT:
+                    break
+                try:
+                    obj = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if obj.get("type") != "session_meta":
+                    continue
+                payload = obj.get("payload") or {}
+                if not isinstance(payload, dict):
+                    continue
+                header["id"] = str(payload.get("id") or payload.get("session_id") or header["id"])
+                header["parent_thread_id"] = extract_parent_thread_id(payload)
+                header["agent_type"] = extract_agent_type(payload)
+                header["agent_nickname"] = extract_agent_nickname(payload)
+                header["agent_path"] = extract_agent_path(payload)
+                header["started_at"] = parse_iso(payload.get("timestamp") or obj.get("timestamp") or "")
+                header["cwd"] = find_path_hint(payload)
+                header["repo"] = derive_repo_hint(header["cwd"], payload.get("git"))
+                break
+    except (OSError, EOFError, subprocess.SubprocessError):
+        pass
+    return header
+
+
+def overview_record_from_header(header: dict, index_entries: dict[str, dict[str, str]]) -> dict:
+    path = header["path"]
+    index_entry = index_entries.get(header["id"], {})
+    path_stat = path.stat()
+    last_activity_at = datetime.fromtimestamp(path_stat.st_mtime, tz=timezone.utc)
+    index_updated_at = parse_iso(index_entry.get("updated_at") or "") if index_entry else None
+    if path_stat.st_size == 0 and index_updated_at is not None:
+        last_activity_at = index_updated_at
+    started_at = header.get("started_at") or index_updated_at or last_activity_at
+    _, completed = tail_session_event(path)
+    agent_path = header.get("agent_path") or ""
+    return {
+        **header,
+        "title": str(index_entry.get("thread_name") or agent_path or "(untitled session)"),
+        "thread_name": str(index_entry.get("thread_name") or ""),
+        "preview": "",
+        "started_at": started_at,
+        "last_activity_at": last_activity_at,
+        "completed": completed,
+        "status": "stale",
+        "age": "",
+        "live_age": "",
+        "recovery_kind": "zero_byte" if path_stat.st_size == 0 else "",
+    }
+
+
+def overview_entry(record: dict, depth: int) -> dict:
+    path = record.get("path")
+    first = initial_session_message(path, record) if path else None
+    final = completed_session_message(path, record) if path else None
+    is_subagent = bool(record.get("parent_thread_id")) or record.get("agent_type") not in ("", "user")
+    return {
+        "id": record["id"],
+        "title": record.get("title") or "(untitled session)",
+        "kind": "subagent" if is_subagent else "main",
+        "agent_type": record.get("agent_type") or "",
+        "agent_nickname": record.get("agent_nickname") or "",
+        "agent_path": record.get("agent_path") or "",
+        "parent_thread_id": record.get("parent_thread_id") or "",
+        "depth": depth,
+        "status": record.get("status") or "stale",
+        "status_basis": "derived from local activity time and a terminal task_complete event; not process liveness",
+        "first_message": first,
+        "final_message": final,
+    }
+
+
+def collect_overview(
+    session_id: str,
+    source: str,
+    now: datetime,
+    running_window_seconds: int,
+) -> dict | None:
+    """Collect one session and all discoverable descendant subagents."""
+    source_roots = build_source_roots(source)
+    index_entries = load_session_index_entries(source_roots)
+    headers = {}
+    seen_ids = set()
+    for source_name, path in iter_session_paths(source_roots):
+        header = read_session_header(path, source_name)
+        if header.get("id") and header["id"] in seen_ids:
+            continue
+        if header.get("id"):
+            seen_ids.add(header["id"])
+            headers[header["id"]] = header
+    if session_id not in headers and session_id not in index_entries:
+        return None
+    children: dict[str, list[dict]] = {}
+    for header in headers.values():
+        parent_id = header.get("parent_thread_id")
+        if parent_id:
+            children.setdefault(parent_id, []).append(header)
+    for child_records in children.values():
+        child_records.sort(key=lambda record: (record.get("started_at") or datetime.min.replace(tzinfo=timezone.utc), record["id"]))
+
+    ordered = [(session_id, 0)]
+    visited = {session_id}
+    position = 0
+    while position < len(ordered):
+        parent_id, depth = ordered[position]
+        position += 1
+        for child in children.get(parent_id, []):
+            child_id = child.get("id")
+            if child_id and child_id not in visited:
+                visited.add(child_id)
+                ordered.append((child_id, depth + 1))
+
+    entries = []
+    for selected_id, depth in ordered:
+        header = headers.get(selected_id)
+        if header:
+            record = overview_record_from_header(header, index_entries)
+            record["status"] = session_status(record, now, running_window_seconds)
+        else:
+            record = build_index_only_record(selected_id, index_entries[selected_id])
+        if record:
+            entries.append(overview_entry(record, depth))
+
+    return {
+        "root_session_id": session_id,
+        "status_note": "running/completed/stale are derived local-log labels, not direct process-liveness checks",
+        "sessions": entries,
+    }
+
+
+def render_overview(report: dict) -> str:
+    lines = [
+        f"Session tree rooted at {report['root_session_id']}",
+        report["status_note"],
+    ]
+    for entry in report["sessions"]:
+        if entry["kind"] == "main":
+            label = "Main session"
+        else:
+            label = f"Subagent depth {entry['depth']}"
+        role = entry["agent_type"] or "unknown role"
+        nickname = f" / {entry['agent_nickname']}" if entry["agent_nickname"] else ""
+        lines.extend([
+            "",
+            f"=== {label}: {entry['title']} ===",
+            f"ID: {entry['id']}",
+            f"Agent: {role}{nickname}",
+            f"Status (derived): {entry['status']}",
+        ])
+        first = entry.get("first_message")
+        if first:
+            lines.append(f"First message ({first['kind']}, line {first['line']}):")
+            lines.append(first["text"])
+        else:
+            lines.append("First message: unavailable in the local session log.")
+        final = entry.get("final_message")
+        if final:
+            lines.append(f"Final message ({final['kind']}, line {final['line']}):")
+            lines.append(final["text"])
+        else:
+            lines.append(f"Final message: not shown; no completed final is recorded (status: {entry['status']}).")
+    return "\n".join(lines)
+
+
+def run_overview(args: argparse.Namespace) -> int:
+    try:
+        report = collect_overview(
+            args.session_id,
+            args.source,
+            datetime.now(timezone.utc),
+            args.running_window,
+        )
+    except (OSError, EOFError, subprocess.SubprocessError) as exc:
+        print(f"Failed to read session overview: {exc}", file=sys.stderr)
+        return 1
+    if report is None:
+        print(f"Session id not found: {args.session_id}", file=sys.stderr)
+        return 1
+    if args.format == "json":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(render_overview(report))
+    return 0
+
+
 def run_transcript(args: argparse.Namespace) -> int:
     path = find_session_by_id(args.source, args.session_id)
     if not path:
@@ -1792,6 +2138,22 @@ def build_parser() -> argparse.ArgumentParser:
                                    help="Select a message ID; repeat to select multiple messages.")
     transcript_parser.add_argument("--format", choices=("jsonl", "json", "compact"), default="jsonl")
     transcript_parser.set_defaults(func=run_transcript)
+
+    overview_parser = subparsers.add_parser(
+        "overview",
+        help="Show first/final messages and derived status for a session and its subagent tree.",
+    )
+    overview_parser.add_argument("session_id", help="Root session id to summarize.")
+    overview_parser.add_argument(
+        "--source", choices=SOURCE_CHOICES, default="all",
+        help="Read only live sessions or include archived sessions as well.",
+    )
+    overview_parser.add_argument(
+        "--running-window", type=parse_duration, default=parse_duration("5m"), metavar="DURATION",
+        help="Duration used to classify incomplete sessions as running. Default: 5m.",
+    )
+    overview_parser.add_argument("--format", choices=("text", "json"), default="text")
+    overview_parser.set_defaults(func=run_overview)
 
     follow_parser = subparsers.add_parser(
         "follow",

@@ -1,7 +1,11 @@
 ## Unreleased
 
 ### FEATURE IMPLEMENTED
+- Added `overview SESSION_ID` to show a session's first user request or subagent `NEW_TASK`, its recorded final answer when completed, derived status, and discoverable nested subagents in one report.
 - Added the version-controlled `close-session` skill at `skills/close-session`, using the latest 2026-11-28 revision and preserving its audit notes and baseline.
+
+### SAFETY
+- Encrypted inter-agent `EncryptedContent` is rendered as unavailable rather than raw ciphertext; no Base64-decoding or decryption is attempted. The overview labels status as inferred from local logs, not process liveness.
 
 ### FIXED
 - Renamed the close-session audit baseline from `skills/close-session/baseline/SKILL.md` to `skills/close-session/baseline.md` so Codex and Hermes do not discover it as a duplicate skill.

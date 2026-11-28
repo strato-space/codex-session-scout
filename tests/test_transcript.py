@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 from pathlib import Path
 
@@ -154,6 +155,132 @@ class TranscriptTests(unittest.TestCase):
     def test_multiple_finals_are_ambiguous(self):
         records, _ = self.run_events([user('u', 't', 'hello'), final('t', 'a'), final('t', 'b')])
         self.assertEqual(records[0]['association'], 'ambiguous_shared_turn')
+
+
+class SessionOverviewTests(unittest.TestCase):
+    def write_session(self, directory, filename, session_id, *, parent=None, agent_path=None,
+                      agent_role=None, events=()):
+        path = Path(directory) / filename
+        meta = {'id': session_id, 'timestamp': '2026-01-01T00:00:00Z',
+                'thread_source': 'subagent' if parent else 'user'}
+        if parent:
+            meta['source'] = {'subagent': {'thread_spawn': {
+                'parent_thread_id': parent, 'agent_path': agent_path or '/root/child',
+                'agent_role': agent_role or 'executor'}}}
+            meta['agent_path'] = agent_path or '/root/child'
+            meta['agent_role'] = agent_role or 'executor'
+        values = [{'type': 'session_meta', 'payload': meta}, *events]
+        path.write_text(''.join(json.dumps(value) + '\n' for value in values))
+        return path
+
+    @staticmethod
+    def assignment(recipient, message='Message Type: NEW_TASK\nTask name: /root/child\nPayload:\n',
+                   encrypted='gAAAA-encrypted-token'):
+        return {'type': 'response_item', 'payload': {
+            'type': 'agent_message', 'id': 'assignment-id', 'author': '/root',
+            'recipient': recipient, 'content': [
+                {'type': 'input_text', 'text': message},
+                {'type': 'encrypted_content', 'encrypted_content': encrypted},
+            ]}}
+
+    def test_main_first_user_message_and_child_task_assignment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            main_path = self.write_session(directory, 'main.jsonl', 'main', events=[
+                user('u-first', 'turn-1', 'initial request'),
+                user('u-later', 'turn-2', 'later request'),
+            ])
+            child_path = self.write_session(directory, 'child.jsonl', 'child', parent='main',
+                agent_path='/root/child', agent_role='code-reviewer', events=[
+                    user('inherited-user', 'turn-0', 'inherited parent prompt'),
+                    self.assignment('/root/child'),
+                ])
+
+            main_first = scout.initial_session_message(main_path, {
+                'agent_type': 'user', 'agent_path': '', 'parent_thread_id': '',
+            })
+            child_first = scout.initial_session_message(child_path, {
+                'agent_type': 'code-reviewer', 'agent_path': '/root/child',
+                'parent_thread_id': 'main',
+            })
+
+            self.assertEqual(main_first['text'], 'initial request')
+            self.assertEqual(main_first['kind'], 'user_request')
+            self.assertEqual(child_first['kind'], 'new_task')
+            self.assertTrue(child_first['encrypted'])
+            self.assertIn('Message Type: NEW_TASK', child_first['text'])
+            self.assertIn('[encrypted payload unavailable', child_first['text'])
+            self.assertNotIn('gAAAA', child_first['text'])
+            self.assertNotIn('inherited parent prompt', child_first['text'])
+
+    def test_final_message_requires_completed_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_session(directory, 'done.jsonl', 'done', events=[
+                final('turn-1', 'recorded final answer'),
+                event('task_complete', turn_id='turn-1'),
+            ])
+            completed = scout.completed_session_message(path, {'completed': True})
+            running = scout.completed_session_message(path, {'completed': False})
+
+            self.assertEqual(completed['text'], 'recorded final answer')
+            self.assertIsNone(running)
+
+    def test_encryption_is_detected_from_protocol_shape_not_base64_looking_text(self):
+        text, encrypted = scout.agent_message_text([
+            {'type': 'input_text', 'text': 'gAAAA-this-is-ordinary-visible-text'},
+        ])
+        self.assertEqual(text, 'gAAAA-this-is-ordinary-visible-text')
+        self.assertFalse(encrypted)
+
+        text, encrypted = scout.agent_message_text([
+            {'type': 'encrypted_content', 'encrypted_content': 'opaque-token'},
+        ])
+        self.assertTrue(encrypted)
+        self.assertIn('[encrypted payload unavailable', text)
+        self.assertNotIn('opaque-token', text)
+
+    def test_overview_includes_descendants_once_and_hides_unfinished_finals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_session(directory, 'main.jsonl', 'main', events=[
+                user('u-main', 'turn-main', 'main request'),
+                final('turn-main', 'main final'),
+                event('task_complete', turn_id='turn-main'),
+            ])
+            self.write_session(directory, 'child.jsonl', 'child', parent='main',
+                agent_path='/root/child', agent_role='architect', events=[
+                    self.assignment('/root/child'),
+                ])
+            self.write_session(directory, 'grandchild.jsonl', 'grandchild', parent='child',
+                agent_path='/root/child/tester', agent_role='test-engineer', events=[
+                    self.assignment('/root/child/tester'),
+                    final('turn-grandchild', 'grandchild final'),
+                    event('task_complete', turn_id='turn-grandchild'),
+                ])
+            self.write_session(directory, 'unrelated.jsonl', 'unrelated', parent='elsewhere',
+                agent_path='/root/other', events=[self.assignment('/root/other')])
+
+            args = scout.build_parser().parse_args([
+                'overview', 'main', '--source', 'all', '--format', 'json',
+            ])
+            with unittest.mock.patch.object(scout, 'build_source_roots',
+                                            return_value=[('live', Path(directory))]):
+                with unittest.mock.patch.object(scout, 'load_session_index_entries', return_value={}):
+                    report = scout.collect_overview(
+                        args.session_id, args.source, datetime.now(timezone.utc),
+                        scout.parse_duration('5m'),
+                    )
+
+            self.assertEqual([item['id'] for item in report['sessions']],
+                             ['main', 'child', 'grandchild'])
+            self.assertEqual(report['sessions'][0]['status'], 'completed')
+            self.assertEqual(report['sessions'][0]['final_message']['text'], 'main final')
+            self.assertEqual(report['sessions'][1]['status'], 'running')
+            self.assertIsNone(report['sessions'][1]['final_message'])
+            self.assertEqual(report['sessions'][2]['status'], 'completed')
+            self.assertEqual(report['sessions'][2]['final_message']['text'], 'grandchild final')
+            rendered = scout.render_overview(report)
+            self.assertIn('Status (derived): running', rendered)
+            self.assertIn('Final message: not shown; no completed final is recorded (status: running).', rendered)
+            self.assertNotIn('gAAAA-encrypted-token', rendered)
 
 
 if __name__ == '__main__':

@@ -184,6 +184,36 @@ display truncation, labels ambiguous answers as candidates, and keeps missing or
 interrupted status in the agent marker. Non-text content such as images is not
 extracted. JSON and JSONL formats keep their existing behavior.
 
+## Session and subagent overview
+
+Use `overview` to show the initial request/task, the final answer when the
+session is recorded as completed, and the derived status for a session plus all
+discoverable direct and nested subagents:
+
+```bash
+./codex-session-scout overview SESSION_ID
+./codex-session-scout overview SESSION_ID --format json
+```
+
+For a main session, the first message is the first explicitly user-authored
+request. For a subagent, it is the first recorded `NEW_TASK` assignment, not an
+inherited request from the parent transcript. A completed session shows its
+recorded terminal answer. An incomplete (`running` or `stale`) session shows its
+status but no final answer; the command does not substitute an earlier answer
+or an intermediate assistant message.
+
+Codex inter-agent logs can store the assignment as an `EncryptedContent` block.
+The overview preserves its readable header (such as message type and task path)
+and displays an explicit encrypted-payload-unavailable marker instead of
+printing ciphertext. This is not assumed to be plain Base64, and the command
+does not attempt decryption. The local Codex protocol treats this as a distinct
+encrypted-content variant; a decryption key/API is not available to Session
+Scout.
+
+`running`, `completed`, and `stale` are derived from local log activity and a
+terminal `task_complete` event. They are not a direct check of process liveness.
+JSON output includes `status_basis` for every session to retain that distinction.
+
 ## Skills
 
 This repository includes two installable Codex skills:

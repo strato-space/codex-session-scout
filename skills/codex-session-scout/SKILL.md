@@ -12,6 +12,7 @@ Typical uses:
 - find the sessions that are active right now
 - locate a session by partial title, session id, cwd, or repo context
 - inspect the derived `running`, `completed`, or `stale` status, with default `agent_type` visibility
+- show the initial request/task, completed final answer, and status for a session with its subagent tree
 - fetch a session and inspect the latest messages or raw events
 - review user requests and recorded final replies in chronological order, preserving all extracted text without display truncation
 - investigate generic `Hook failed` messages using local session, OMX, Codex app-log, and optional tmux evidence
@@ -102,8 +103,9 @@ uncertainty instead of guessing a failing event or command.
 2. Add `--query` or `--regex` for title/id lookups, and `--cwd` / `--cwd-regex` / `--repo` for workdir-aware filtering when the list is noisy.
 3. Add `--fulltext` or `--fulltext-regex` when you need to search session content, not just title/id metadata.
 4. Use `transcript <session-id> --format compact` to review the user's requests and the final replies recorded for them. Use `fetch <session-id>` to inspect raw events and tool results when the user asks what actions the session attempted or performed.
-5. Use `diagnose <session-id>` for hook failures; capture a tmux pane only with an explicit pane id.
-6. For a status question, summarize relevant recent events. When the user asks to review requests and replies, return the compact transcript with its complete extracted text; do not shorten or truncate it to save space. A recorded final reply alone does not prove that the request was fulfilled or an action executed.
+5. Use `overview <session-id>` for the initial request/task, completed final answer, and descendant subagent statuses in one report.
+6. Use `diagnose <session-id>` for hook failures; capture a tmux pane only with an explicit pane id.
+7. For a status question, summarize relevant recent events. When the user asks to review requests and replies, return the compact transcript with its complete extracted text; do not shorten or truncate it to save space. A recorded final reply alone does not prove that the request was fulfilled or an action executed.
 
 ## Notes
 
@@ -120,6 +122,28 @@ uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout transcrip
 uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --message MESSAGE_ID --format json
 uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --format compact
 ```
+
+Use `overview` when the user wants the first/final pair for a main session and
+its direct or nested subagents in one result:
+
+```bash
+uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout overview SESSION_ID
+uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout overview SESSION_ID --format json
+```
+
+For the main session, `overview` selects the first explicitly user-authored
+request. For a subagent, it selects the first recorded `NEW_TASK` assignment,
+not an inherited parent request. It shows a final answer only when the session
+has a recorded terminal `task_complete`; otherwise it reports derived status
+without treating an earlier or intermediate assistant message as the final.
+Subagent membership is reconstructed from local `thread_spawn.parent_thread_id`
+metadata and includes discoverable descendants.
+
+Native Codex `EncryptedContent` blocks are opaque encrypted payloads, not
+assumed-to-be-plain-Base64 text. Preserve any readable message header and show
+an unavailable marker for the payload; do not attempt to decrypt or print the
+ciphertext. The status labels are inferred from local log time and terminal
+events, not a direct process-liveness check.
 
 The first command lists chronological user-authored messages without tool output;
 select one or more exact IDs (repeat `--message`) to include available final
