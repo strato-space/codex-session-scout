@@ -152,7 +152,7 @@ class ConversationTests(unittest.TestCase):
             self.assertEqual(child_results[0]['ownership'], 'verified')
             self.assertEqual(child_results[0]['completion'], 'recorded_complete')
             self.assertEqual(child_results[0]['delivery'], 'unknown')
-            self.assertEqual(len(child_results[0]['source_refs']), 2)
+            self.assertEqual(len(child_results[0]['source_refs']), 1)
 
     def test_only_task_complete_supported_final_is_reported_as_child_result(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -168,8 +168,11 @@ class ConversationTests(unittest.TestCase):
             results = [m for m in report['messages'] if m['record_kind'] == 'child_result']
             self.assertEqual(len(results), 1)
             self.assertEqual(results[0]['text'], 'Actual final.')
-            self.assertEqual([ref['event_id'] for ref in results[0]['source_refs']], ['line:6', 'actual-final'])
-            self.assertTrue(any('task_complete did not confirm' in warning for warning in report['warnings']))
+            self.assertEqual([ref['event_id'] for ref in results[0]['source_refs']], ['line:6'])
+            self.assertTrue(any('not confirmed by task_complete' in warning for warning in report['warnings']))
+            earlier = next(m for m in report['messages'] if m['id'] == 'intermediate-final')
+            self.assertEqual(earlier['record_kind'], 'message')
+            self.assertEqual(earlier['completion'], 'not_proven')
 
     def test_each_task_complete_uses_only_finals_since_previous_completion(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -185,7 +188,7 @@ class ConversationTests(unittest.TestCase):
             report = self.collect(directory)
             results = [m for m in report['messages'] if m['record_kind'] == 'child_result']
             self.assertEqual([m['text'] for m in results], ['OLD', '[completion message unavailable]'])
-            self.assertEqual([ref['event_id'] for ref in results[0]['source_refs']], ['line:5', 'old-final'])
+            self.assertEqual([ref['event_id'] for ref in results[0]['source_refs']], ['line:5'])
             self.assertEqual([ref['event_id'] for ref in results[1]['source_refs']], ['line:6'])
 
     def test_sequential_child_turns_use_their_own_ownership_proof_line(self):
@@ -206,10 +209,10 @@ class ConversationTests(unittest.TestCase):
             report = self.collect(directory)
             results = [m for m in report['messages'] if m['record_kind'] == 'child_result']
             by_turn = {m['turn_id']: m for m in results}
-            self.assertEqual(by_turn['turn-one']['text'], 'ONE')
-            self.assertEqual(by_turn['turn-two']['text'], 'TWO')
-            self.assertEqual([ref['event_id'] for ref in by_turn['turn-one']['source_refs']], ['line:5', 'final-one'])
-            self.assertEqual([ref['event_id'] for ref in by_turn['turn-two']['source_refs']], ['line:9', 'final-two'])
+            self.assertEqual(by_turn['turn-one']['text'], '[completion message unavailable]')
+            self.assertEqual(by_turn['turn-two']['text'], '[completion message unavailable]')
+            self.assertEqual([ref['event_id'] for ref in by_turn['turn-one']['source_refs']], ['line:5'])
+            self.assertEqual([ref['event_id'] for ref in by_turn['turn-two']['source_refs']], ['line:9'])
 
     def test_incomplete_owned_turn_is_reported_even_when_sibling_turn_completed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -228,7 +231,7 @@ class ConversationTests(unittest.TestCase):
             self.assertEqual([m['text'] for m in results], ['DONE'])
             self.assertNotIn('UNCONFIRMED', [m['text'] for m in results])
             self.assertTrue(any(
-                'turn-two' in warning and 'no task_complete' in warning and 'omitted as incomplete' in warning
+                'turn-two' in warning and 'no task_complete' in warning and 'unverified message observations' in warning
                 for warning in report['warnings']
             ))
 
@@ -340,7 +343,7 @@ class ConversationTests(unittest.TestCase):
             path.write_text(''.join(json.dumps(value) + '\n' for value in values))
             report = self.collect(directory)
             self.assertFalse(any(m['record_kind'] == 'child_result' for m in report['messages']))
-            self.assertTrue(any('ordinal is missing, inherited, or inconsistent' in w
+            self.assertTrue(any('Child-local ownership and terminal event ordinals regress' in w
                                 for w in report['warnings']))
 
     def test_paginated_assignment_ordinal_must_follow_task_started(self):
@@ -391,6 +394,50 @@ class ConversationTests(unittest.TestCase):
             report = self.collect(directory)
             self.assertFalse(any(m['record_kind'] == 'child_result' for m in report['messages']))
             self.assertTrue(any('ordinals regress or repeat' in w for w in report['warnings']))
+
+    def test_child_local_ordinals_must_be_monotonic_across_turns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_session(directory, 'main.jsonl', 'main', agent_path='/root', events=[])
+            events = [
+                task_started('turn-one', 'root-turn', '/root'),
+                agent_message('assignment-one', '/root', '/root/child', 'turn-one', 'Message Type: NEW_TASK'),
+                task_started('turn-two', 'root-turn', '/root'),
+                agent_message('assignment-two', '/root', '/root/child', 'turn-two', 'Message Type: NEW_TASK'),
+                task_complete('turn-two', 'A result.'),
+            ]
+            for event, ordinal in zip(events, (10, 100, 50, 101, 102)):
+                event['ordinal'] = ordinal
+            path = self.write_session(directory, 'child.jsonl', 'child', parent='main',
+                agent_path='/root/child', role='executor', events=events, parent_side_assignment=False)
+            values = [json.loads(line) for line in path.read_text().splitlines()]
+            values[0]['payload'].update({'history_mode': 'paginated', 'parent_thread_id': 'main',
+                                         'subagent_history_start_ordinal': 1})
+            path.write_text(''.join(json.dumps(value) + '\n' for value in values))
+            report = self.collect(directory)
+            self.assertFalse(any(m['record_kind'] == 'child_result' for m in report['messages']))
+            self.assertTrue(any('ordinals regress' in warning and 'across turns' in warning
+                                for warning in report['warnings']))
+
+    def test_child_history_rejects_below_boundary_ordinal_after_local_segment_begins(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_session(directory, 'main.jsonl', 'main', agent_path='/root', events=[])
+            events = [
+                task_started('child-turn', 'root-turn', '/root'),
+                agent_message('assignment', '/root', '/root/child', 'child-turn', 'Message Type: NEW_TASK'),
+                task_complete('child-turn', 'MUST NOT VERIFY'),
+            ]
+            for event, ordinal in zip(events, (100, 20, 101)):
+                event['ordinal'] = ordinal
+            path = self.write_session(directory, 'child.jsonl', 'child', parent='main',
+                agent_path='/root/child', role='executor', events=events, parent_side_assignment=False)
+            values = [json.loads(line) for line in path.read_text().splitlines()]
+            values[0]['payload'].update({'history_mode': 'paginated', 'parent_thread_id': 'main',
+                                         'subagent_history_start_ordinal': 50})
+            path.write_text(''.join(json.dumps(value) + '\n' for value in values))
+            report = self.collect(directory)
+            self.assertFalse(any(m['record_kind'] == 'child_result' for m in report['messages']))
+            self.assertTrue(any('ordinals regress' in warning and 'across turns' in warning
+                                for warning in report['warnings']))
 
     def test_paginated_child_history_boundary_proves_child_local_task_without_parent_mirror(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -512,6 +559,69 @@ class ConversationTests(unittest.TestCase):
             matching = [m for m in report['messages'] if m['id'] == 'same-id']
             self.assertEqual(len(matching), 1)
             self.assertEqual(len(matching[0]['source_refs']), 2)
+
+    def test_duplicate_agent_message_with_different_content_markers_is_retained(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image_message = record('event_msg', {'type': 'item_completed', 'item': {
+                'type': 'AgentMessage', 'id': 'same-id', 'author': '/root', 'recipient': '/root/child',
+                'content': [{'type': 'input_text', 'text': 'Exact text.'}, {'type': 'image'}]},
+                'internal_chat_message_metadata_passthrough': {'turn_id': 'root-turn'}}, '2026-01-01T00:00:04Z')
+            self.write_session(directory, 'main.jsonl', 'main', events=[
+                agent_message('same-id', '/root', '/root/child', 'root-turn', 'Exact text.'), image_message,
+            ])
+            self.write_session(directory, 'child.jsonl', 'child', parent='main',
+                agent_path='/root/child', role='executor', events=[
+                    task_started('child-turn', 'root-turn', '/root'),
+                    agent_message('assignment', '/root', '/root/child', 'child-turn', 'Message Type: NEW_TASK'),
+                ])
+
+            report = self.collect(directory)
+            matching = [m for m in report['messages'] if m['id'] == 'same-id']
+            self.assertEqual(len(matching), 2)
+            self.assertEqual({tuple(m['content_markers']) for m in matching}, {(), ('non_text:image',)})
+            self.assertEqual([len(m['source_refs']) for m in matching], [1, 1])
+            self.assertTrue(any('Conflicting content for trusted event id same-id' in warning
+                                for warning in report['warnings']))
+
+    def test_trusted_agent_event_id_collision_with_conflicting_text_warns_and_retains(self):
+        with tempfile.TemporaryDirectory() as directory:
+            conflicting = record('event_msg', {'type': 'item_completed', 'item': {
+                'type': 'AgentMessage', 'id': 'collision', 'author': '/root', 'recipient': '/root/child',
+                'content': [{'type': 'input_text', 'text': 'Different text.'}]},
+                'internal_chat_message_metadata_passthrough': {'turn_id': 'root-turn'}}, '2026-01-01T00:00:04Z')
+            self.write_session(directory, 'main.jsonl', 'main', events=[
+                agent_message('collision', '/root', '/root/child', 'root-turn', 'Original text.'), conflicting,
+            ])
+            self.write_session(directory, 'child.jsonl', 'child', parent='main',
+                agent_path='/root/child', role='executor', events=[
+                    task_started('child-turn', 'root-turn', '/root'),
+                    agent_message('assignment', '/root', '/root/child', 'child-turn', 'Message Type: NEW_TASK'),
+                ])
+            report = self.collect(directory)
+            messages = [m for m in report['messages'] if m['id'] == 'collision']
+            self.assertEqual(len(messages), 2)
+            self.assertEqual({m['text'] for m in messages}, {'Original text.', 'Different text.'})
+            self.assertTrue(any('Conflicting content for trusted event id collision' in warning
+                                for warning in report['warnings']))
+
+    def test_identical_text_distinct_final_events_remain_separate_observations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_session(directory, 'main.jsonl', 'main', events=[])
+            self.write_session(directory, 'child.jsonl', 'child', parent='main',
+                agent_path='/root/child', role='executor', events=[
+                    task_started('child-turn', 'root-turn', '/root'),
+                    agent_message('assignment', '/root', '/root/child', 'child-turn', 'Message Type: NEW_TASK'),
+                    assistant('final-a', 'child-turn', 'final_answer', 'Same result.', '2026-01-01T00:00:04Z'),
+                    assistant('final-b', 'child-turn', 'final_answer', 'Same result.', '2026-01-01T00:00:05Z'),
+                    task_complete('child-turn', 'Same result.'),
+                ])
+            report = self.collect(directory)
+            finals = [m for m in report['messages'] if m['id'] in {'final-a', 'final-b'}]
+            self.assertEqual(len(finals), 2)
+            self.assertEqual({m['completion'] for m in finals}, {'not_proven'})
+            result = next(m for m in report['messages'] if m['record_kind'] == 'child_result')
+            self.assertEqual(len(result['source_refs']), 1)
+            self.assertEqual(result['source_refs'][0]['source_kind'], 'task_complete')
 
     def test_duplicate_interagent_event_id_in_different_turns_is_not_coalesced(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -655,9 +765,9 @@ class ConversationTests(unittest.TestCase):
             report = self.collect(directory)
             results = [m for m in report['messages'] if m['record_kind'] == 'child_result']
             self.assertEqual([m['text'] for m in results], ['ONE', 'TWO'])
-            self.assertEqual([[ref['line'] for ref in m['source_refs']] for m in results], [[5, 4], [7, 6]])
-            self.assertFalse(any('Omitted 1 final_answer' in warning for warning in report['warnings']))
-            self.assertFalse(any('Omitted 1 unmatched final_answer' in warning for warning in report['warnings']))
+            self.assertEqual([[ref['line'] for ref in m['source_refs']] for m in results], [[5], [7]])
+            self.assertFalse(any('not promoted to a verified child result' in warning for warning in report['warnings']))
+            self.assertFalse(any('not promoted to verified child results' in warning for warning in report['warnings']))
 
     def test_cli_json_keeps_full_text_and_rejects_explicit_max_chars(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -735,8 +845,12 @@ class ConversationTests(unittest.TestCase):
             result = next(m for m in report['messages'] if m['record_kind'] == 'child_result')
             self.assertEqual(result['text'], '[encrypted completion unavailable]')
             self.assertIn('encrypted_content_unavailable', result['content_markers'])
-            self.assertNotIn('Safe child result.', compact)
-            self.assertTrue(any('unconfirmed final_answer' in warning for warning in report['warnings']))
+            self.assertIn('Safe child result.', compact)
+            final = next(m for m in report['messages'] if m['id'] == 'safe-final')
+            self.assertEqual(final['record_kind'], 'message')
+            self.assertEqual(final['completion'], 'not_proven')
+            self.assertTrue(any('not promoted to a verified child result' in warning
+                                for warning in report['warnings']))
             self.assertNotIn('CIPHER-SECRET', serialized)
             self.assertNotIn('CIPHER-SECRET', compact)
 
@@ -753,8 +867,20 @@ class ConversationTests(unittest.TestCase):
             result = next(m for m in report['messages'] if m['record_kind'] == 'child_result')
             compact = scout.render_conversation(report)
             self.assertEqual(result['text'], '[completion message unavailable]')
-            self.assertNotIn('Late unrelated final.', compact)
-            self.assertTrue(any('after task_complete' in warning for warning in report['warnings']))
+            self.assertIn('Late unrelated final.', compact)
+            late_final = next(m for m in report['messages'] if m['id'] == 'late-final')
+            self.assertEqual(late_final['record_kind'], 'message')
+            self.assertEqual(late_final['completion'], 'not_proven')
+            self.assertTrue(any('after the last task_complete' in warning for warning in report['warnings']))
+
+    def test_unreadable_conversation_log_reports_partial_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_session(directory, 'main.jsonl', 'main', events=[])
+            with mock.patch.object(scout, 'read_conversation_events', return_value=([], 0, 'permission denied')):
+                report = self.collect(directory)
+            self.assertEqual(report['coverage'], 'partial')
+            self.assertTrue(any('Could not read session main: permission denied' in w
+                                for w in report['warnings']))
 
     def test_completion_before_task_started_and_assignment_is_not_verified(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -784,7 +910,7 @@ class ConversationTests(unittest.TestCase):
             self.assertEqual(len(results), 1)
             self.assertEqual(results[0]['text'], 'Actual result.')
             self.assertEqual([ref['line'] for ref in results[0]['source_refs']], [4])
-            self.assertTrue(any('after task_complete' in warning for warning in report['warnings']))
+            self.assertTrue(any('after the last task_complete' in warning for warning in report['warnings']))
 
     def test_matching_parent_assignment_after_completion_cannot_verify_earlier_result(self):
         with tempfile.TemporaryDirectory() as directory:

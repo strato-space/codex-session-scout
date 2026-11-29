@@ -1740,6 +1740,37 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
             )
             continue
         child_history_boundaries[child["id"]] = child_boundary
+        # Child-local ordinals are file-global. Validate every event in the
+        # paginated child segment in source order, not only evidence events or
+        # per-turn subsets, so cross-turn regressions fail closed.
+        relevant_ordinals = []
+        saw_child_local_ordinal = False
+        for candidate_index, (_, candidate_event) in enumerate(child_events):
+            if candidate_index == 0 and candidate_event.get("type") == "session_meta":
+                continue
+            candidate_ordinal = candidate_event.get("ordinal")
+            if (isinstance(candidate_ordinal, int) and not isinstance(candidate_ordinal, bool)
+                    and candidate_ordinal < child_boundary):
+                # Inherited parent history is outside the child-local segment.
+                # Once a child-local ordinal appears, a later below-boundary
+                # value is a regression, not another inherited prefix event.
+                if saw_child_local_ordinal:
+                    relevant_ordinals.append(candidate_ordinal)
+                continue
+            saw_child_local_ordinal = True
+            if not isinstance(candidate_ordinal, int) or isinstance(candidate_ordinal, bool):
+                relevant_ordinals.append(None)
+            else:
+                relevant_ordinals.append(candidate_ordinal)
+        child_ordinals_consistent = (
+            all(isinstance(ordinal, int) and not isinstance(ordinal, bool)
+                for ordinal in relevant_ordinals)
+            and all(earlier < later for earlier, later in zip(relevant_ordinals, relevant_ordinals[1:]))
+        )
+        if not child_ordinals_consistent:
+            warnings.append(
+                f"Child-local ownership and terminal event ordinals regress, repeat, or are missing across turns in session {child['id']}; results remain unverified."
+            )
         # Rollout records can be copied into a child log. If the alleged child
         # turn is also recorded as a turn in its parent log, it is not safe to
         # promote the child's terminal events to a verified child result.
@@ -1810,7 +1841,7 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
             ordinals_consistent = all(
                 earlier < later for earlier, later in zip(assignment_ordinals, assignment_ordinals[1:])
             )
-            if in_child_segment and turn_assignments and ordinals_consistent:
+            if in_child_segment and turn_assignments and ordinals_consistent and child_ordinals_consistent:
                 # Preserve the source-line/ordinal pair from the same corroborated
                 # assignment; never combine minima from distinct events.
                 _, proof_line, proof_ordinal = turn_assignments[0]
@@ -2114,37 +2145,36 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
                                        if text == completion_text]
                     result_specs.append(("task_complete", complete_line, complete_event,
                                          completion_text, completion_markers))
-                    result_refs = [(complete_line, complete_event), *matching_finals]
+                    result_refs = [(complete_line, complete_event)]
                     # Only this completion's window is in scope. Later finals may
                     # be confirmed by a later task_complete in the same turn.
                     unmatched_finals = len(prior_finals) - len(matching_finals)
                     if unmatched_finals:
                         warnings.append(
-                            f"Omitted {unmatched_finals} unmatched final_answer event(s) in subagent {session['id']}; task_complete did not confirm their text."
+                            f"{unmatched_finals} final_answer event(s) in subagent {session['id']} were not confirmed by task_complete; observations are retained without verified completion."
+                        )
+                    if len(matching_finals) > 1:
+                        warnings.append(
+                            f"Multiple final_answer events in subagent {session['id']} match task_complete text; task_complete provenance is retained without linking either final by text alone."
                         )
                 elif last_message is not None and not isinstance(last_message, str):
                     # Opaque completion content cannot confirm the text of a
                     # separate assistant final, even if there is only one.
                     if final_texts:
                         warnings.append(
-                            f"Omitted {len(final_texts)} unconfirmed final_answer event(s) in subagent {session['id']}; completion content was opaque."
+                            f"{len(final_texts)} final_answer event(s) in subagent {session['id']} were not promoted to a verified child result because completion content was opaque; retained as unverified message observations."
                         )
                     result_specs.append(("task_complete", complete_line, complete_event,
                                          completion_text, completion_markers))
                     result_refs = [(complete_line, complete_event)]
-                elif len(final_texts) == 1 and final_texts[0][0] < complete_line:
-                    final_line, final_event, final_text, final_markers = final_texts[0]
-                    result_specs.append(("final_answer", final_line, final_event, final_text,
-                                         list(dict.fromkeys(final_markers + completion_markers))))
-                    result_refs = [(complete_line, complete_event), (final_line, final_event)]
                 else:
                     if len(final_texts) > 1:
                         warnings.append(
-                            f"Multiple unmatched final_answer events in subagent {session['id']}; terminal content is ambiguous and individual finals were omitted."
+                            f"Multiple unmatched final_answer events in subagent {session['id']}; terminal content is ambiguous, so none was promoted to a verified child result; retained as unverified message observations."
                         )
                     elif len(final_texts) == 1:
                         warnings.append(
-                            f"Omitted final_answer event in subagent {session['id']}; it occurs after task_complete and cannot be confirmed as terminal content."
+                            f"final_answer event in subagent {session['id']} was not promoted to a verified child result because it occurs after task_complete; retained as an unverified message observation."
                         )
                     completion_text = completion_text or "[completion message unavailable]"
                     completion_markers = completion_markers or ["content_unavailable"]
@@ -2161,7 +2191,7 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
                         ref_payload = ref_event.get("payload") or {}
                         refs.append({"session_id": session["id"], "line": ref_line,
                                      "event_id": str(ref_payload.get("id") or f"line:{ref_line}"),
-                                     "source_kind": str(ref_payload.get("type") or "unknown")})
+                        "source_kind": str(ref_payload.get("type") or "unknown")})
                     record = conversation_message_record(
                         record_kind="child_result", speaker_kind="subagent", source_kind=source_kind,
                         session=session, line_number=line,
@@ -2179,8 +2209,24 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
                 post_completion_count = sum(1 for final_line, _ in finals if final_line > last_complete_line)
                 if post_completion_count:
                     warnings.append(
-                        f"Omitted {post_completion_count} final_answer event(s) after task_complete (after the last completion) in subagent {session['id']}; later events cannot support an earlier completion."
+                        f"{post_completion_count} final_answer event(s) after the last task_complete in subagent {session['id']} were not promoted to verified child results; retained as unverified message observations because later events cannot support an earlier completion."
                     )
+        # Preserve every owned child-local final as a distinct observation,
+        # including finals in turns that never reached task_complete.
+        for turn_id, finals in finals_by_turn.items():
+            if turn_id not in owned:
+                continue
+            for final_line, final_event in finals:
+                final_payload = final_event.get("payload") or {}
+                final_text, final_markers = conversation_text(final_payload.get("content"))
+                per_file_records[session["id"]].append(conversation_message_record(
+                    record_kind="message", speaker_kind="subagent", source_kind="final_answer",
+                    session=session, line_number=final_line, event_id=str(final_payload.get("id") or f"line:{final_line}"),
+                    timestamp=final_event.get("timestamp"), text=final_text or "[No extracted message text.]",
+                    content_markers=final_markers or (["content_unavailable"] if not final_text else []),
+                    phase="final_answer", turn_id=turn_id,
+                    ownership="verified", completion="not_proven", delivery="unknown",
+                ))
         # Report incomplete turns individually. A completion in one owned turn
         # does not establish completion of another turn in the same child log.
         for turn_id in sorted(owned):
@@ -2189,7 +2235,7 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
             final_count = len(finals_by_turn.get(turn_id, []))
             if final_count:
                 warnings.append(
-                    f"Owned turn {turn_id} in subagent {session['id']} has {final_count} final_answer event(s) but no task_complete; terminal content was omitted as incomplete."
+                    f"Owned turn {turn_id} in subagent {session['id']} has {final_count} final_answer event(s) but no task_complete; none was promoted to a verified child result, and finals are retained as unverified message observations."
                 )
             else:
                 warnings.append(
@@ -2240,12 +2286,20 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
         positions[key] = index + 1
         source_family = "agent_message" if item["source_kind"].startswith("agent_message") else item["source_kind"]
         identity = (source_family, item["id"], item.get("author"), item.get("recipient"), item["text"])
+        collision_identity = (source_family, item["id"], item.get("author"), item.get("recipient"))
         if source_family == "agent_message":
-            identity += (item.get("turn_id") or (item["recording_session"]["id"], item["_line"]),)
+            turn_identity = item.get("turn_id") or (item["recording_session"]["id"], item["_line"])
+            identity += (turn_identity,)
+            collision_identity += (turn_identity,)
         if item["record_kind"] == "child_result":
-            identity += (item["recording_session"]["id"], item.get("turn_id"))
+            result_identity = (item["recording_session"]["id"], item.get("turn_id"))
+            identity += result_identity
+            collision_identity += result_identity
+        item["_collision_key"] = collision_identity
         duplicate = next((existing for existing in ordered_records
-                          if existing.get("_dedup_key") == identity and item["id"] != f"line:{item['_line']}"), None)
+                          if existing.get("_dedup_key") == identity
+                          and existing["content_markers"] == item["content_markers"]
+                          and item["id"] != f"line:{item['_line']}"), None)
         if duplicate:
             source_key = item["source_refs"][0]["session_id"]
             duplicate_position = ordered_records.index(duplicate)
@@ -2258,9 +2312,17 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
                 ordered_records.append(item)
                 continue
             duplicate["source_refs"].extend(ref for ref in item["source_refs"] if ref not in duplicate["source_refs"])
-            if duplicate["content_markers"] != item["content_markers"]:
-                warnings.append(f"Conflicting content markers for duplicate event id {item['id']}; source references retained.")
             continue
+        conflicting_text = next((existing for existing in ordered_records
+                                 if existing.get("_collision_key") == collision_identity
+                                 and existing.get("text") != item.get("text")), None)
+        conflicting_markers = next((existing for existing in ordered_records
+                                    if existing.get("_collision_key") == collision_identity
+                                    and existing.get("content_markers") != item.get("content_markers")), None)
+        if conflicting_text or conflicting_markers:
+            warnings.append(
+                f"Conflicting content for trusted event id {item['id']} with matching participants and turn; records retained separately."
+            )
         item["_dedup_key"] = identity
         ordered_records.append(item)
 
@@ -2268,6 +2330,7 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
         item.pop("_line", None)
         item.pop("_sort_time", None)
         item.pop("_dedup_key", None)
+        item.pop("_collision_key", None)
     return {
         "root_session_id": session_id,
         "coverage_note": "Recorded local-log conversation only; not guaranteed exhaustive server-side history.",

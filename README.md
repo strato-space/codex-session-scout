@@ -217,9 +217,11 @@ delivery, timestamps, and ordering basis separate.
 A `child_result` is stricter than an addressed message. Verified child results
 require a valid paginated child `session_meta` boundary: matching child/parent
 IDs, `history_mode=paginated`, and a non-negative integer
-`subagent_history_start_ordinal`. The child-local `NEW_TASK`, `task_started`,
-final, and completion events must each have valid ordinals at or after that
-boundary and in consistent order; earlier inherited history is not evidence.
+`subagent_history_start_ordinal`. Child-local events must have valid,
+strictly increasing file-global ordinals at or after that boundary; earlier
+inherited history is not evidence. Recorded child `final_answer` events remain
+distinct message observations; a verified result is supported only by its own
+`task_complete` event, never by text-only linkage to a final.
 Without this session-bound marker, partial parent/child logs cannot prove which
 session owns a copied assignment, so Scout omits the child result and warns
 instead of relying on a dual-log text match. Some real child finals may
