@@ -1,6 +1,9 @@
 ## 2026-11-29 v2.7.0
 
 ### FEATURE IMPLEMENTED
+- Added `conversation SESSION_ID` for a compact, provenance-labeled view of recorded USER, main-agent, and discoverable subagent messages and verified child results. Compact output defaults to 1200 Unicode code points (`--max-chars`, `0` for unlimited); JSON preserves full text. Tool output and opaque encrypted payloads are excluded or marked unavailable, and coverage/order limitations remain explicit.
+
+### FEATURE IMPLEMENTED
 - Added `overview SESSION_ID` to show a session's first user request or subagent `NEW_TASK`, its recorded final answer when completed, derived status, and discoverable nested subagents in one report.
 - Added a linked-parent fallback for V1 subagents: read the child's first task from the parent's persisted `CollabAgentToolCall.prompt` when the child log lacks a readable `NEW_TASK`. The value is identified as an input preview, not misrepresented as a complete multimodal dump.
 - Added the version-controlled `close-session` skill at `skills/close-session`, using the latest 2026-11-28 revision and preserving its audit notes and baseline.

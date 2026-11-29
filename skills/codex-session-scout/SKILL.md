@@ -131,6 +131,42 @@ uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout overview 
 uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout overview SESSION_ID --format json
 ```
 
+Use `conversation` when the user wants the recorded, attributed exchange across
+the main session and its discoverable subagent tree:
+
+```bash
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout conversation SESSION_ID
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout conversation SESSION_ID --source live --max-chars 500
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout conversation SESSION_ID --format json
+```
+
+Compact output defaults to 1200 Unicode code points per message. `--max-chars
+N` sets a different limit; `0` means unlimited. Truncation is an exact prefix
+with original length and source reference. JSON always preserves full extracted
+text and rejects an explicit `--max-chars`. This is deterministic extraction,
+not an LLM summary. The view selects explicitly authored USER messages,
+user-visible root-agent commentary/finals, addressed agent messages when at
+least one participant matches the discovered tree, and child final results
+only when ownership and completion are evidenced. An unmapped peer is retained
+with unknown attribution; messages with neither participant matched are
+omitted with a warning. It keeps speaker, recording session, event type,
+ownership, completion, delivery, and ordering separate. Tool
+calls/results and analysis are excluded; V1 spawn prompts embedded in tool
+calls are not treated as delivered messages. Encrypted and non-text content is
+marked unavailable. Local logs can be incomplete; read coverage warnings and
+do not present the output as an exhaustive server transcript.
+
+A verified `child_result` requires a valid paginated child `session_meta`
+boundary: matching child/parent IDs, `history_mode=paginated`, and a
+non-negative integer `subagent_history_start_ordinal`. The child-local
+`NEW_TASK`, `task_started`, final, and completion events must each have valid
+ordinals at or after the boundary and in consistent order. Earlier inherited
+history is not evidence. Without this session-bound marker, partial logs cannot
+prove which session owns a copied assignment, so Scout omits the result and
+warns rather than relying on a dual-log text match. Some real child finals may
+therefore be absent from verified results even when related addressed messages
+are shown.
+
 For the main session, `overview` selects the first explicitly user-authored
 request. For a subagent, it selects the first recorded `NEW_TASK` assignment,
 not an inherited parent request. If the child log has no readable assignment,

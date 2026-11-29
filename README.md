@@ -184,6 +184,57 @@ display truncation, labels ambiguous answers as candidates, and keeps missing or
 interrupted status in the agent marker. Non-text content such as images is not
 extracted. JSON and JSONL formats keep their existing behavior.
 
+## Conversation across a session tree
+
+Use `conversation` for a compact, provenance-labeled view of recorded user,
+main-agent, and subagent messages across the discoverable session tree:
+
+```bash
+./codex-session-scout conversation SESSION_ID
+./codex-session-scout conversation SESSION_ID --source live --max-chars 500
+./codex-session-scout conversation SESSION_ID --max-chars 0
+./codex-session-scout conversation SESSION_ID --format json
+```
+
+Compact output limits each message to 1200 Unicode code points by default;
+`--max-chars N` changes that limit and `0` disables truncation. Truncated text
+is an exact prefix with its original length and source reference. JSON always
+returns the full extracted text; `--max-chars` is only valid with compact
+format. This is deterministic extraction, not an LLM-generated summary.
+
+The view includes explicitly authored USER messages, user-visible root
+MAIN-AGENT `commentary` and `final_answer`, explicitly addressed agent messages
+whose participants match the discovered tree, and separately typed child final
+results only when ownership and completion are supported by the logs. For an
+addressed agent message, one participant matched to the discovered tree is
+enough to retain it; an unmapped peer remains visible with unknown attribution.
+Messages with neither participant matched are omitted with a warning. A
+recording session is not automatically the author; completion does not prove a
+result was delivered to its parent. JSON keeps `record_kind`, `speaker_kind`,
+event `source_kind`, recording-session provenance, ownership, completion,
+delivery, timestamps, and ordering basis separate.
+
+A `child_result` is stricter than an addressed message. Verified child results
+require a valid paginated child `session_meta` boundary: matching child/parent
+IDs, `history_mode=paginated`, and a non-negative integer
+`subagent_history_start_ordinal`. The child-local `NEW_TASK`, `task_started`,
+final, and completion events must each have valid ordinals at or after that
+boundary and in consistent order; earlier inherited history is not evidence.
+Without this session-bound marker, partial parent/child logs cannot prove which
+session owns a copied assignment, so Scout omits the child result and warns
+instead of relying on a dual-log text match. Some real child finals may
+therefore be absent from verified results even when their addressed messages
+are visible.
+
+Tool calls/results and assistant analysis are excluded. In particular, a V1
+`spawn_agent` prompt stored inside a `CollabAgentToolCall` is a tool-call
+preview, not proof of a delivered agent message, so it is omitted. Encrypted
+payloads and non-text blocks are marked unavailable/omitted, never decrypted.
+Timestamps are ordering hints: the deterministic merge preserves source-line
+order within each file and reports missing/regressing timestamps. Local logs
+may be incomplete; coverage warnings are part of the result, which is not
+claimed to be a complete server-side transcript.
+
 ## Session and subagent overview
 
 Use `overview` to show the initial request/task, the final answer when the
