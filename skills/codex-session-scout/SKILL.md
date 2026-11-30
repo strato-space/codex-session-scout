@@ -22,7 +22,7 @@ Typical uses:
 Run the bundled tool directly:
 
 ```bash
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout list --view ops --active-within 24h
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --view ops --active-within 24h
 ```
 
 The pinned operational table is `Live, Age, Status, Agent, Session, CWD, Title`; `Age` is time since the session was created and `Live` is time since the last log activity. Always keep `Session` as the full UUID because it is copied into `codex resume <session-id>`; do not abbreviate it in summaries.
@@ -34,51 +34,51 @@ Known filter limitation: filters run before session IDs are marked as seen. `--s
 Filter by a title fragment or id:
 
 ```bash
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout list --query build --view ops
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --query build --view ops
 ```
 
 Use regex matching:
 
 ```bash
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout list --regex 'review|worker' --view ops
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --regex 'review|worker' --view ops
 ```
 
 Use path-aware filtering:
 
 ```bash
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout list --view paths --cwd /home/strato-space/copilot
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout list --columns live,age,status,agent_type,id,cwd,repo,title --repo strato-space/copilot
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --view paths --cwd /home/strato-space/copilot
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --columns live,age,status,agent_type,id,cwd,repo,title --repo strato-space/copilot
 ```
 
 Use full-text matching across raw session JSONL:
 
 ```bash
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout list --source all --fulltext 'codex-plugin-session-repair-2026-03-21.md' --columns id,title
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --source all --fulltext 'codex-plugin-session-repair-2026-03-21.md' --columns id,title
 ```
 
 Use regex matching across raw session JSONL:
 
 ```bash
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout list --source all --fulltext-regex 'Update File: .*codex-plugin-session-repair' --columns id,title
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --source all --fulltext-regex 'Update File: .*codex-plugin-session-repair' --columns id,title
 ```
 
 Fetch one session:
 
 ```bash
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout fetch <session-id>
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout fetch <session-id>
 ```
 
 Follow one session in streaming mode (tail -f style):
 
 ```bash
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout follow <session-id>
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout follow <session-id>
 ```
 
 Diagnose a visible hook failure such as `Hook failed / hook exited with code 1`:
 
 ```bash
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout diagnose SESSION_ID --tmux-pane '%0' --since 30m
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout diagnose SESSION_ID --since 30m --format json
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout diagnose SESSION_ID --tmux-pane '%0' --since 30m
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout diagnose SESSION_ID --since 30m --format json
 ```
 
 `diagnose` correlates the exact session with recent OMX native-hook records in
@@ -118,17 +118,17 @@ uncertainty instead of guessing a failing event or command.
 ## Inspect user requests and recorded final replies
 
 ```bash
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --message MESSAGE_ID --format json
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --format compact
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --message MESSAGE_ID --format json
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --format compact
 ```
 
 Use `overview` when the user wants the first/final pair for a main session and
 its direct or nested subagents in one result:
 
 ```bash
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout overview SESSION_ID
-uv run ~/.codex/skills/codex-session-scout/scripts/codex-session-scout overview SESSION_ID --format json
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout overview SESSION_ID
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout overview SESSION_ID --format json
 ```
 
 Use `conversation` when the user wants the recorded, attributed exchange across
