@@ -150,14 +150,33 @@ least one participant matches the discovered tree, and child final results
 only when ownership and completion are evidenced. An unmapped peer is retained
 with unknown attribution; messages with neither participant matched are
 omitted with a warning. It keeps speaker, recording session, event type,
-ownership, completion, delivery, and ordering separate. Tool
-calls/results and analysis are excluded; V1 spawn prompts embedded in tool
-calls are not treated as delivered messages. Encrypted and non-text content is
-marked unavailable. Local logs can be incomplete; read coverage warnings and
-do not present the output as an exhaustive server transcript.
+ownership, completion, delivery, and ordering separate. For V1 sessions, a
+`child_assignment` is included only when the parent's `spawn_agent` record has
+an exact `receiver_thread_ids` link to that child. It is a persisted assignment
+preview, not a user task or proof of peer delivery (`delivery=unknown`). V1
+child-local readable `UserMessage`, `AgentMessage`, and assistant commentary
+are available without V2 participant paths/ordinals. A V1 child result comes
+from its own `task_complete`; absent final text stays explicitly unavailable.
+Tool traces pair `function_call`, `function_call_output`, and
+`CommandExecution` by stable call ID only; absent evidence stays unpaired, and
+same text never establishes identity. Assistant reasoning is excluded.
 
-A verified `child_result` requires a valid paginated child `session_meta`
-boundary: matching child/parent IDs, `history_mode=paginated`, and a
+V1 child messages and tool traces are extracted when `conversation` runs on the
+main/root session whose tree contains the parent's `receiver_thread_ids`
+assignment. Running `conversation` with a child ID does not include its parent
+or siblings; use the main/root ID for the V1 subtree.
+
+Selected stored text, including tool arguments/results and credential-like
+values, is returned as-is: there is no implicit redaction or runtime warning.
+Treat output as sensitive. Scout does not upload logs or decrypt encrypted
+payloads. Use `fetch` as the raw-log escape hatch when the projection lacks
+needed details. Encrypted and non-text content is marked unavailable. Local
+logs can be incomplete; read coverage warnings and do not present the output as
+an exhaustive server transcript.
+
+For V2 child sessions, a verified `child_result` requires a valid paginated
+child `session_meta` boundary: matching child/parent IDs,
+`history_mode=paginated`, and a
 non-negative integer `subagent_history_start_ordinal`. Child-local events
 must have valid, strictly increasing file-global ordinals at or after the
 boundary; earlier inherited

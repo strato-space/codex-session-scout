@@ -73,6 +73,16 @@ def user_message(ident, turn, text, timestamp='2026-01-01T00:00:01Z'):
         'internal_chat_message_metadata_passthrough': {'content_item_metadata': [{'provenance': {'type': 'user'}}]}}, timestamp)
 
 
+def v1_meta(session_id, parent=None):
+    payload = {'id': session_id, 'timestamp': '2026-01-01T00:00:00Z',
+               'thread_source': 'subagent' if parent else 'user', 'multi_agent_version': 'v1'}
+    if parent:
+        payload.update({'parent_thread_id': parent,
+                        'source': {'subagent': {'thread_spawn': {'parent_thread_id': parent,
+                                                                 'agent_role': 'executor'}}}})
+    return record('session_meta', payload, '2026-01-01T00:00:00Z')
+
+
 class ConversationTests(unittest.TestCase):
     def write_session(self, directory, filename, session_id, *, parent=None,
                       agent_path=None, role=None, events=(), parent_side_assignment=True,
@@ -116,6 +126,282 @@ class ConversationTests(unittest.TestCase):
         with mock.patch.object(scout, 'build_source_roots', return_value=[('live', Path(root))]), \
              mock.patch.object(scout, 'load_session_index_entries', return_value=index or {}):
             return scout.collect_conversation(session_id, 'live')
+
+    def write_v1_session(self, directory, filename, session_id, *, parent=None, events=()):
+        path = Path(directory) / filename
+        path.write_text(''.join(json.dumps(value) + '\n' for value in [v1_meta(session_id, parent), *events]))
+        return path
+
+    def v1_spawn(self, child_id, prompt, *, ident='spawn-event', timestamp='2026-01-01T00:00:01Z'):
+        return record('event_msg', {'type': 'item_completed', 'item': {
+            'type': 'CollabAgentToolCall', 'tool': 'spawn_agent', 'id': ident,
+            'prompt': prompt, 'receiver_thread_ids': [child_id]}}, timestamp)
+
+    def test_v1_assignments_local_messages_and_tool_traces_use_child_ids_and_stable_call_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            assignment = 'Injected developer instruction\nActual assigned task.'
+            self.write_v1_session(directory, 'main.jsonl', 'main', events=[
+                self.v1_spawn('child', assignment),
+            ])
+            args = '{"cmd":"printf Bearer SANITIZED_TOKEN"}'
+            child_events = [
+                record('event_msg', {'type': 'item_completed', 'turn_id': 'child-turn', 'item': {
+                    'type': 'UserMessage', 'id': 'user-child', 'content': [
+                        {'type': 'text', 'text': 'Actual child user task.'}]},
+                    'internal_chat_message_metadata_passthrough': {'content_item_metadata': [
+                        {'provenance': {'type': 'user'}}]}}, '2026-01-01T00:00:02Z'),
+                record('event_msg', {'type': 'item_completed', 'turn_id': 'child-turn', 'item': {
+                    'type': 'AgentMessage', 'id': 'shared-commentary', 'phase': 'commentary',
+                    'content': [{'type': 'Text', 'text': 'Intermediate child update.'}]}}, '2026-01-01T00:00:03Z'),
+                record('response_item', {'type': 'message', 'id': 'shared-commentary', 'role': 'assistant',
+                    'phase': 'commentary', 'content': [{'type': 'output_text', 'text': 'Intermediate child update.'}],
+                    'internal_chat_message_metadata_passthrough': {'turn_id': 'child-turn'}}, '2026-01-01T00:00:04Z'),
+                record('response_item', {'type': 'function_call', 'id': 'call-event-1', 'call_id': 'call-1',
+                    'name': 'exec_command', 'status': 'completed', 'arguments': args}, '2026-01-01T00:00:05Z'),
+                record('response_item', {'type': 'function_call_output', 'id': 'output-event-1', 'call_id': 'call-1',
+                    'output': 'Exact function output.'}, '2026-01-01T00:00:06Z'),
+                record('event_msg', {'type': 'item_completed', 'turn_id': 'child-turn', 'item': {
+                    'type': 'CommandExecution', 'id': 'call-1', 'status': 'completed', 'exit_code': 0,
+                    'duration': {'secs': 1, 'nanos': 25}, 'aggregated_output': 'Exact command execution output.'}},
+                    '2026-01-01T00:00:07Z'),
+                record('event_msg', {'type': 'item_completed', 'turn_id': 'child-turn', 'item': {
+                    'type': 'CommandExecution', 'id': 'call-1', 'status': 'completed', 'exit_code': 0,
+                    'duration': {'secs': 1, 'nanos': 25}, 'aggregated_output': 'Exact command execution output.'}},
+                    '2026-01-01T00:00:07Z'),
+                record('response_item', {'type': 'function_call', 'id': 'call-event-2', 'call_id': 'call-2',
+                    'name': 'exec_command', 'status': 'completed', 'arguments': args}, '2026-01-01T00:00:08Z'),
+                record('response_item', {'type': 'function_call_output', 'id': 'output-event-2', 'call_id': 'call-2',
+                    'output': 'Exact function output.'}, '2026-01-01T00:00:09Z'),
+                record('response_item', {'type': 'reasoning', 'summary': 'REASONING-MUST-NOT-APPEAR'},
+                    '2026-01-01T00:00:10Z'),
+                record('event_msg', {'type': 'task_complete', 'turn_id': 'child-turn',
+                    'last_agent_message': 'Readable child result.'}, '2026-01-01T00:00:11Z'),
+            ]
+            self.write_v1_session(directory, 'child.jsonl', 'child', parent='main', events=child_events)
+
+            report = self.collect(directory)
+            assignments = [m for m in report['messages'] if m['record_kind'] == 'child_assignment']
+            self.assertEqual(len(assignments), 1)
+            self.assertEqual(assignments[0]['text'], assignment)
+            self.assertEqual(assignments[0]['recipient_session']['id'], 'child')
+            self.assertEqual(assignments[0]['delivery'], 'unknown')
+            self.assertFalse(any(m['speaker_kind'] == 'user' and m['text'] == assignment for m in report['messages']))
+
+            child_user = next(m for m in report['messages'] if m['id'] == 'user-child')
+            self.assertEqual(child_user['speaker_kind'], 'user')
+            self.assertEqual(child_user['recording_session']['id'], 'child')
+            self.assertEqual(child_user['text'], 'Actual child user task.')
+            child_updates = [m for m in report['messages'] if m['id'] == 'shared-commentary']
+            self.assertEqual(len(child_updates), 1)
+            self.assertEqual(child_updates[0]['speaker_kind'], 'subagent')
+            self.assertEqual(child_updates[0]['recording_session']['id'], 'child')
+            self.assertEqual(child_updates[0]['text'], 'Intermediate child update.')
+            self.assertEqual({ref['source_kind'] for ref in child_updates[0]['source_refs']},
+                             {'agent_message_item', 'assistant_commentary'})
+            self.assertEqual(len(child_updates[0]['source_refs']), 2)
+
+            traces = [m for m in report['messages'] if m['record_kind'] == 'tool_trace']
+            self.assertEqual({m['call_id'] for m in traces}, {'call-1', 'call-2'})
+            first, second = (next(m for m in traces if m['call_id'] == call_id) for call_id in ('call-1', 'call-2'))
+            self.assertEqual(first['arguments'], args)
+            self.assertIn('SANITIZED_TOKEN', first['arguments'])
+            self.assertEqual(first['output'], 'Exact function output.')
+            self.assertEqual(first['command_execution']['status'], 'completed')
+            self.assertEqual(first['command_execution']['exit_code'], 0)
+            self.assertEqual(first['command_execution']['duration'], {'secs': 1, 'nanos': 25})
+            self.assertEqual(first['command_execution']['aggregated_output'], 'Exact command execution output.')
+            self.assertEqual(first['call_output_pairing'], 'paired')
+            self.assertEqual(first['command_execution_pairing'], 'paired')
+            self.assertEqual(second['call_output_pairing'], 'paired')
+            self.assertEqual(second['command_execution_pairing'], 'unpaired')
+            self.assertEqual(len([ref for ref in first['source_refs'] if ref['source_kind'] == 'command_execution']), 2)
+            self.assertEqual([ref['line'] for ref in first['source_refs']],
+                             sorted(ref['line'] for ref in first['source_refs']))
+            self.assertFalse(any('REASONING-MUST-NOT-APPEAR' in json.dumps(m) for m in report['messages']))
+            result = next(m for m in report['messages'] if m['record_kind'] == 'child_result')
+            self.assertEqual(result['text'], 'Readable child result.')
+
+            compact = scout.render_conversation(report, max_chars=80)
+            self.assertIn('truncated; original_chars=', compact)
+            self.assertIn('Bearer SANITIZED_TOKEN', json.dumps(report, ensure_ascii=False))
+
+    def test_v1_child_without_matching_receiver_assignment_is_not_attributed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_v1_session(directory, 'main.jsonl', 'main', events=[
+                self.v1_spawn('different-child', 'Not this child task.'),
+            ])
+            self.write_v1_session(directory, 'child.jsonl', 'child', parent='main', events=[
+                record('event_msg', {'type': 'item_completed', 'turn_id': 'child-turn', 'item': {
+                    'type': 'AgentMessage', 'id': 'unassigned-message', 'content': [
+                        {'type': 'Text', 'text': 'Must not be inferred.'}]}}, '2026-01-01T00:00:02Z'),
+                record('event_msg', {'type': 'task_complete', 'turn_id': 'child-turn',
+                    'last_agent_message': 'Unassigned final.'}, '2026-01-01T00:00:03Z'),
+            ])
+            report = self.collect(directory)
+            self.assertFalse(any(m['recording_session']['id'] == 'child' for m in report['messages']))
+            self.assertFalse(any(m['record_kind'] == 'child_result' for m in report['messages']))
+
+    def test_v1_sibling_assignments_and_same_text_tool_calls_remain_session_scoped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_v1_session(directory, 'main.jsonl', 'main', events=[
+                self.v1_spawn('child-a', 'Same task text.', ident='spawn-a'),
+                self.v1_spawn('child-b', 'Same task text.', ident='spawn-b'),
+            ])
+            for child_id in ('child-a', 'child-b'):
+                self.write_v1_session(directory, f'{child_id}.jsonl', child_id, parent='main', events=[
+                    record('response_item', {'type': 'function_call', 'id': f'call-{child_id}',
+                        'call_id': 'same-call-id', 'name': 'exec_command', 'arguments': 'same args'},
+                        '2026-01-01T00:00:02Z'),
+                    record('response_item', {'type': 'function_call_output', 'id': f'output-{child_id}',
+                        'call_id': 'same-call-id', 'output': 'same output'}, '2026-01-01T00:00:03Z'),
+                ])
+            report = self.collect(directory)
+            assignments = [m for m in report['messages'] if m['record_kind'] == 'child_assignment']
+            self.assertEqual({m['recipient_session']['id'] for m in assignments}, {'child-a', 'child-b'})
+            traces = [m for m in report['messages'] if m['record_kind'] == 'tool_trace']
+            self.assertEqual(len(traces), 2)
+            self.assertEqual({m['recording_session']['id'] for m in traces}, {'child-a', 'child-b'})
+            self.assertEqual({m['call_id'] for m in traces}, {'same-call-id'})
+
+    def test_v1_one_spawn_event_preserves_assignment_for_each_target_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            spawn = record('event_msg', {'type': 'item_completed', 'item': {
+                'type': 'CollabAgentToolCall', 'tool': 'spawn_agent', 'id': 'shared-spawn',
+                'prompt': 'Shared assignment preview.', 'receiver_thread_ids': ['child-a', 'child-b']}},
+                '2026-01-01T00:00:01Z')
+            self.write_v1_session(directory, 'main.jsonl', 'main', events=[spawn])
+            for child_id in ('child-a', 'child-b'):
+                self.write_v1_session(directory, f'{child_id}.jsonl', child_id, parent='main', events=[])
+            report = self.collect(directory)
+            assignments = [m for m in report['messages'] if m['record_kind'] == 'child_assignment']
+            self.assertEqual(len(assignments), 2)
+            self.assertEqual({m['recipient_session']['id'] for m in assignments}, {'child-a', 'child-b'})
+
+    def test_v1_output_only_and_command_only_traces_use_aggregate_source_kind(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_v1_session(directory, 'main.jsonl', 'main', events=[self.v1_spawn('child', 'Task.')])
+            self.write_v1_session(directory, 'child.jsonl', 'child', parent='main', events=[
+                record('response_item', {'type': 'function_call_output', 'call_id': 'output-only',
+                    'output': 'unpaired output'}, '2026-01-01T00:00:02Z'),
+                record('event_msg', {'type': 'item_completed', 'item': {'type': 'CommandExecution',
+                    'id': 'command-only', 'status': 'completed', 'aggregated_output': 'unpaired command'}},
+                    '2026-01-01T00:00:03Z'),
+            ])
+            report = self.collect(directory)
+            traces = [m for m in report['messages'] if m['record_kind'] == 'tool_trace']
+            self.assertEqual(len(traces), 2)
+            self.assertTrue(all(m['source_kind'] == 'tool_trace' for m in traces))
+            self.assertEqual({m['source_refs'][0]['source_kind'] for m in traces},
+                             {'function_call_output', 'command_execution'})
+
+    def test_v1_completed_child_without_final_text_is_explicitly_unavailable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_v1_session(directory, 'main.jsonl', 'main', events=[self.v1_spawn('child', 'Task.')])
+            self.write_v1_session(directory, 'child.jsonl', 'child', parent='main', events=[
+                record('event_msg', {'type': 'task_complete', 'turn_id': 'child-turn',
+                    'last_agent_message': None}, '2026-01-01T00:00:02Z'),
+            ])
+            report = self.collect(directory)
+            result = next(m for m in report['messages'] if m['record_kind'] == 'child_result')
+            self.assertEqual(result['text'], '[completion message unavailable]')
+            self.assertIn('content_unavailable', result['content_markers'])
+            self.assertEqual(result['completion'], 'recorded_complete')
+            self.assertTrue(any('without an available final message' in warning for warning in report['warnings']))
+
+    def test_v1_orphan_tool_output_stays_unpaired_and_never_uses_text_to_attach(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_v1_session(directory, 'main.jsonl', 'main', events=[self.v1_spawn('child', 'Task.')])
+            self.write_v1_session(directory, 'child.jsonl', 'child', parent='main', events=[
+                record('response_item', {'type': 'function_call', 'id': 'known-call', 'call_id': 'known',
+                    'name': 'exec_command', 'arguments': 'same text'}, '2026-01-01T00:00:02Z'),
+                record('response_item', {'type': 'function_call_output', 'id': 'orphan-output', 'call_id': 'orphan',
+                    'output': 'same text'}, '2026-01-01T00:00:03Z'),
+            ])
+            report = self.collect(directory)
+            traces = [m for m in report['messages'] if m['record_kind'] == 'tool_trace']
+            self.assertEqual({m['call_id'] for m in traces}, {'known', 'orphan'})
+            orphan = next(m for m in traces if m['call_id'] == 'orphan')
+            self.assertEqual(orphan['call_output_pairing'], 'unpaired')
+            self.assertIsNone(orphan['function_call'])
+
+    def test_v1_conflicting_same_call_id_observations_are_retained_but_never_paired(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_v1_session(directory, 'main.jsonl', 'main', events=[self.v1_spawn('child', 'Task.')])
+            self.write_v1_session(directory, 'child.jsonl', 'child', parent='main', events=[
+                record('response_item', {'type': 'function_call', 'call_id': 'reused',
+                    'name': 'exec_command', 'arguments': 'first args'}, '2026-01-01T00:00:02Z'),
+                record('response_item', {'type': 'function_call', 'call_id': 'reused',
+                    'name': 'exec_command', 'arguments': 'conflicting args'}, '2026-01-01T00:00:03Z'),
+                record('response_item', {'type': 'function_call_output', 'call_id': 'reused',
+                    'output': 'first output'}, '2026-01-01T00:00:04Z'),
+                record('response_item', {'type': 'function_call_output', 'call_id': 'reused',
+                    'output': 'conflicting output'}, '2026-01-01T00:00:05Z'),
+            ])
+            report = self.collect(directory)
+            trace = next(m for m in report['messages'] if m['record_kind'] == 'tool_trace')
+            self.assertTrue(trace['conflict'])
+            self.assertEqual(trace['function_calls'], [
+                {'name': 'exec_command', 'arguments': 'first args', 'status': None},
+                {'name': 'exec_command', 'arguments': 'conflicting args', 'status': None},
+            ])
+            self.assertEqual(trace['function_call_outputs'], ['first output', 'conflicting output'])
+            self.assertEqual(trace['call_output_pairing'], 'unpaired')
+            self.assertEqual(trace['command_execution_pairing'], 'unpaired')
+            self.assertIsNone(trace['function_call'])
+            self.assertIsNone(trace['function_call_output'])
+
+    def test_v1_identical_tool_observations_in_distinct_turns_conflict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_v1_session(directory, 'main.jsonl', 'main', events=[self.v1_spawn('child', 'Task.')])
+            self.write_v1_session(directory, 'child.jsonl', 'child', parent='main', events=[
+                record('response_item', {'type': 'function_call', 'turn_id': 'turn-one', 'call_id': 'reused',
+                    'name': 'exec_command', 'arguments': 'same args'}, '2026-01-01T00:00:02Z'),
+                record('response_item', {'type': 'function_call_output', 'turn_id': 'turn-one', 'call_id': 'reused',
+                    'output': 'same output'}, '2026-01-01T00:00:03Z'),
+                record('response_item', {'type': 'function_call', 'turn_id': 'turn-two', 'call_id': 'reused',
+                    'name': 'exec_command', 'arguments': 'same args'}, '2026-01-01T00:00:04Z'),
+                record('response_item', {'type': 'function_call_output', 'turn_id': 'turn-two', 'call_id': 'reused',
+                    'output': 'same output'}, '2026-01-01T00:00:05Z'),
+            ])
+            report = self.collect(directory)
+            trace = next(m for m in report['messages'] if m['record_kind'] == 'tool_trace')
+            self.assertTrue(trace['conflict'])
+            self.assertEqual(trace['function_calls'], [
+                {'name': 'exec_command', 'arguments': 'same args', 'status': None},
+            ])
+            self.assertEqual(trace['function_call_outputs'], ['same output'])
+            self.assertEqual(len(trace['source_refs']), 4)
+            self.assertNotIn('_turn_ids', trace)
+            self.assertEqual({ref['turn_id'] for ref in trace['source_refs']}, {'turn-one', 'turn-two'})
+            self.assertEqual(trace['call_output_pairing'], 'unpaired')
+            self.assertEqual(trace['command_execution_pairing'], 'unpaired')
+
+    def test_v1_missing_or_blank_tool_ids_remain_distinct_unpaired_observations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_v1_session(directory, 'main.jsonl', 'main', events=[self.v1_spawn('child', 'Task.')])
+            self.write_v1_session(directory, 'child.jsonl', 'child', parent='main', events=[
+                record('response_item', {'type': 'function_call', 'name': 'exec_command', 'arguments': 'same'},
+                       '2026-01-01T00:00:02Z'),
+                record('response_item', {'type': 'function_call', 'id': 'call-no-correlation', 'call_id': '',
+                    'name': 'exec_command', 'arguments': 'same'}, '2026-01-01T00:00:03Z'),
+                record('response_item', {'type': 'function_call_output', 'output': 'same'}, '2026-01-01T00:00:04Z'),
+                record('response_item', {'type': 'function_call_output', 'id': 'output-no-correlation',
+                    'call_id': '', 'output': 'same'}, '2026-01-01T00:00:05Z'),
+                record('event_msg', {'type': 'item_completed', 'item': {'type': 'CommandExecution',
+                    'status': 'completed', 'aggregated_output': 'same'}}, '2026-01-01T00:00:06Z'),
+                record('event_msg', {'type': 'item_completed', 'item': {'type': 'CommandExecution',
+                    'id': '', 'status': 'completed', 'aggregated_output': 'same'}}, '2026-01-01T00:00:07Z'),
+            ])
+            report = self.collect(directory)
+            traces = [m for m in report['messages'] if m['record_kind'] == 'tool_trace']
+            self.assertEqual(len(traces), 6)
+            self.assertTrue(all(m['call_id'] is None for m in traces))
+            self.assertEqual(sum(m['source_refs'][0]['source_kind'] == 'function_call' for m in traces), 2)
+            self.assertEqual(sum(m['source_refs'][0]['source_kind'] == 'function_call_output' for m in traces), 2)
+            self.assertEqual(sum(m['source_refs'][0]['source_kind'] == 'command_execution' for m in traces), 2)
+            self.assertTrue(all(m['call_output_pairing'] == 'unpaired' for m in traces))
+            self.assertTrue(all(m['command_execution_pairing'] == 'unpaired' for m in traces))
+            self.assertNotIn('None', {m['id'] for m in traces})
 
     def test_projects_visible_root_and_addressed_tree_messages_but_not_tools_or_analysis(self):
         with tempfile.TemporaryDirectory() as directory:
