@@ -2741,6 +2741,7 @@ def read_native_hook_errors(log_dir: Path, session_id: str, since_epoch: float, 
                         "hook_event_name": str(event.get("hook_event_name") or "Unknown"),
                         "session_id": event_session or None,
                         "turn_id": event.get("turn_id"),
+                        "tool_call_id": event.get("tool_call_id") or event.get("call_id"),
                         "error": redact_log_detail(event.get("error")),
                         "path": str(path),
                         "line": line_number,
@@ -2749,6 +2750,283 @@ def read_native_hook_errors(log_dir: Path, session_id: str, since_epoch: float, 
             continue
     records.sort(key=lambda record: record["timestamp"])
     return records[-limit:]
+
+
+def _diagnose_event_tool_item(event: dict) -> tuple[dict, str] | None:
+    """Return a recorded tool item and its concrete source kind, if present."""
+    payload = event.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    item = payload
+    if event.get("type") == "event_msg" and payload.get("type") == "item_completed":
+        nested = payload.get("item")
+        if not isinstance(nested, dict):
+            return None
+        item = nested
+    elif event.get("type") != "response_item":
+        return None
+    item_type = item.get("type")
+    if item_type == "function_call":
+        return item, "function_call"
+    if item_type == "function_call_output":
+        return item, "function_call_output"
+    if item_type == "CommandExecution":
+        return item, "command_execution"
+    return None
+
+
+def _tool_input_command(arguments: object, tool_name: object) -> str | None:
+    """Extract a shell command where the recorded arguments expose one."""
+    parsed = arguments
+    if isinstance(arguments, str):
+        try:
+            candidate = json.loads(arguments)
+            if isinstance(candidate, dict):
+                parsed = candidate
+        except (TypeError, ValueError):
+            pass
+    if isinstance(parsed, dict):
+        for key in ("cmd", "command"):
+            if isinstance(parsed.get(key), str):
+                return parsed[key]
+    if isinstance(arguments, str) and str(tool_name or "").lower() in {"bash", "exec_command", "shell"}:
+        return arguments
+    return None
+
+
+def read_diagnose_tool_commands(path: Path, session_id: str, since_epoch: float, limit: int) -> dict:
+    """Stream a bounded set of exact tool inputs and their recorded results."""
+    report = {
+        "path": str(path),
+        "records_scanned": 0,
+        "malformed_records": 0,
+        "truncated": False,
+        "error": None,
+        "records": [],
+    }
+    grouped: dict[str, dict] = {}
+    try:
+        with open_session_text(path) as stream:
+            for line_number, line in enumerate(stream, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    event = json.loads(line)
+                    if not isinstance(event, dict):
+                        raise ValueError("event is not an object")
+                    if "payload" in event and not isinstance(event.get("payload"), dict):
+                        raise ValueError("event payload is not an object")
+                except (TypeError, ValueError):
+                    report["malformed_records"] += 1
+                    continue
+                record = _diagnose_event_tool_item(event)
+                if not record:
+                    continue
+                item, source_kind = record
+                timestamp_text = str(event.get("timestamp") or "")
+                timestamp = parse_iso(timestamp_text)
+                if timestamp is not None and timestamp.timestamp() < since_epoch:
+                    continue
+                report["records_scanned"] += 1
+                raw_call_id = item.get("call_id") if source_kind != "command_execution" else item.get("id")
+                call_id = raw_call_id.strip() if isinstance(raw_call_id, str) and raw_call_id.strip() else None
+                key = call_id if call_id else f"unpaired-line:{line_number}"
+                if key not in grouped:
+                    if len(grouped) >= limit:
+                        report["truncated"] = True
+                        continue
+                    grouped[key] = {
+                        "call_id": call_id,
+                        "tool_name": None,
+                        "input_observations": [],
+                        "function_outputs": [],
+                        "command_executions": [],
+                        "source_refs": [],
+                        "turn_ids": [],
+                    }
+                trace = grouped[key]
+                turn_id = conversation_turn_id(item) or conversation_turn_id(event.get("payload") or {})
+                if turn_id and turn_id not in trace["turn_ids"]:
+                    trace["turn_ids"].append(turn_id)
+                source_ref = {
+                    "session_id": session_id,
+                    "line": line_number,
+                    "event_id": str(item.get("id") or f"line:{line_number}"),
+                    "source_kind": source_kind,
+                    "timestamp": timestamp.isoformat() if timestamp else (timestamp_text or None),
+                    "turn_id": turn_id or None,
+                }
+                if source_ref not in trace["source_refs"]:
+                    trace["source_refs"].append(source_ref)
+                if source_kind == "function_call":
+                    observation = {
+                        "tool_name": item.get("name"),
+                        "arguments": item.get("arguments"),
+                        "command": _tool_input_command(item.get("arguments"), item.get("name")),
+                    }
+                    if observation not in trace["input_observations"]:
+                        trace["input_observations"].append(observation)
+                elif source_kind == "function_call_output":
+                    output = item.get("output")
+                    if output not in trace["function_outputs"]:
+                        trace["function_outputs"].append(output)
+                else:
+                    execution = {key: item.get(key) for key in ("status", "exit_code", "duration", "aggregated_output")}
+                    if execution not in trace["command_executions"]:
+                        trace["command_executions"].append(execution)
+    except (OSError, EOFError, subprocess.SubprocessError) as exc:
+        report["error"] = redact_log_detail(exc, 300)
+        return report
+
+    for trace in grouped.values():
+        conflicted = (
+            len(trace["input_observations"]) > 1
+            or len(trace["function_outputs"]) > 1
+            or len(trace["command_executions"]) > 1
+            or len(trace["turn_ids"]) > 1
+        )
+        input_observation = trace["input_observations"][0] if len(trace["input_observations"]) == 1 else None
+        command_execution = trace["command_executions"][0] if len(trace["command_executions"]) == 1 else None
+        function_output = trace["function_outputs"][0] if len(trace["function_outputs"]) == 1 else None
+        input_ref = next((ref for ref in trace["source_refs"] if ref["source_kind"] == "function_call"), None)
+        record = {
+            "call_id": trace["call_id"],
+            "tool_name": input_observation["tool_name"] if input_observation else None,
+            "arguments": input_observation["arguments"] if input_observation else None,
+            "command": input_observation["command"] if input_observation else None,
+            "input_source_ref": input_ref,
+            "result": {
+                "function_call_output": function_output,
+                "command_execution": command_execution,
+                "aggregated_output": command_execution.get("aggregated_output") if command_execution else None,
+            },
+            "source_refs": trace["source_refs"],
+            "turn_id": trace["turn_ids"][0] if len(trace["turn_ids"]) == 1 else None,
+            "time_scope": "in_window" if input_ref and parse_iso(str(input_ref.get("timestamp") or "")) else "unknown",
+            "conflict": conflicted,
+            "input_available": input_observation is not None,
+        }
+        report["records"].append(record)
+    report["records"].sort(key=lambda record: next((ref["line"] for ref in record["source_refs"] if ref["source_kind"] == "function_call"), record["source_refs"][0]["line"]))
+    return report
+
+
+def _hook_diagnostic_records(native_errors: list[dict], app_logs: dict) -> list[dict]:
+    hooks = []
+    for record in native_errors:
+        hooks.append({
+            "source": "omx_native_hook_log",
+            "type": record.get("type"),
+            "hook_event_name": record.get("hook_event_name") or "Unknown",
+            "session_id": record.get("session_id"),
+            "turn_id": record.get("turn_id"),
+            "tool_call_id": record.get("tool_call_id"),
+            "timestamp": record.get("timestamp"),
+            "message": record.get("error") or "",
+            "source_ref": {"path": record.get("path"), "line": record.get("line")},
+        })
+    for record in app_logs.get("records", []):
+        hook_text = " ".join((str(record.get("target") or ""), str(record.get("module_path") or ""), str(record.get("detail") or ""))).lower()
+        if "hook" not in hook_text:
+            continue
+        hooks.append({
+            "source": "codex_app_log",
+            "type": "codex_app_hook_diagnostic",
+            "hook_event_name": "Unknown",
+            "session_id": record.get("thread_id"),
+            "turn_id": None,
+            "tool_call_id": None,
+            "timestamp": record.get("timestamp"),
+            "message": record.get("detail") or "",
+            "source_ref": {"path": record.get("path"), "line": record.get("line")},
+        })
+    hooks.sort(key=lambda record: str(record.get("timestamp") or ""))
+    return hooks
+
+
+def correlate_hook_commands(native_errors: list[dict], app_logs: dict, rollout: dict, limit: int) -> dict:
+    """Pair hooks only by explicit, unique call IDs; keep proximity-only records tentative."""
+    commands = rollout.get("records", [])
+    hooks = _hook_diagnostic_records(native_errors, app_logs)
+    items = []
+    for hook in hooks[-limit:]:
+        key = hook.get("tool_call_id")
+        matching = [command for command in commands if key and command.get("call_id") == key]
+        unique = len(matching) == 1 and matching[0].get("input_available") and not matching[0].get("conflict")
+        if unique:
+            items.append({
+                "hook": hook,
+                "link_status": "linked",
+                "linked_commands": matching,
+                "unverified_candidates": [],
+                "evidence_gap": None,
+            })
+            continue
+        hook_time = parse_iso(str(hook.get("timestamp") or ""))
+        candidates = []
+        missing_scope = []
+        unknown_time_scope = False
+        for command in commands:
+            if command.get("conflict"):
+                continue
+            ref = command.get("input_source_ref") or {}
+            if command.get("time_scope") == "unknown":
+                unknown_time_scope = True
+                continue
+            command_turn = command.get("turn_id")
+            hook_turn = hook.get("turn_id")
+            command_time = parse_iso(str(ref.get("timestamp") or ""))
+            if not command_turn or not hook_turn:
+                missing_scope.append("turn_id")
+                continue
+            if command_turn != hook_turn or not command_time or not hook_time:
+                continue
+            age_seconds = (hook_time - command_time).total_seconds()
+            if 0 <= age_seconds <= 300:
+                candidate = {**command, "candidate_status": "unverified"}
+                candidates.append(candidate)
+        candidates = candidates[-limit:]
+        if candidates:
+            link_status = "unverified_candidates"
+        else:
+            link_status = "unlinked"
+        if matching and any(command.get("conflict") for command in matching):
+            gap = "A matching call id has conflicting command observations; no direct link was established."
+        elif key and not matching and rollout.get("truncated"):
+            gap = "No matching command input appears in the truncated --limit results; the omitted records may contain the link."
+        elif key and not matching:
+            gap = "The hook record's tool_call_id has no matching recorded command input."
+        elif candidates:
+            gap = "No unique explicit tool_call_id link was recorded; same-turn/time proximity is not proof that a command triggered the hook."
+        elif unknown_time_scope:
+            gap = "The --since eligibility of one or more recorded commands cannot be verified because timestamps are missing or invalid."
+        elif missing_scope:
+            gap = "Candidate scoping is unavailable because a turn_id is missing; no command was paired."
+        else:
+            gap = "No unique explicit command link or safely scoped preceding candidate was recorded."
+        items.append({
+            "hook": hook,
+            "link_status": link_status,
+            "linked_commands": [],
+            "unverified_candidates": candidates,
+            "evidence_gap": gap,
+        })
+    if rollout.get("truncated"):
+        gap = "Rollout command evidence is truncated at --limit; absence from the partial list cannot establish that no matching command was recorded."
+    elif not hooks:
+        gap = "No recorded hook advisory/failure was available for correlation; recorded commands do not establish a trigger by themselves."
+    elif rollout.get("error"):
+        gap = "Rollout command evidence is unavailable; no triggering command can be established."
+    elif not commands:
+        gap = "No recorded tool command input was available in the selected rollout window."
+    else:
+        gap = None
+    return {
+        "hooks": items,
+        "commands": commands,
+        "evidence_gap": gap,
+        "rollout": {key: value for key, value in rollout.items() if key != "records"},
+    }
 
 
 def read_small_json_file(path: Path, max_bytes: int = 4096) -> dict | None:
@@ -3012,6 +3290,22 @@ def render_diagnosis(report: dict) -> None:
     else:
         print("No matching warnings/errors were found in the selected time window.")
 
+    evidence = report.get("hook_command_evidence", {})
+    print("\n--- Hook advisory / recorded command evidence (read-only) ---")
+    for item in evidence.get("hooks", []):
+        hook = item["hook"]
+        print(f"{item['link_status']}: {hook['hook_event_name']} {hook['message']}")
+        for command in item.get("linked_commands", []):
+            print(f"  recorded command: {command.get('command')!r}")
+        for command in item.get("unverified_candidates", []):
+            print(f"  unverified candidate only (not causal proof): {command.get('command')!r}")
+        if item.get("evidence_gap"):
+            print(f"  evidence gap: {item['evidence_gap']}")
+    if evidence.get("evidence_gap"):
+        print(f"Evidence gap: {evidence['evidence_gap']}")
+    if evidence.get("rollout", {}).get("truncated"):
+        print("Rollout command scan: truncated at the configured --limit; absence of a command from the partial list is not evidence that it was not recorded.")
+
     pin_locks = report["omx_plugin_cache_pin_locks"]
     print("\n--- OMX plugin-cache live-pin locks (read-only) ---")
     if pin_locks.get("error"):
@@ -3066,6 +3360,8 @@ def run_diagnose(args: argparse.Namespace) -> int:
     log_dir = Path(args.omx_log_dir) if args.omx_log_dir else (Path(cwd) / ".omx" / "logs" if cwd else None)
     native_errors = read_native_hook_errors(log_dir, args.session_id, since_epoch, args.limit) if log_dir else []
     app_logs = read_codex_app_log_errors(Path(args.codex_log_db), args.session_id, since_epoch, args.limit)
+    rollout_commands = read_diagnose_tool_commands(path, args.session_id, since_epoch, args.limit)
+    hook_command_evidence = correlate_hook_commands(native_errors, app_logs, rollout_commands, args.limit)
     codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     pin_locks = read_omx_plugin_cache_pin_locks(codex_home, args.session_id)
     report = {
@@ -3081,6 +3377,7 @@ def run_diagnose(args: argparse.Namespace) -> int:
         "omx_native_hook_log_dir": str(log_dir) if log_dir else None,
         "omx_native_hook_errors": native_errors,
         "codex_app_logs": app_logs,
+        "hook_command_evidence": hook_command_evidence,
         "omx_plugin_cache_pin_locks": pin_locks,
         "summary": {
             "visible_hook_failures": visible_failures,
