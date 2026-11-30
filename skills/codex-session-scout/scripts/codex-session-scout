@@ -1333,6 +1333,7 @@ def read_session_header(path: Path, source_name: str) -> dict:
         "agent_type": "",
         "agent_nickname": "",
         "agent_path": "",
+        "multi_agent_version": "",
         "started_at": None,
         "cwd": "",
         "repo": "",
@@ -1356,6 +1357,7 @@ def read_session_header(path: Path, source_name: str) -> dict:
                 header["agent_type"] = extract_agent_type(payload)
                 header["agent_nickname"] = extract_agent_nickname(payload)
                 header["agent_path"] = extract_agent_path(payload)
+                header["multi_agent_version"] = str(payload.get("multi_agent_version") or "")
                 header["started_at"] = parse_iso(payload.get("timestamp") or obj.get("timestamp") or "")
                 header["cwd"] = find_path_hint(payload)
                 header["repo"] = derive_repo_hint(header["cwd"], payload.get("git"))
@@ -1606,7 +1608,7 @@ def conversation_session_tree(session_id: str, source: str) -> tuple[list[dict],
             sessions.append({
                 "id": selected_id, "title": str(entry.get("thread_name") or "(index-only session)"),
                 "kind": "unknown", "agent_type": "", "agent_nickname": "", "agent_path": "",
-                "parent_thread_id": "", "depth": depth, "path": None, "available": False,
+                "parent_thread_id": "", "multi_agent_version": "", "depth": depth, "path": None, "available": False,
             })
             warnings.append(f"Session log unavailable for index-only session {selected_id}; its conversation cannot be inspected.")
             continue
@@ -1619,6 +1621,7 @@ def conversation_session_tree(session_id: str, source: str) -> tuple[list[dict],
             "agent_nickname": header.get("agent_nickname") or "",
             "agent_path": header.get("agent_path") or "",
             "parent_thread_id": header.get("parent_thread_id") or "",
+            "multi_agent_version": header.get("multi_agent_version") or "",
             "depth": depth,
             "path": header.get("path"),
             "available": bool(header.get("path") and Path(header["path"]).is_file()),
@@ -1695,6 +1698,19 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
             item = payload.get("item") if isinstance(payload, dict) else None
             if isinstance(item, dict) and item.get("type") == "CollabAgentToolCall" and item.get("tool") == "spawn_agent":
                 spawn_prompt_count += 1
+
+    # V1 child logs lack participant paths and turn ordinals. They are eligible
+    # only when the parent's spawn event names that exact child session ID.
+    v1_children: set[str] = set()
+    v1_assignments: dict[str, tuple[int, dict]] = {}
+    for child in sessions:
+        if child.get("multi_agent_version") != "v1" or not child.get("parent_thread_id"):
+            continue
+        parent = session_by_id.get(child["parent_thread_id"])
+        spawn = parent_spawn_prompt(Path(parent["path"]) if parent and parent.get("path") else None, child["id"])
+        if spawn:
+            v1_children.add(child["id"])
+            v1_assignments[child["id"]] = (spawn["line"], spawn)
 
     # Establish child ownership only from turn-local attribution and assignment evidence.
     known_path_owners: dict[str, set[str]] = {}
@@ -1943,6 +1959,19 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
         warnings.append(f"Ambiguous participant path {path}; matching agent messages were not attributed.")
 
     per_file_records: dict[str, list[dict]] = {session["id"]: [] for session in sessions}
+    for child_id, (assignment_line, assignment) in v1_assignments.items():
+        child = session_by_id[child_id]
+        parent = session_by_id[child["parent_thread_id"]]
+        record = conversation_message_record(
+            record_kind="child_assignment", speaker_kind="main_agent", source_kind="parent_collab_agent_tool_call",
+            session=parent, line_number=assignment_line, event_id=str(assignment["id"]),
+            timestamp=assignment.get("timestamp"), text=assignment["text"], ownership="verified",
+            delivery="unknown")
+        record["recipient_session"] = {"id": child_id, "role": child["agent_type"],
+                                      "nickname": child["agent_nickname"]}
+        record["recording_session"] = {"id": parent["id"], "role": parent["agent_type"],
+                                        "nickname": parent["agent_nickname"], "agent_path": parent["agent_path"]}
+        per_file_records[parent["id"]].append(record)
     root = session_by_id.get(session_id)
     if root and root["available"] and root["kind"] == "main":
         try:
@@ -1984,6 +2013,124 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
     unscoped_agent_messages = 0
     for session in sessions:
         is_main = session["kind"] == "main" and session["id"] == session_id
+        is_v1_child = session["id"] in v1_children
+        if is_v1_child:
+            for line_number, event in event_sets.get(session["id"], []):
+                payload = event.get("payload") or {}
+                item = payload.get("item") if isinstance(payload.get("item"), dict) else payload
+                if event.get("type") == "event_msg" and payload.get("type") == "item_completed" and isinstance(item, dict):
+                    if item.get("type") == "UserMessage":
+                        text, markers = conversation_text(item.get("content"))
+                        per_file_records[session["id"]].append(conversation_message_record(
+                            record_kind="message", speaker_kind="user", source_kind="user_message",
+                            session=session, line_number=line_number, event_id=str(item.get("id") or ""),
+                            timestamp=event.get("timestamp"), text=text, content_markers=markers,
+                            turn_id=conversation_turn_id(payload)))
+                if event.get("type") == "event_msg" and payload.get("type") == "task_complete":
+                    last = payload.get("last_agent_message")
+                    text = last if isinstance(last, str) and last else "[completion message unavailable]"
+                    markers = [] if isinstance(last, str) and last else ["content_unavailable"]
+                    result = conversation_message_record(
+                        record_kind="child_result", speaker_kind="subagent", source_kind="task_complete",
+                        session=session, line_number=line_number, event_id=str(payload.get("id") or ""),
+                        timestamp=event.get("timestamp"), text=text, content_markers=markers,
+                        ownership="verified", completion="recorded_complete", delivery="unknown",
+                        turn_id=conversation_turn_id(payload))
+                    per_file_records[session["id"]].append(result)
+                    if markers:
+                        warnings.append(f"Subagent {session['id']} completed without an available final message; an unavailable-content marker was recorded.")
+                message = conversation_agent_message(event)
+                if message:
+                    per_file_records[session["id"]].append(conversation_message_record(
+                        record_kind="message", speaker_kind="subagent", source_kind=message["source_kind"],
+                        session=session, line_number=line_number, event_id=message["id"], timestamp=event.get("timestamp"),
+                        text=message["text"], content_markers=message["content_markers"], ownership="verified",
+                        delivery="unknown", turn_id=message["turn_id"]))
+                if event.get("type") == "response_item" and payload.get("type") == "message" and payload.get("role") == "assistant" and payload.get("phase") == "commentary":
+                    text, markers = conversation_text(payload.get("content"))
+                    per_file_records[session["id"]].append(conversation_message_record(
+                        record_kind="message", speaker_kind="subagent", source_kind="assistant_commentary",
+                        session=session, line_number=line_number, event_id=str(payload.get("id") or ""),
+                        timestamp=event.get("timestamp"), text=text, content_markers=markers,
+                        ownership="verified", delivery="unknown", turn_id=conversation_turn_id(payload)))
+            calls: dict[str, dict] = {}
+            for line_number, event in event_sets.get(session["id"], []):
+                payload = event.get("payload") or {}
+                if not isinstance(payload, dict):
+                    continue
+                item = payload.get("item") if isinstance(payload.get("item"), dict) else payload
+                kind = item.get("type") if isinstance(item, dict) else ""
+                if kind not in ("function_call", "function_call_output", "CommandExecution"):
+                    continue
+                raw_call_id = item.get("id") if kind == "CommandExecution" else item.get("call_id")
+                call_id = str(raw_call_id) if isinstance(raw_call_id, str) and raw_call_id.strip() else None
+                # Without the stable correlation key, preserve this source event
+                # as its own unpaired observation; never merge on text or `id`.
+                observation_key = call_id if call_id is not None else f"unpaired-line:{line_number}"
+                trace = calls.setdefault(observation_key, {"call_id": call_id, "function_calls": [],
+                    "function_call_outputs": [], "command_executions": [], "source_refs": [],
+                    "_turn_ids": [],
+                    "_line": line_number, "_timestamp": event.get("timestamp"),
+                    "_sort_time": parse_iso(str(event.get("timestamp") or ""))})
+                turn_id = conversation_turn_id(payload)
+                if turn_id and turn_id not in trace["_turn_ids"]:
+                    trace["_turn_ids"].append(turn_id)
+                source_kind = {"function_call": "function_call", "function_call_output": "function_call_output",
+                               "CommandExecution": "command_execution"}[kind]
+                ref = {"session_id": session["id"], "line": line_number,
+                       "event_id": str(item.get("id") or f"line:{line_number}"), "source_kind": source_kind,
+                       "timestamp": event.get("timestamp"), "turn_id": turn_id}
+                if ref not in trace["source_refs"]:
+                    trace["source_refs"].append(ref)
+                if kind == "function_call":
+                    observation = {"name": item.get("name"), "arguments": item.get("arguments"), "status": item.get("status")}
+                    collection = trace["function_calls"]
+                elif kind == "function_call_output":
+                    observation = item.get("output")
+                    collection = trace["function_call_outputs"]
+                else:
+                    observation = {key: item.get(key) for key in ("status", "exit_code", "duration", "aggregated_output")}
+                    collection = trace["command_executions"]
+                if observation not in collection:
+                    collection.append(observation)
+            for observation_key, trace in calls.items():
+                trace["record_kind"] = "tool_trace"
+                trace["speaker_kind"] = "subagent"
+                trace["source_kind"] = "tool_trace"
+                trace["id"] = trace["call_id"] or f"line:{trace['_line']}"
+                trace["turn_id"] = ""
+                trace["timestamp"] = trace.pop("_timestamp")
+                parsed_timestamp = trace["_sort_time"]
+                trace["timestamp_valid"] = bool(parsed_timestamp is not None and parsed_timestamp.tzinfo is not None and parsed_timestamp.utcoffset() is not None)
+                if trace["timestamp_valid"]:
+                    trace["_sort_time"] = parsed_timestamp.astimezone(timezone.utc)
+                trace["order_basis"] = "timestamp_head_merge" if trace["timestamp_valid"] else "source_line_fallback"
+                trace["depth"] = session["depth"]
+                trace["ownership"] = "verified"
+                trace["completion"] = "not_applicable"
+                trace["delivery"] = "not_applicable"
+                trace["recording_session"] = {"id": session["id"], "role": session["agent_type"], "nickname": session["agent_nickname"], "agent_path": session["agent_path"]}
+                conflicted = (any(len(trace[key]) > 1 for key in ("function_calls", "function_call_outputs", "command_executions"))
+                              or len(trace["_turn_ids"]) > 1)
+                trace["conflict"] = conflicted
+                trace["function_call"] = trace["function_calls"][0] if len(trace["function_calls"]) == 1 else None
+                trace["function_call_output"] = trace["function_call_outputs"][0] if len(trace["function_call_outputs"]) == 1 else None
+                trace["command_execution"] = trace["command_executions"][0] if len(trace["command_executions"]) == 1 else None
+                trace["tool_name"] = trace["function_call"].get("name") if trace["function_call"] else None
+                trace["arguments"] = trace["function_call"].get("arguments") if trace["function_call"] else None
+                trace["output"] = trace["function_call_output"]
+                trace["call_output_pairing"] = "paired" if not conflicted and trace["function_call"] and trace["function_call_output"] is not None else "unpaired"
+                trace["command_execution_pairing"] = "paired" if not conflicted and trace["function_call"] and trace["command_execution"] else "unpaired"
+                trace["text"] = json.dumps({"tool": trace["tool_name"], "arguments": trace["arguments"],
+                                            "output": trace["output"], "command_execution": trace["command_execution"],
+                                            "conflicting_observations": conflicted, "function_calls": trace["function_calls"],
+                                            "function_call_outputs": trace["function_call_outputs"],
+                                            "command_executions": trace["command_executions"]}, ensure_ascii=False)
+                trace["content_markers"] = []
+                trace["_sort_time"] = trace["_sort_time"] if isinstance(trace["_sort_time"], datetime) else None
+                trace.pop("_turn_ids", None)
+                per_file_records[session["id"]].append(trace)
+            continue
         for line_number, event in event_sets.get(session["id"], []):
             payload = event.get("payload") or {}
             if not isinstance(payload, dict):
@@ -2040,6 +2187,8 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
     # task_complete after the proof boundary. Inherited history is never promoted.
     for session in sessions:
         if session["kind"] != "subagent":
+            continue
+        if session["id"] in v1_children:
             continue
         events = event_sets.get(session["id"], [])
         if session["id"] not in owned_turns:
@@ -2248,8 +2397,9 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
 
     if unscoped_agent_messages:
         warnings.append(f"Omitted {unscoped_agent_messages} agent message(s) because neither participant could be matched to this session tree.")
-    if spawn_prompt_count:
-        warnings.append(f"Excluded {spawn_prompt_count} spawn tool-call preview(s); V1 prompts in CollabAgentToolCall are not treated as delivered agent messages.")
+    unmatched_spawn_previews = max(0, spawn_prompt_count - len(v1_assignments))
+    if unmatched_spawn_previews:
+        warnings.append(f"Excluded {unmatched_spawn_previews} spawn tool-call preview(s) without a matching V1 child session; prompts are not treated as delivered peer messages.")
     warnings.append("Local logs can be partial; this output is not guaranteed to contain the complete server-side conversation.")
 
     for session_id_key, records in per_file_records.items():
@@ -2284,14 +2434,18 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
             selected = min(heads, key=lambda head: (head[0], head[2]["_line"]))
         key, index, item = selected
         positions[key] = index + 1
-        source_family = "agent_message" if item["source_kind"].startswith("agent_message") else item["source_kind"]
-        identity = (source_family, item["id"], item.get("author"), item.get("recipient"), item["text"])
-        collision_identity = (source_family, item["id"], item.get("author"), item.get("recipient"))
+        source_family = "agent_message" if item["source_kind"].startswith("agent_message") or item["source_kind"] == "assistant_commentary" else item["source_kind"]
+        identity = (source_family, item["id"], item["author"] if item.get("author") else item["recording_session"]["id"], item.get("recipient"), item["text"])
+        collision_identity = (source_family, item["id"], item["author"] if item.get("author") else item["recording_session"]["id"], item.get("recipient"))
+        if item["record_kind"] == "child_assignment":
+            child_target = (item.get("recipient_session") or {}).get("id")
+            identity += (child_target,)
+            collision_identity += (child_target,)
         if source_family == "agent_message":
             turn_identity = item.get("turn_id") or (item["recording_session"]["id"], item["_line"])
             identity += (turn_identity,)
             collision_identity += (turn_identity,)
-        if item["record_kind"] == "child_result":
+        if item["record_kind"] in ("child_result", "tool_trace"):
             result_identity = (item["recording_session"]["id"], item.get("turn_id"))
             identity += result_identity
             collision_identity += result_identity
@@ -2353,6 +2507,10 @@ def render_conversation(report: dict, max_chars: int = 1200) -> str:
         kind = item["speaker_kind"]
         if item["record_kind"] == "child_result":
             label = f"SUBAGENT-RESULT {item['recording_session'].get('role') or 'unknown'}"
+        elif item["record_kind"] == "child_assignment":
+            label = "CHILD-ASSIGNMENT-PREVIEW"
+        elif item["record_kind"] == "tool_trace":
+            label = f"SUBAGENT-TOOL {item.get('tool_name') or 'unknown'}"
         elif kind == "user":
             label = "USER"
         elif kind == "main_agent":

@@ -214,9 +214,9 @@ result was delivered to its parent. JSON keeps `record_kind`, `speaker_kind`,
 event `source_kind`, recording-session provenance, ownership, completion,
 delivery, timestamps, and ordering basis separate.
 
-A `child_result` is stricter than an addressed message. Verified child results
-require a valid paginated child `session_meta` boundary: matching child/parent
-IDs, `history_mode=paginated`, and a non-negative integer
+For V2 child sessions, a `child_result` is stricter than an addressed message.
+Verified V2 child results require a valid paginated child `session_meta`
+boundary: matching child/parent IDs, `history_mode=paginated`, and a non-negative integer
 `subagent_history_start_ordinal`. Child-local events must have valid,
 strictly increasing file-global ordinals at or after that boundary; earlier
 inherited history is not evidence. Recorded child `final_answer` events remain
@@ -228,10 +228,28 @@ instead of relying on a dual-log text match. Some real child finals may
 therefore be absent from verified results even when their addressed messages
 are visible.
 
-Tool calls/results and assistant analysis are excluded. In particular, a V1
-`spawn_agent` prompt stored inside a `CollabAgentToolCall` is a tool-call
-preview, not proof of a delivered agent message, so it is omitted. Encrypted
-payloads and non-text blocks are marked unavailable/omitted, never decrypted.
+For V1 child sessions, Scout uses only exact `receiver_thread_ids` links from
+the parent's `spawn_agent` record to select assignment previews. The preview is
+reported separately as `child_assignment`, not as a user task or delivered
+peer message (`delivery=unknown`). Child-local readable `UserMessage`,
+`AgentMessage`, and assistant commentary records can be shown without V2
+participant paths or ordinals. V1 child results come only from that child's
+`task_complete`; a missing final is explicitly marked unavailable. Tool traces
+pair `function_call`, `function_call_output`, and `CommandExecution` by stable
+call ID only; missing execution evidence remains unpaired. No text-only
+pairing/deduplication is used. Assistant reasoning is excluded.
+
+V1 child messages and tool traces are extracted when `conversation` is invoked
+on the main/root session whose tree contains the parent's
+`receiver_thread_ids` assignment. Invoking `conversation` with a child ID does
+not include its parent or siblings; use the main/root ID for the V1 subtree.
+
+Selected stored text and tool arguments/results are returned exactly as logged,
+including credential-like values; there is no implicit redaction or runtime
+warning. Treat output as sensitive. Scout does not upload logs or decrypt
+encrypted payloads. Use `fetch` as the raw-log escape hatch when the compact
+projection does not expose the needed event details. Encrypted payloads and
+non-text blocks are marked unavailable/omitted, never decrypted.
 Timestamps are ordering hints: the deterministic merge preserves source-line
 order within each file and reports missing/regressing timestamps. Local logs
 may be incomplete; coverage warnings are part of the result, which is not
