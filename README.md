@@ -125,7 +125,11 @@ same-inode `.reclaim` link remains—a state that can prevent required pin
 registration and make a hook exit before native-hook error logging. The command
 never removes locks or pin files. A generic TUI message still does not identify
 the failing event by itself; the output distinguishes direct evidence from a
-likely pin-registration cause.
+likely pin-registration cause. It also reports recorded rollout tool inputs/results
+alongside hook advisories: only a unique explicit shared tool-call id is a direct
+link. Same-turn, preceding-time matches are shown separately as unverified
+candidates with an evidence gap; proximity is not proof of causation. This
+correlation reads local records only and does not execute recorded commands.
 
 ## Agent Type
 
