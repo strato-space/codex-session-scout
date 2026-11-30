@@ -17,6 +17,25 @@ Typical uses:
 - review user requests and recorded final replies in chronological order, preserving all extracted text without display truncation
 - investigate generic `Hook failed` messages using local session, OMX, Codex app-log, and optional tmux evidence
 
+## Choose the evidence source
+
+Use Scout when the question is about what local Codex session logs recorded:
+requests, replies, child assignments/results, tool events, activity metadata,
+or a logged hook failure. Local logs can be incomplete; a recorded reply or
+tool event is evidence of what was logged, not proof that a request was
+fulfilled, a command succeeded in the external world, or every server-side
+message was captured.
+
+Use repository inspection for questions about current source code, tests,
+configuration, or symbol relationships. When native Codex role routing is
+available, prefer the lightweight `explore` role for file/symbol/pattern
+mapping. Use the configured `explore` role defaults; low-to-medium effort is
+generally sufficient for straightforward lookup. Use a portable read-only
+subagent when that role is unavailable. If subagents are unavailable or the
+lookup is simple, inspect the repository directly with search and file-reading
+tools. These are alternatives, not prerequisites: Scout and this skill do not
+require OMX.
+
 ## Commands
 
 Run the bundled tool directly:
@@ -55,6 +74,32 @@ Use full-text matching across raw session JSONL:
 ```bash
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --source all --fulltext 'codex-plugin-session-repair-2026-03-21.md' --columns id,title
 ```
+
+Use a distinctive URL, identifier, or phrase to locate candidate sessions,
+then inspect a match with `transcript`, `conversation`, or `fetch` depending on
+whether you need the authored exchange, child-tree evidence, or raw events:
+
+```bash
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --source all --fulltext 'https://github.com/openai/codex/issues/28058' --columns id,title
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --source live --fulltext 'scout-9' --status completed --columns id,title
+```
+
+`--fulltext` is a case-insensitive literal substring; `--fulltext-regex` is
+grep-style regex. `--source live` excludes archives and `--source all` includes
+them. Full-text and supplied metadata/status filters intersect; repeated
+values in a repeatable filter dimension are ORed. When `rg` is usable, literal
+queries narrow candidate files; regex-only searches use Python's exact regex
+semantics over session paths. If `rg` is missing or fails, Scout scans literal
+queries with its Python matcher, which also handles zstd files. There is no
+persistent search index/cache; additions, edits, and deletions are visible on
+the next invocation. Historical synthetic benchmark runs against the pinned
+previous implementation measured 9.48×–13.52× and 3.96×–5.23×. The latest
+stable-metadata rerun measured 2.50×–2.87× repeated-median per-query speedups
+(2.641× overall median) with exact stable result/metadata equality, including
+`agent_nickname`; only time-derived `age`/`live_age` are excluded.
+Fresh-process timings are not cold-storage measurements. See
+[`benchmarks/scout-9-benchmark-2026-11-30.md`](../../benchmarks/scout-9-benchmark-2026-11-30.md)
+for method and limits.
 
 Use regex matching across raw session JSONL:
 
@@ -140,6 +185,28 @@ uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout conversa
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout conversation SESSION_ID --format json
 ```
 
+For a focused search of exact child assignment/result text, add filters:
+
+```bash
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout conversation ROOT_SESSION_ID \
+  --keyword 'auth timeout' --keyword 'retry' --role executor \
+  --session-id CHILD_SESSION_ID --status completed
+```
+
+`--keyword` is a literal, case-insensitive substring over `child_assignment`
+and `child_result` text, not regex or semantic search. Role is a
+case-insensitive exact match; child session ID is exact; status is derived from
+local log/index evidence (`completed`, `running`, `stale`, or `unknown` when
+evidence is unavailable). Repeated values in one dimension are ORed, while
+different dimensions are ANDed. Filtered compact output shows only matching
+children/records, an explicit no-match message, and discovered-tree coverage
+counts for excluded children, missing finals, child/parent partial logs, and
+attribution-gap warning entries. The denominator is the metadata-discovered
+session tree, not exhaustive server-side history. Filtered JSON retains full
+matching text and source provenance. These options
+do not change the default conversation output when omitted; status does not
+depend on a readable final.
+
 Compact output defaults to 1200 Unicode code points per message. `--max-chars
 N` sets a different limit; `0` means unlimited. Truncation is an exact prefix
 with original length and source reference. JSON always preserves full extracted
@@ -166,13 +233,40 @@ main/root session whose tree contains the parent's `receiver_thread_ids`
 assignment. Running `conversation` with a child ID does not include its parent
 or siblings; use the main/root ID for the V1 subtree.
 
-Selected stored text, including tool arguments/results and credential-like
-values, is returned as-is: there is no implicit redaction or runtime warning.
-Treat output as sensitive. Scout does not upload logs or decrypt encrypted
-payloads. Use `fetch` as the raw-log escape hatch when the projection lacks
-needed details. Encrypted and non-text content is marked unavailable. Local
-logs can be incomplete; read coverage warnings and do not present the output as
-an exhaustive server transcript.
+The observed V1 assignment is a `spawn_agent` call whose `receiver_thread_ids`
+selects its target child; the associated stored prompt is only an assignment
+preview. Child-local `UserMessage`, `AgentMessage`, and assistant commentary
+are separate records, while a result is supported only by that child's
+`task_complete`. Tool traces retain recorded `function_call` name/arguments
+and its `function_call_output`, paired by stable `call_id`; a matching
+`CommandExecution` may add status, exit code, duration, and output. Missing or
+conflicting links remain unpaired/unknown. Use `fetch` when the projection
+omits raw event fields; raw presence still does not prove delivery or external
+execution.
+
+For V2, distinguish discovering a child/session from recovering its local
+message text. Scout may extract ordinary locally readable `AgentMessage`
+content; it attributes participants only where explicit author/recipient
+paths support the mapping, while missing or mismatched links remain unknown. Some recognized
+collaboration calls also record an optional readable `task_message` audit
+copy; Scout exposes only that recorded copy and its source reference. It is
+not decrypted payload, cryptographic verification, proof of delivery, or an
+exhaustive conversation. The ordinary V2 `message` argument may be opaque; no
+decryption or inference is attempted in conversation/overview projections,
+opaque payloads remain unavailable there, and lifecycle records are not
+conversation text or child results. Use `fetch` to inspect the raw event shape,
+not to recover opaque plaintext; raw output may print logged ciphertext or
+opaque values as-is, so treat it as sensitive.
+
+Conversation/overview projection text, including tool arguments/results and
+credential-like values, is returned as-is: there is no implicit redaction or
+runtime warning. Treat output as sensitive. The projections do not upload logs
+or decrypt encrypted payloads; encrypted and non-text content is marked
+unavailable there. Use `fetch` as the raw-log escape hatch when a projection
+lacks needed details. Raw `fetch` output may contain and print logged
+ciphertext or opaque values as-is; it cannot recover plaintext. Local logs can
+be incomplete; read coverage warnings and do not present the output as an
+exhaustive server transcript.
 
 For V2 child sessions, a verified `child_result` requires a valid paginated
 child `session_meta` boundary: matching child/parent IDs,
@@ -203,11 +297,12 @@ It shows a final answer only when the session has a recorded terminal
 earlier or intermediate assistant message as the final.
 
 Native Codex `EncryptedContent` blocks are opaque encrypted payloads, not
-assumed-to-be-plain-Base64 text. If no linked parent spawn preview exists,
-preserve any readable message header and show an unavailable marker for the
-payload; do not attempt to decrypt or print the ciphertext. The status labels
-are inferred from local log time and terminal events, not a direct
-process-liveness check.
+assumed-to-be-plain-Base64 text. In the overview projection, if no linked
+parent spawn preview exists, preserve any readable message header and show an
+unavailable marker for the payload; do not attempt to decrypt or render the
+ciphertext as plaintext. The status labels are inferred from local log time
+and terminal events, not a direct process-liveness check. Raw `fetch` output
+may still print ciphertext as logged.
 
 The first command lists chronological user-authored messages without tool output;
 select one or more exact IDs (repeat `--message`) to include available final

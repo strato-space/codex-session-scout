@@ -9,6 +9,7 @@ import gzip
 import json
 import os
 import re
+import functools
 import shutil
 import sqlite3
 import stat
@@ -586,9 +587,20 @@ def rg_file_matches(
     if shutil.which("rg") is None:
         return None
 
+    # Rust regex word-boundary and case-insensitive semantics are not a
+    # guaranteed superset of Python's `re` semantics (for example, Python
+    # treats combining marks differently for `\b`). Regex-only searches must
+    # therefore use the exact Python matcher over all paths. If a literal
+    # query is also present, it remains a safe candidate restriction; the
+    # regex is still checked only by session_text_matches().
+    if fulltext_regexes and not fulltext_query:
+        return None
+
     roots = [str(root) for _, root in source_roots if root.exists()]
     if not roots:
         return set()
+
+    common_args = ["--hidden", "--no-ignore", "--no-config", "--search-zip"]
 
     def run_rg(args: list[str]) -> set[Path] | None:
         try:
@@ -609,31 +621,67 @@ def rg_file_matches(
 
     matched: set[Path] | None = None
     if fulltext_query:
-        query_args = [
-            "rg",
-            "-l",
-            "-i",
-            "--fixed-strings",
-            "--search-zip",
-            fulltext_query,
-            *roots,
-        ]
-        query_set = run_rg(query_args)
-        if query_set is None:
+        query_candidates: set[Path] = set()
+        variants = list(dict.fromkeys((fulltext_query, fulltext_query.casefold())))
+        for variant in variants:
+            query_set = run_rg(["rg", "-l", "-i", "--fixed-strings", *common_args, "-e", variant, *roots])
+            if query_set is None:
+                return None
+            query_candidates.update(query_set)
+        expansion_set = run_rg(["rg", "-l", *common_args, "-e", unicode_casefold_expansion_pattern(), *roots])
+        if expansion_set is None:
             return None
-        matched = query_set
-
-    if fulltext_regexes:
-        regex_args = ["rg", "-l", "-i", "--search-zip"]
-        for pattern in fulltext_regexes:
-            regex_args.extend(["-e", pattern.pattern])
-        regex_args.extend(roots)
-        regex_set = run_rg(regex_args)
-        if regex_set is None:
-            return None
-        matched = regex_set if matched is None else matched.intersection(regex_set)
+        query_candidates.update(expansion_set)
+        matched = query_candidates
 
     return matched if matched is not None else set()
+
+
+@functools.lru_cache(maxsize=1)
+def unicode_casefold_expansion_pattern() -> str:
+    """Return an rg character class covering every multi-codepoint casefold."""
+    escaped = (f"\\x{{{codepoint:x}}}" for codepoint in range(sys.maxunicode + 1)
+               if len(chr(codepoint).casefold()) > 1)
+    return "[" + "".join(escaped) + "]"
+
+
+def iter_fulltext_candidate_paths(
+    source_roots: list[tuple[str, Path]],
+    rg_matches: set[Path],
+) -> list[tuple[str, Path]] | None:
+    """Resolve ripgrep hits to their source roots and retain zstd fallbacks.
+
+    Returning None means a hit could not be safely attributed to one of the
+    requested roots; callers should then preserve the conservative full scan.
+    """
+
+    candidates: list[tuple[str, Path]] = []
+    resolved_roots = [(source_name, root, root.resolve()) for source_name, root in source_roots if root.exists()]
+    for matched_path in sorted(rg_matches):
+        if not matched_path.is_file():
+            continue
+        if not matched_path.name.endswith((".jsonl", ".jsonl.gz", ".jsonl.zst")):
+            continue
+        owners: list[tuple[str, Path]] = []
+        for source_name, root, resolved_root in resolved_roots:
+            try:
+                relative_path = matched_path.relative_to(resolved_root)
+            except ValueError:
+                continue
+            candidate_path = root / relative_path
+            if candidate_path.is_file():
+                owners.append((source_name, candidate_path))
+        if not owners:
+            return None
+        candidates.extend(owners)
+
+    # Enumerate baseline-supported session paths to retain zstd streams and
+    # lexical file symlinks that ripgrep may omit; only these candidates are
+    # then exact-checked by the existing Python matcher.
+    for source_name, path in iter_session_paths(source_roots):
+        if path.is_symlink() or (path.name.endswith(".jsonl.zst") and path.resolve() not in rg_matches):
+            candidates.append((source_name, path))
+    return candidates
 
 
 def session_status(record: dict, now: datetime, running_window_seconds: int) -> str:
@@ -674,7 +722,14 @@ def collect_sessions(
             indexed_candidate_ids = matched_ids
     records: list[dict] = []
     seen_ids: set[str] = set()
-    for source_name, path in iter_session_paths(source_roots):
+    session_paths = None
+    conservative_full_scan = False
+    if rg_matches is not None and (fulltext_query or fulltext_regexes):
+        session_paths = iter_fulltext_candidate_paths(source_roots, rg_matches)
+        conservative_full_scan = session_paths is None
+    for source_name, path in (
+        session_paths if session_paths is not None else iter_session_paths(source_roots)
+    ):
         session_id_from_name = extract_id_from_filename(path.name)
         try:
             path_stat = path.stat()
@@ -696,10 +751,11 @@ def collect_sessions(
             continue
         if fulltext_query or fulltext_regexes:
             path_resolved = path.resolve()
-            if rg_matches is not None:
+            if rg_matches is not None and not conservative_full_scan:
                 if path_resolved in rg_matches:
-                    pass
-                elif path.name.endswith(".jsonl.zst"):
+                    if not session_text_matches(path, fulltext_query, fulltext_regexes):
+                        continue
+                elif path.is_symlink() or path.name.endswith(".jsonl.zst"):
                     if not session_text_matches(path, fulltext_query, fulltext_regexes):
                         continue
                 else:
@@ -717,6 +773,9 @@ def collect_sessions(
         if record["id"]:
             seen_ids.add(record["id"])
 
+    if fulltext_query or fulltext_regexes:
+        return records
+
     for session_id, entry in index_entries.items():
         if session_id in seen_ids:
             continue
@@ -728,8 +787,6 @@ def collect_sessions(
         if not include_untitled and record["title"] == "(untitled session)":
             continue
         if not matches_query(record, query, regexes, cwd_query, cwd_regexes, repo_query, repo_regexes):
-            continue
-        if fulltext_query or fulltext_regexes:
             continue
         if status_filter == {"running"}:
             continue
@@ -1500,32 +1557,55 @@ def read_conversation_events(path: Path) -> tuple[list[tuple[int, dict]], int, s
     return events, malformed, None
 
 
-def conversation_text(content: object) -> tuple[str, list[str]]:
-    """Extract readable content and safe markers, never exposing encrypted payload bytes."""
+def conversation_text_parts(
+    content: object, *, include_search_text: bool = True,
+) -> tuple[str, str, list[str]]:
+    """Return display text, source-readable text, and safe markers."""
     if isinstance(content, str):
-        return content, []
+        return content, content, []
     if not isinstance(content, list):
-        return "", ["content_unavailable"]
-    parts = []
+        return "", "", ["content_unavailable"]
+    display_parts = []
+    source_parts = []
     markers = []
     for block in content:
         if not isinstance(block, dict):
             continue
         block_type = str(block.get("type") or "")
         if block_type == "encrypted_content" or "encrypted_content" in block:
-            parts.append("[encrypted payload unavailable]")
+            display_parts.append("[encrypted payload unavailable]")
             markers.append("encrypted_content_unavailable")
         elif isinstance(block.get("text"), str):
-            parts.append(block["text"])
+            display_parts.append(block["text"])
+            if include_search_text:
+                source_parts.append(block["text"])
         elif block_type:
-            parts.append(f"[non-text content omitted: {block_type}]")
+            display_parts.append(f"[non-text content omitted: {block_type}]")
             markers.append(f"non_text:{block_type}")
-    if not parts:
+    if not display_parts:
         markers.append("content_unavailable")
-    return "\n".join(parts), markers
+    return "\n".join(display_parts), "\n".join(source_parts), markers
 
 
-def conversation_agent_message(event: dict) -> dict | None:
+def conversation_text(content: object) -> tuple[str, list[str]]:
+    """Extract safe display text and markers, never exposing encrypted payload bytes."""
+    display_text, _, markers = conversation_text_parts(content, include_search_text=False)
+    return display_text, markers
+
+
+def conversation_search_text(message: dict) -> str:
+    """Return only source-recorded text, not display placeholders."""
+    if "_searchable_text" in message:
+        return str(message.get("_searchable_text") or "")
+    markers = message.get("content_markers", [])
+    if any(marker in {"content_unavailable", "content_unavailable_or_attachment",
+                      "encrypted_content_unavailable"}
+           or str(marker).startswith("non_text:") for marker in markers):
+        return ""
+    return str(message.get("text") or "")
+
+
+def conversation_agent_message(event: dict, *, include_search_text: bool = False) -> dict | None:
     """Normalize only persisted inter-agent messages, not tool calls or tool results."""
     payload = event.get("payload") or {}
     if not isinstance(payload, dict):
@@ -1542,9 +1622,10 @@ def conversation_agent_message(event: dict) -> dict | None:
         source_kind = "agent_message_item"
     else:
         return None
-    text, markers = conversation_text(item.get("content"))
+    text, searchable_text, markers = conversation_text_parts(
+        item.get("content"), include_search_text=include_search_text)
     turn_id = conversation_turn_id(item) or conversation_turn_id(payload)
-    return {
+    result = {
         "id": str(item.get("id") or ""),
         "author": str(item.get("author") or "").strip(),
         "recipient": str(item.get("recipient") or "").strip(),
@@ -1552,6 +1633,41 @@ def conversation_agent_message(event: dict) -> dict | None:
         "text": text,
         "content_markers": markers,
         "source_kind": source_kind,
+    }
+    if include_search_text:
+        result["_searchable_text"] = searchable_text
+    return result
+
+
+def conversation_v2_audit_copy(event: dict) -> dict | None:
+    """Extract only an explicitly persisted V2 task_message audit copy.
+
+    The ordinary V2 ``message`` argument is encrypted by default and is never
+    treated as readable text here. ``task_message`` is an optional sender-side
+    audit copy described by the referenced upstream report; it is not proof
+    that the delivered payload matches or was decrypted from that copy.
+    """
+    payload = event.get("payload") or {}
+    if (event.get("type") != "response_item" or not isinstance(payload, dict)
+            or payload.get("type") != "function_call"
+            or payload.get("name") not in {"spawn_agent", "send_message", "followup_task"}):
+        return None
+    arguments = payload.get("arguments")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (ValueError, TypeError):
+            return {"call_id": str(payload.get("call_id") or payload.get("id") or ""),
+                    "event_id": str(payload.get("id") or ""),
+                    "audit_copy": None, "has_message": False}
+    if not isinstance(arguments, dict):
+        arguments = {}
+    audit_copy = arguments.get("task_message")
+    return {
+        "call_id": str(payload.get("call_id") or payload.get("id") or ""),
+        "event_id": str(payload.get("id") or ""),
+        "audit_copy": audit_copy if isinstance(audit_copy, str) and audit_copy else None,
+        "has_message": "message" in arguments,
     }
 
 
@@ -1669,17 +1785,29 @@ def conversation_message_record(
     }
 
 
-def collect_conversation(session_id: str, source: str = "all") -> dict | None:
+def collect_conversation(
+    session_id: str,
+    source: str = "all",
+    child_filters: dict | None = None,
+    running_window_seconds: int = 300,
+) -> dict | None:
     """Project a compact, provenance-preserving conversation from local session logs."""
     discovered = conversation_session_tree(session_id, source)
     if discovered is None:
         return None
     sessions, headers, warnings = discovered
+    attribution_gap_warning_entries: list[str] = []
+
+    def add_warning(message: str, *, category: str = "general") -> None:
+        warnings.append(message)
+        if category == "attribution_gap":
+            attribution_gap_warning_entries.append(message)
+
     session_by_id = {session["id"]: session for session in sessions}
     event_sets: dict[str, list[tuple[int, dict]]] = {}
     malformed_by_session = {}
     unreadable = set()
-    spawn_prompt_count = 0
+    spawn_preview_events: set[tuple[str, int]] = set()
     for session in sessions:
         path = session.get("path")
         if not path or not session.get("available"):
@@ -1693,16 +1821,17 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
             unreadable.add(session["id"])
             session["available"] = False
             warnings.append(f"Could not read session {session['id']}: {error}")
-        for _, event in events:
+        for line_number, event in events:
             payload = event.get("payload") or {}
             item = payload.get("item") if isinstance(payload, dict) else None
             if isinstance(item, dict) and item.get("type") == "CollabAgentToolCall" and item.get("tool") == "spawn_agent":
-                spawn_prompt_count += 1
+                spawn_preview_events.add((session["id"], line_number))
 
     # V1 child logs lack participant paths and turn ordinals. They are eligible
     # only when the parent's spawn event names that exact child session ID.
     v1_children: set[str] = set()
     v1_assignments: dict[str, tuple[int, dict]] = {}
+    matched_spawn_previews: set[tuple[str, str]] = set()
     for child in sessions:
         if child.get("multi_agent_version") != "v1" or not child.get("parent_thread_id"):
             continue
@@ -1711,6 +1840,7 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
         if spawn:
             v1_children.add(child["id"])
             v1_assignments[child["id"]] = (spawn["line"], spawn)
+            matched_spawn_previews.add((child["parent_thread_id"], spawn["line"]))
 
     # Establish child ownership only from turn-local attribution and assignment evidence.
     known_path_owners: dict[str, set[str]] = {}
@@ -1751,8 +1881,9 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
                     and first_payload.get("subagent_history_start_ordinal") >= 0):
                 child_boundary = first_payload["subagent_history_start_ordinal"]
         if child_boundary is None:
-            warnings.append(
-                f"No validated paginated child-history boundary for subagent {child['id']}; verified child results are unavailable."
+            add_warning(
+                f"No validated paginated child-history boundary for subagent {child['id']}; verified child results are unavailable.",
+                category="attribution_gap",
             )
             continue
         child_history_boundaries[child["id"]] = child_boundary
@@ -1784,8 +1915,9 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
             and all(earlier < later for earlier, later in zip(relevant_ordinals, relevant_ordinals[1:]))
         )
         if not child_ordinals_consistent:
-            warnings.append(
-                f"Child-local ownership and terminal event ordinals regress, repeat, or are missing across turns in session {child['id']}; results remain unverified."
+            add_warning(
+                f"Child-local ownership and terminal event ordinals regress, repeat, or are missing across turns in session {child['id']}; results remain unverified.",
+                category="attribution_gap",
             )
         # Rollout records can be copied into a child log. If the alleged child
         # turn is also recorded as a turn in its parent log, it is not safe to
@@ -1809,36 +1941,33 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
             started_ordinal = event.get("ordinal")
             if (not isinstance(started_ordinal, int) or isinstance(started_ordinal, bool)
                     or started_ordinal < child_boundary):
-                warnings.append(
-                    f"Child task_started for turn {turn_id} in session {child['id']} has no valid child-segment ordinal; ownership remains unproven."
+                add_warning(
+                    f"Child task_started for turn {turn_id} in session {child['id']} has no valid child-segment ordinal; ownership remains unproven.",
+                    category="attribution_gap",
                 )
                 continue
             initiator = str(attribution.get("initiating_agent_path") or "").strip()
             if not initiator:
                 continue
             if initiator in ambiguous_known_paths:
-                warnings.append(
-                    f"Ambiguous initiator path for child {child['id']}; ownership remains unproven."
-                )
+                add_warning(f"Ambiguous initiator path for child {child['id']}; ownership remains unproven.",
+                            category="attribution_gap")
                 continue
             if child["agent_path"] in ambiguous_known_paths:
-                warnings.append(
-                    f"Ambiguous recipient path for child {child['id']}; ownership remains unproven."
-                )
+                add_warning(f"Ambiguous recipient path for child {child['id']}; ownership remains unproven.",
+                            category="attribution_gap")
                 continue
             parent_session = session_by_id.get(child["parent_thread_id"])
             parent_path = parent_session.get("agent_path") if parent_session else None
             known_owner = next((candidate for candidate in sessions
                                 if candidate.get("agent_path") == initiator), None)
             if initiator == child["agent_path"] or (known_owner and known_owner["id"] != child["parent_thread_id"]):
-                warnings.append(
-                    f"Initiator path for child {child['id']} is self-assigned or belongs to another tree session; ownership remains unproven."
-                )
+                add_warning(f"Initiator path for child {child['id']} is self-assigned or belongs to another tree session; ownership remains unproven.",
+                            category="attribution_gap")
                 continue
             if parent_path and initiator != parent_path:
-                warnings.append(
-                    f"Conflicting initiator path for child {child['id']}; ownership remains unproven."
-                )
+                add_warning(f"Conflicting initiator path for child {child['id']}; ownership remains unproven.",
+                            category="attribution_gap")
                 continue
             turn_assignments = []
             for assignment_line, assignment_event in event_sets.get(child["id"], []):
@@ -1863,9 +1992,8 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
                 _, proof_line, proof_ordinal = turn_assignments[0]
                 matching.append((turn_id, initiator, proof_line, proof_ordinal))
             elif in_child_segment and turn_assignments:
-                warnings.append(
-                    f"Child assignment ordinals regress or repeat for turn {turn_id} in session {child['id']}; ownership remains unproven."
-                )
+                add_warning(f"Child assignment ordinals regress or repeat for turn {turn_id} in session {child['id']}; ownership remains unproven.",
+                            category="attribution_gap")
             elif in_child_segment:
                 has_same_turn_assignment = any(
                     (assignment := conversation_agent_message(assignment_event))
@@ -1876,9 +2004,8 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
                     for _, assignment_event in event_sets.get(child["id"], [])
                 )
                 if has_same_turn_assignment:
-                    warnings.append(
-                        f"Child assignment for turn {turn_id} in session {child['id']} has an ordinal inconsistent with task_started; ownership remains unproven."
-                    )
+                    add_warning(f"Child assignment for turn {turn_id} in session {child['id']} has an ordinal inconsistent with task_started; ownership remains unproven.",
+                                category="attribution_gap")
         if matching:
             owned_turns[child["id"]] = {turn_id for turn_id, _, _, _ in matching}
             ownership_proof_lines[child["id"]] = {
@@ -1910,7 +2037,8 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
         if len(paths) == 1:
             path = next(iter(paths))
             if parent.get("agent_path") and parent["agent_path"] != path:
-                warnings.append(f"Conflicting participant paths for session {parent_id}; recorded path preserved.")
+                add_warning(f"Conflicting participant paths for session {parent_id}; recorded path preserved.",
+                            category="attribution_gap")
                 continue
             existing = path_to_session.get(path)
             if existing and existing["id"] != parent_id:
@@ -1930,7 +2058,8 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
             for child_id in derived_path_children.get(parent_id, set()):
                 owned_turns.pop(child_id, None)
                 ownership_proof_lines.pop(child_id, None)
-            warnings.append(f"Conflicting participant paths for session {parent_id}; speaker attribution is unknown.")
+            add_warning(f"Conflicting participant paths for session {parent_id}; speaker attribution is unknown.",
+                        category="attribution_gap")
     # A path can become ambiguous only after child rollouts derive identities
     # for previously unidentified parents. Revoke any provisional ownership
     # that depended on that path, not merely the speaker-path lookup.
@@ -1947,8 +2076,9 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
             if not owned_turns.get(child_id):
                 owned_turns.pop(child_id, None)
                 ownership_proof_lines.pop(child_id, None)
-            warnings.append(
-                f"Ambiguous participant path left ownership unproven for child {child_id}."
+            add_warning(
+                f"Ambiguous participant path left ownership unproven for child {child_id}.",
+                category="attribution_gap",
             )
     for path in ambiguous_paths:
         path_to_session.pop(path, None)
@@ -1956,7 +2086,8 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
             owner = session_by_id.get(owner_id)
             if owner and owner.get("agent_path") == path:
                 owner["agent_path"] = ""
-        warnings.append(f"Ambiguous participant path {path}; matching agent messages were not attributed.")
+        add_warning(f"Ambiguous participant path {path}; matching agent messages were not attributed.",
+                    category="attribution_gap")
 
     per_file_records: dict[str, list[dict]] = {session["id"]: [] for session in sessions}
     for child_id, (assignment_line, assignment) in v1_assignments.items():
@@ -2039,13 +2170,16 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
                     per_file_records[session["id"]].append(result)
                     if markers:
                         warnings.append(f"Subagent {session['id']} completed without an available final message; an unavailable-content marker was recorded.")
-                message = conversation_agent_message(event)
+                message = conversation_agent_message(event, include_search_text=bool(child_filters))
                 if message:
-                    per_file_records[session["id"]].append(conversation_message_record(
+                    record = conversation_message_record(
                         record_kind="message", speaker_kind="subagent", source_kind=message["source_kind"],
                         session=session, line_number=line_number, event_id=message["id"], timestamp=event.get("timestamp"),
                         text=message["text"], content_markers=message["content_markers"], ownership="verified",
-                        delivery="unknown", turn_id=message["turn_id"]))
+                        delivery="unknown", turn_id=message["turn_id"])
+                    if "_searchable_text" in message:
+                        record["_searchable_text"] = message["_searchable_text"]
+                    per_file_records[session["id"]].append(record)
                 if event.get("type") == "response_item" and payload.get("type") == "message" and payload.get("role") == "assistant" and payload.get("phase") == "commentary":
                     text, markers = conversation_text(payload.get("content"))
                     per_file_records[session["id"]].append(conversation_message_record(
@@ -2135,6 +2269,20 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
             payload = event.get("payload") or {}
             if not isinstance(payload, dict):
                 continue
+            if session.get("multi_agent_version") == "v2":
+                audit = conversation_v2_audit_copy(event)
+                if audit:
+                    if audit["audit_copy"]:
+                        per_file_records[session["id"]].append(conversation_message_record(
+                            record_kind="message",
+                            speaker_kind="subagent" if session["kind"] == "subagent" else "main_agent",
+                            source_kind="v2_audit_copy",
+                            session=session, line_number=line_number, event_id=audit["event_id"] or audit["call_id"],
+                            timestamp=event.get("timestamp"), text=audit["audit_copy"],
+                            ownership="unknown", delivery="unknown", turn_id=conversation_turn_id(payload),
+                        ))
+                    elif audit["has_message"]:
+                        warnings.append("V2 inter-agent dispatch has no readable audit copy; exact plaintext is unavailable locally.")
             if (is_main and event.get("type") == "response_item" and payload.get("type") == "message"
                     and payload.get("role") == "assistant" and payload.get("phase") in ("commentary", "final_answer")):
                 text, markers = conversation_text(payload.get("content"))
@@ -2148,13 +2296,28 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
                     phase=str(payload.get("phase")), turn_id=turn_id,
                 ))
 
-            message = conversation_agent_message(event)
+            message = conversation_agent_message(event, include_search_text=bool(child_filters))
             if not message:
                 continue
             proven_turn = message["turn_id"] in owned_turns.get(session["id"], set())
             author_session = path_to_session.get(message["author"])
             recipient_session = path_to_session.get(message["recipient"])
             if not author_session and not recipient_session:
+                if session.get("multi_agent_version") == "v2":
+                    unverified = conversation_message_record(
+                        record_kind="message", speaker_kind="unknown", source_kind=message["source_kind"],
+                        session=session, line_number=line_number, event_id=message["id"],
+                        timestamp=event.get("timestamp"), text=message["text"],
+                        content_markers=message["content_markers"], author=message["author"] or None,
+                        recipient=message["recipient"] or None, ownership="unknown", delivery="unknown",
+                        turn_id=message["turn_id"],
+                    )
+                    unverified["speaker_session"] = None
+                    unverified["recipient_session"] = None
+                    per_file_records[session["id"]].append(unverified)
+                    add_warning("V2 inter-agent message retained with unknown participant attribution.",
+                                category="attribution_gap")
+                    continue
                 unscoped_agent_messages += 1
                 continue
             if author_session is None:
@@ -2178,9 +2341,12 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
                 "depth": author_session["depth"]} if author_session else None)
             agent_record["recipient_session"] = ({"id": recipient_session["id"], "role": recipient_session["agent_type"],
                 "nickname": recipient_session["agent_nickname"], "agent_path": recipient_session["agent_path"]} if recipient_session else None)
+            if "_searchable_text" in message:
+                agent_record["_searchable_text"] = message["_searchable_text"]
             per_file_records[session["id"]].append(agent_record)
             if author_session is None or recipient_session is None:
-                warnings.append(f"Agent message {message['id']} has an unknown participant; raw attribution was preserved.")
+                add_warning(f"Agent message {message['id']} has an unknown participant; raw attribution was preserved.",
+                            category="attribution_gap")
 
     # Child terminal results require a validated paginated session-history
     # boundary, a same-turn NEW_TASK in that child-local segment, and a matching
@@ -2200,7 +2366,8 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
                 for _, event in events
             )
             if has_candidate_result:
-                warnings.append(f"Child final ownership unproven for subagent {session['id']}; candidate terminal events were omitted.")
+                add_warning(f"Child final ownership unproven for subagent {session['id']}; candidate terminal events were omitted.",
+                            category="attribution_gap")
             continue
         owned = owned_turns[session["id"]]
         history_boundary = child_history_boundaries.get(session["id"])
@@ -2230,8 +2397,9 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
                         or proof_ordinal is None or ordinal <= proof_ordinal
                         or (previous_ordinal is not None and ordinal <= previous_ordinal)):
                     unowned_terminal_count += 1
-                    warnings.append(
-                        f"Ignored child terminal event at line {line_number} in subagent {session['id']}; its ordinal is missing, inherited, or inconsistent with ownership proof."
+                    add_warning(
+                        f"Ignored child terminal event at line {line_number} in subagent {session['id']}; its ordinal is missing, inherited, or inconsistent with ownership proof.",
+                        category="attribution_gap",
                     )
                     continue
                 last_terminal_ordinal_by_turn[turn_id] = ordinal
@@ -2391,15 +2559,21 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
                     f"Owned turn {turn_id} in subagent {session['id']} has no task_complete; no terminal result was recorded."
                 )
         if not completes_by_turn:
-            warnings.append(f"No owned terminal completion recorded for subagent {session['id']}; no child result shown.")
+            add_warning(f"No owned terminal completion recorded for subagent {session['id']}; no child result shown.",
+                        category="attribution_gap")
         if unowned_terminal_count:
-            warnings.append(f"Omitted {unowned_terminal_count} final/completion event(s) with unproven turn ownership in subagent {session['id']}.")
+            add_warning(f"Omitted {unowned_terminal_count} final/completion event(s) with unproven turn ownership in subagent {session['id']}.",
+                        category="attribution_gap")
 
     if unscoped_agent_messages:
-        warnings.append(f"Omitted {unscoped_agent_messages} agent message(s) because neither participant could be matched to this session tree.")
-    unmatched_spawn_previews = max(0, spawn_prompt_count - len(v1_assignments))
+        add_warning(f"Omitted {unscoped_agent_messages} agent message(s) because neither participant could be matched to this session tree.",
+                    category="attribution_gap")
+    unmatched_spawn_previews = len(spawn_preview_events - matched_spawn_previews)
     if unmatched_spawn_previews:
-        warnings.append(f"Excluded {unmatched_spawn_previews} spawn tool-call preview(s) without a matching V1 child session; prompts are not treated as delivered peer messages.")
+        add_warning(
+            f"Excluded {unmatched_spawn_previews} spawn tool-call preview(s) without a matching V1 child session; prompts are not treated as delivered peer messages.",
+            category="attribution_gap",
+        )
     warnings.append("Local logs can be partial; this output is not guaranteed to contain the complete server-side conversation.")
 
     for session_id_key, records in per_file_records.items():
@@ -2485,7 +2659,7 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
         item.pop("_sort_time", None)
         item.pop("_dedup_key", None)
         item.pop("_collision_key", None)
-    return {
+    report = {
         "root_session_id": session_id,
         "coverage_note": "Recorded local-log conversation only; not guaranteed exhaustive server-side history.",
         "sessions": [{key: value for key, value in session.items() if key != "path"} for session in sessions],
@@ -2493,6 +2667,139 @@ def collect_conversation(session_id: str, source: str = "all") -> dict | None:
         "warnings": list(dict.fromkeys(warnings)),
         "malformed_by_session": malformed_by_session,
         "coverage": "partial" if warnings or unreadable or malformed_by_session else "recorded_local_logs",
+    }
+    if child_filters:
+        return filter_conversation_child_results(
+            report, sessions, source, child_filters, running_window_seconds,
+            len(attribution_gap_warning_entries),
+        )
+    return report
+
+
+def filter_conversation_child_results(
+    report: dict, all_sessions: list[dict], source: str, filters: dict,
+    running_window_seconds: int, attribution_gap_warning_entries: int,
+) -> dict:
+    """Build an exact child-result view while computing coverage on the full tree."""
+    children = [session for session in all_sessions if session.get("kind") == "subagent"]
+    source_roots = build_source_roots(source)
+    index_entries = load_session_index_entries(source_roots)
+    now = datetime.now(timezone.utc)
+    status_by_id: dict[str, str] = {}
+    for child in children:
+        path = child.get("path")
+        status = "unknown"
+        if path and child.get("available"):
+            for source_name, root in source_roots:
+                try:
+                    Path(path).resolve().relative_to(root.resolve())
+                except (ValueError, OSError):
+                    continue
+                try:
+                    record = session_info(Path(path), source_name, index_entries)
+                    _, record["completed"] = tail_session_event(Path(path))
+                    status = session_status(record, now, running_window_seconds)
+                except (OSError, EOFError, subprocess.SubprocessError, KeyError, TypeError):
+                    status = "unknown"
+                break
+        status_by_id[child["id"]] = status
+
+    messages = report.get("messages", [])
+    assignments_by_child: dict[str, list[dict]] = {child["id"]: [] for child in children}
+    results_by_child: dict[str, list[dict]] = {child["id"]: [] for child in children}
+    records_by_child: dict[str, list[dict]] = {child["id"]: [] for child in children}
+    for message in messages:
+        if message.get("record_kind") == "child_assignment":
+            recipient_id = (message.get("recipient_session") or {}).get("id")
+            if recipient_id in assignments_by_child:
+                assignments_by_child[recipient_id].append(message)
+                records_by_child[recipient_id].append(message)
+        elif message.get("record_kind") == "child_result":
+            recorded_id = (message.get("recording_session") or {}).get("id")
+            if recorded_id in results_by_child:
+                results_by_child[recorded_id].append(message)
+                records_by_child[recorded_id].append(message)
+
+    def readable(message: dict) -> bool:
+        return bool(conversation_search_text(message).strip())
+
+    missing_finals = sum(not any(readable(item) for item in results_by_child[child["id"]]) for child in children)
+    partial_logs = sum(
+        not child.get("available") or child["id"] in report.get("malformed_by_session", {})
+        for child in children
+    )
+    parent_ids = {session.get("parent_thread_id") for session in children if session.get("parent_thread_id")}
+    parent_ids.add(report["root_session_id"])
+    parent_sessions = [session for session in all_sessions if session.get("id") in parent_ids]
+    parent_partial_logs = sum(
+        not session.get("available") or session["id"] in report.get("malformed_by_session", {})
+        for session in parent_sessions
+    )
+    coverage = {
+        "children_total": len(children),
+        "children_matched": 0,
+        "children_excluded": 0,
+        "readable_assignments": sum(readable(item) for records in assignments_by_child.values() for item in records),
+        "readable_finals": sum(readable(item) for records in results_by_child.values() for item in records),
+        "children_missing_readable_final": missing_finals,
+        "children_with_partial_logs": partial_logs,
+        "attribution_gap_warnings": attribution_gap_warning_entries,
+        "parent_partial_logs": parent_partial_logs,
+        "warnings_total": len(report.get("warnings", [])),
+        "scope": "discovered_tree_before_filtering",
+    }
+    keywords = [str(value) for value in filters.get("keyword", [])]
+    roles = {str(value).casefold() for value in filters.get("role", [])}
+    session_ids = set(filters.get("session_id", []))
+    statuses = set(filters.get("status", []))
+    selected = []
+    for child in children:
+        child_id = child["id"]
+        status = status_by_id[child_id]
+        if roles and child.get("agent_type", "").casefold() not in roles:
+            continue
+        if session_ids and child_id not in session_ids:
+            continue
+        if statuses and status not in statuses:
+            continue
+        child_records = records_by_child[child_id]
+        if keywords:
+            child_records = [item for item in child_records
+                             if readable(item) and any(
+                                 keyword.casefold() in conversation_search_text(item).casefold()
+                                 for keyword in keywords
+                             )]
+            if not child_records:
+                continue
+        child_records = [
+            {key: value for key, value in item.items() if key != "_searchable_text"}
+            for item in child_records
+        ]
+        selected.append({
+            "id": child_id,
+            "role": child.get("agent_type") or "unknown",
+            "nickname": child.get("agent_nickname") or "",
+            "parent_thread_id": child.get("parent_thread_id") or "",
+            "depth": child.get("depth"),
+            "status": status,
+            "records": child_records,
+        })
+    coverage["children_matched"] = len(selected)
+    coverage["children_excluded"] = len(children) - len(selected)
+    return {
+        "root_session_id": report["root_session_id"],
+        "coverage_note": "Filtered local child evidence only; coverage counts describe the discovered session tree before filtering and logs may be partial.",
+        "filters": {
+            "keyword": list(filters.get("keyword", [])),
+            "role": list(filters.get("role", [])),
+            "session_id": list(filters.get("session_id", [])),
+            "status": list(filters.get("status", [])),
+        },
+        "children": selected,
+        "no_match": not selected,
+        "coverage": coverage,
+        "warnings": report.get("warnings", []),
+        "malformed_by_session": report.get("malformed_by_session", {}),
     }
 
 
@@ -2553,8 +2860,18 @@ def run_conversation(args: argparse.Namespace) -> int:
     if args.format == "json" and args.max_chars is not None:
         print("--max-chars is only supported with --format compact.", file=sys.stderr)
         return 2
+    filters = {
+        "keyword": getattr(args, "keyword", []),
+        "role": getattr(args, "role", []),
+        "session_id": getattr(args, "child_session_id", []),
+        "status": getattr(args, "child_status", []),
+    }
+    filtered = any(filters.values())
     try:
-        report = collect_conversation(args.session_id, args.source)
+        report = collect_conversation(
+            args.session_id, args.source, filters if filtered else None,
+            getattr(args, "running_window", parse_duration("5m")),
+        )
     except (OSError, EOFError, subprocess.SubprocessError) as exc:
         print(f"Failed to read session conversation: {exc}", file=sys.stderr)
         return 1
@@ -2563,9 +2880,46 @@ def run_conversation(args: argparse.Namespace) -> int:
         return 1
     if args.format == "json":
         print(json.dumps(report, ensure_ascii=False, indent=2))
+    elif filtered:
+        print(render_child_search(report, max_chars=1200 if args.max_chars is None else args.max_chars))
     else:
         print(render_conversation(report, max_chars=1200 if args.max_chars is None else args.max_chars))
     return 0
+
+
+def render_child_search(report: dict, max_chars: int = 1200) -> str:
+    lines = [f"Child evidence under {report['root_session_id']}", report["coverage_note"]]
+    if report["no_match"]:
+        lines.append("No child results matched the requested filters.")
+    for child in report["children"]:
+        lines.extend(["", f"=== Child {child['id']} role={child['role']} status={child['status']} depth={child['depth']} ==="])
+        if not child["records"]:
+            lines.append("No matching assignment/result text was recorded.")
+        for item in child["records"]:
+            label = "CHILD-ASSIGNMENT" if item["record_kind"] == "child_assignment" else "CHILD-RESULT"
+            source = item["source_refs"][0]
+            lines.append(f"---{label} [{source['session_id']}:line:{source['line']}; {source['event_id']}; {source['source_kind']}]")
+            text = item.get("text") or "[No extracted message text.]"
+            if max_chars > 0 and len(text) > max_chars:
+                lines.extend([text[:max_chars], f"[truncated; original_chars={len(text)}; source={item['id']}]"])
+            else:
+                lines.append(text)
+    lines.extend([
+        "",
+        "Coverage (discovered tree, before filtering): "
+        f"scope={report['coverage']['scope']} "
+        f"children={report['coverage']['children_total']} matched={report['coverage']['children_matched']} "
+        f"excluded={report['coverage']['children_excluded']} "
+        f"readable_assignments={report['coverage']['readable_assignments']} "
+        f"readable_finals={report['coverage']['readable_finals']} "
+        f"missing_finals={report['coverage']['children_missing_readable_final']} "
+        f"partial_logs={report['coverage']['children_with_partial_logs']} "
+        f"parent_partial_logs={report['coverage']['parent_partial_logs']} "
+        f"attribution_gap_warnings={report['coverage']['attribution_gap_warnings']} "
+        f"warnings={report['coverage']['warnings_total']}",
+        "Filtered results are not a complete representation of the session tree.",
+    ])
+    return "\n".join(lines)
 
 
 def render_overview(report: dict) -> str:
@@ -3609,6 +3963,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-chars", type=int, default=None, metavar="N",
         help="Compact output limit per message in Unicode code points (default: 1200; 0: unlimited). JSON always includes full text.",
     )
+    conversation_parser.add_argument("--keyword", action="append", default=[], metavar="TEXT",
+        help="Filter child assignments/results by case-insensitive literal substring. Repeatable; values are ORed.")
+    conversation_parser.add_argument("--role", action="append", default=[], metavar="ROLE",
+        help="Filter child agent role (case-insensitive exact match). Repeatable; values are ORed.")
+    conversation_parser.add_argument("--session-id", dest="child_session_id", action="append", default=[], metavar="ID",
+        help="Filter by exact child session ID. Repeatable; values are ORed.")
+    conversation_parser.add_argument("--status", dest="child_status", action="append",
+        choices=(*STATUS_CHOICES, "unknown"), default=[],
+        help="Filter by locally derived child status (or unknown when status evidence is unavailable). Repeatable; values are ORed.")
     conversation_parser.set_defaults(func=run_conversation)
 
     overview_parser = subparsers.add_parser(

@@ -3,7 +3,9 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -224,6 +226,404 @@ class ConversationTests(unittest.TestCase):
             compact = scout.render_conversation(report, max_chars=80)
             self.assertIn('truncated; original_chars=', compact)
             self.assertIn('Bearer SANITIZED_TOKEN', json.dumps(report, ensure_ascii=False))
+
+    def test_v2_readable_audit_copy_and_opaque_messages_preserve_gaps_safely(self):
+        with tempfile.TemporaryDirectory() as directory:
+            main = meta('main', agent_path='/root')
+            main['payload']['multi_agent_version'] = 'v2'
+            child = meta('child', 'main', '/root/child')
+            child['payload']['multi_agent_version'] = 'v2'
+            root_events = [
+                record('response_item', {'type': 'function_call', 'id': 'dispatch-event', 'turn_id': 'dispatch-turn',
+                    'call_id': 'dispatch-call', 'name': 'spawn_agent', 'status': 'completed',
+                    'arguments': json.dumps({'message': 'CIPHERTEXT-SENTINEL',
+                                             'task_message': 'Readable sender audit copy.'})},
+                    '2026-01-01T00:00:01Z'),
+                record('response_item', {'type': 'function_call_output', 'id': 'dispatch-output',
+                    'call_id': 'dispatch-call', 'output': 'OUTPUT-CIPHERTEXT-SENTINEL'},
+                    '2026-01-01T00:00:02Z'),
+                record('response_item', {'type': 'function_call', 'id': 'opaque-dispatch',
+                    'call_id': 'opaque-call', 'name': 'send_message', 'status': 'completed',
+                    'arguments': json.dumps({'message': 'NO-COPY-CIPHERTEXT'})},
+                    '2026-01-01T00:00:03Z'),
+                record('event_msg', {'type': 'task_started', 'turn_id': 'life-turn'}, '2026-01-01T00:00:04Z'),
+            ]
+            child_events = [
+                record('event_msg', {'type': 'item_completed', 'turn_id': 'v2-turn', 'item': {
+                    'type': 'AgentMessage', 'id': 'readable-agent-message',
+                    'author': '/root', 'recipient': '/root/child',
+                    'content': [{'type': 'Text', 'text': 'Locally readable child handoff.'}]}},
+                    '2026-01-01T00:00:05Z'),
+                record('event_msg', {'type': 'item_completed', 'turn_id': 'opaque-turn', 'item': {
+                    'type': 'AgentMessage', 'id': 'opaque-agent-message',
+                    'author': '/root', 'recipient': '/root/child',
+                    'content': [{'type': 'encrypted_content', 'text': 'OPAQUE-BLOCK-TEXT-SENTINEL',
+                                 'encrypted_content': 'CIPHERTEXT-CHILD-SENTINEL'}]}},
+                    '2026-01-01T00:00:06Z'),
+                record('event_msg', {'type': 'task_complete', 'turn_id': 'life-turn',
+                    'last_agent_message': 'LIFECYCLE-IS-NOT-A-RESULT'}, '2026-01-01T00:00:07Z'),
+                record('event_msg', {'type': 'item_completed', 'turn_id': 'mismatch-turn', 'item': {
+                    'type': 'AgentMessage', 'id': 'mismatched-readable-message',
+                    'author': '/not-in-tree', 'recipient': '/also-not-in-tree',
+                    'content': [{'type': 'Text', 'text': 'Unattributed readable text.'}]}},
+                    '2026-01-01T00:00:08Z'),
+            ]
+            for filename, values in (('main.jsonl', [main, *root_events]),
+                                     ('child.jsonl', [child, *child_events])):
+                (Path(directory) / filename).write_text(''.join(json.dumps(value) + '\n' for value in values))
+
+            report = self.collect(directory)
+            serialized = json.dumps(report, ensure_ascii=False)
+            compact = scout.render_conversation(report, max_chars=0)
+            for sentinel in ('CIPHERTEXT-SENTINEL', 'OUTPUT-CIPHERTEXT-SENTINEL',
+                             'NO-COPY-CIPHERTEXT', 'OPAQUE-BLOCK-TEXT-SENTINEL',
+                             'CIPHERTEXT-CHILD-SENTINEL', 'LIFECYCLE-IS-NOT-A-RESULT'):
+                self.assertNotIn(sentinel, serialized)
+                self.assertNotIn(sentinel, compact)
+
+            audit = next(item for item in report['messages'] if item['source_kind'] == 'v2_audit_copy')
+            self.assertEqual(audit['text'], 'Readable sender audit copy.')
+            self.assertEqual(audit['recording_session']['id'], 'main')
+            self.assertEqual(audit['turn_id'], 'dispatch-turn')
+            self.assertEqual(audit['ownership'], 'unknown')
+            self.assertEqual(audit['delivery'], 'unknown')
+            self.assertEqual(audit['source_refs'], [{'session_id': 'main', 'line': 2,
+                'event_id': 'dispatch-event', 'source_kind': 'v2_audit_copy'}])
+            child_message = next(item for item in report['messages'] if item.get('id') == 'readable-agent-message')
+            self.assertEqual(child_message['recording_session']['id'], 'child')
+            self.assertEqual(child_message['speaker_session']['id'], 'main')
+            self.assertEqual(child_message['recipient_session']['id'], 'child')
+            self.assertEqual(child_message['turn_id'], 'v2-turn')
+            self.assertEqual(child_message['text'], 'Locally readable child handoff.')
+            self.assertEqual(child_message['source_refs'], [{'session_id': 'child', 'line': 2,
+                'event_id': 'readable-agent-message', 'source_kind': 'agent_message_item'}])
+            opaque = next(item for item in report['messages'] if item.get('id') == 'opaque-agent-message')
+            self.assertEqual(opaque['speaker_kind'], 'main_agent')
+            self.assertEqual(opaque['speaker_session']['id'], 'main')
+            self.assertEqual(opaque['recipient_session']['id'], 'child')
+            self.assertEqual(opaque['turn_id'], 'opaque-turn')
+            self.assertEqual(opaque['ownership'], 'unknown')
+            self.assertIn('encrypted_content_unavailable', opaque['content_markers'])
+            self.assertEqual(opaque['source_refs'], [{'session_id': 'child', 'line': 3,
+                'event_id': 'opaque-agent-message', 'source_kind': 'agent_message_item'}])
+            self.assertTrue(any('no readable audit copy' in warning for warning in report['warnings']))
+            self.assertFalse(any(item['record_kind'] == 'child_result' for item in report['messages']))
+            mismatched = next(item for item in report['messages']
+                              if item.get('id') == 'mismatched-readable-message')
+            self.assertEqual(mismatched['speaker_kind'], 'unknown')
+            self.assertEqual(mismatched['ownership'], 'unknown')
+            self.assertEqual(mismatched['delivery'], 'unknown')
+            self.assertEqual(mismatched['text'], 'Unattributed readable text.')
+            self.assertEqual([item['id'] for item in report['messages']], [
+                'dispatch-event', 'readable-agent-message', 'opaque-agent-message',
+                'mismatched-readable-message'])
+            self.assertEqual(report['messages'], self.collect(directory)['messages'])
+
+    def test_child_result_filters_are_exact_and_keep_whole_tree_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root_events = [self.v1_spawn('child-a', 'Prompt literal [Foo].'),
+                           self.v1_spawn('child-ab', 'Final SECOND assignment'),
+                           self.v1_spawn('child-run', 'Running assignment'),
+                           self.v1_spawn('child-unknown', 'Unknown status assignment')]
+            self.write_v1_session(directory, 'main.jsonl', 'main', events=root_events)
+
+            def child(session_id, role, events, age_seconds, malformed=False):
+                path = self.write_v1_session(directory, f'{session_id}.jsonl', session_id,
+                                             parent='main', events=events)
+                values = [json.loads(line) for line in path.read_text().splitlines()]
+                values[0]['payload']['agent_role'] = role
+                values[0]['payload']['source']['subagent']['thread_spawn']['agent_role'] = role
+                path.write_text(''.join(json.dumps(value) + '\n' for value in values))
+                if malformed:
+                    with path.open('a') as stream:
+                        stream.write('{malformed fixture line\n')
+                stamp = time.time() - age_seconds
+                os.utime(path, (stamp, stamp))
+                return path
+
+            complete = [record('event_msg', {'type': 'task_complete', 'last_agent_message': 'Result Alpha.'},
+                               '2026-01-01T00:00:05Z')]
+            missing = [record('event_msg', {'type': 'task_complete'}, '2026-01-01T00:00:05Z')]
+            child('child-a', 'executor', complete, 3600)
+            child('child-ab', 'tester', missing, 3600)
+            child('child-run', 'executor', [], 0)
+            child('child-unknown', 'worker', [], 3600)
+            child('child-unassigned', 'critic', [record('event_msg', {'type': 'task_complete',
+                  'last_agent_message': 'Unlinked final.'}, '2026-01-01T00:00:05Z')], 3600, malformed=True)
+
+            with mock.patch.object(scout, 'build_source_roots', return_value=[('live', Path(directory))]), \
+                 mock.patch.object(scout, 'load_session_index_entries', return_value={}):
+                report = scout.collect_conversation('main', 'live')
+                filtered = scout.collect_conversation('main', 'live', {
+                    'keyword': ['LITERAL [foo].', 'final second'],
+                    'role': ['EXECUTOR', 'tester'],
+                })
+                exact_id = scout.collect_conversation('main', 'live', {
+                    'session_id': ['child-a'], 'status': ['completed'],
+                })
+                session_ids_or = scout.collect_conversation('main', 'live', {
+                    'session_id': ['child-a', 'child-ab'],
+                })
+                statuses_or = scout.collect_conversation('main', 'live', {
+                    'status': ['completed', 'running'],
+                })
+                completed_without_final = scout.collect_conversation('main', 'live', {
+                    'session_id': ['child-ab'], 'status': ['completed'],
+                })
+                unlinked_child = scout.collect_conversation('main', 'live', {
+                    'session_id': ['child-unassigned'],
+                })
+                result_only = scout.collect_conversation('main', 'live', {'keyword': ['result alpha']})
+                status_running = scout.collect_conversation('main', 'live', {'status': ['running']})
+                original_session_info = scout.session_info
+                def unavailable_status(path, source_name, index_entries=None):
+                    if Path(path).name.startswith('child-unknown.'):
+                        raise OSError('synthetic status evidence gap')
+                    return original_session_info(path, source_name, index_entries)
+                with mock.patch.object(scout, 'session_info', side_effect=unavailable_status):
+                    status_stale = scout.collect_conversation('main', 'live', {'status': ['stale']})
+                    status_unknown = scout.collect_conversation('main', 'live', {'status': ['unknown']})
+                no_match = scout.collect_conversation('main', 'live', {'keyword': ['does not exist']})
+                compact = scout.render_child_search(filtered)
+                legacy_args = scout.build_parser().parse_args(['conversation', 'main', '--source', 'live', '--format', 'json'])
+                legacy_output = io.StringIO()
+                with contextlib.redirect_stdout(legacy_output):
+                    self.assertEqual(legacy_args.func(legacy_args), 0)
+                filtered_args = scout.build_parser().parse_args([
+                    'conversation', 'main', '--source', 'live', '--format', 'json',
+                    '--keyword', 'literal [foo].', '--role', 'executor', '--status', 'completed',
+                ])
+                filtered_output = io.StringIO()
+                with contextlib.redirect_stdout(filtered_output):
+                    self.assertEqual(filtered_args.func(filtered_args), 0)
+
+            self.assertNotIn('filters', report)
+            self.assertEqual([child['id'] for child in filtered['children']], ['child-a', 'child-ab'])
+            self.assertEqual(filtered['filters']['keyword'], ['LITERAL [foo].', 'final second'])
+            self.assertEqual(filtered['coverage']['children_total'], 5)
+            self.assertEqual(filtered['coverage']['children_matched'], 2)
+            self.assertEqual(filtered['coverage']['children_excluded'], 3)
+            self.assertGreaterEqual(filtered['coverage']['children_missing_readable_final'], 2)
+            self.assertEqual(filtered['coverage']['children_with_partial_logs'], 1)
+            self.assertGreater(filtered['coverage']['attribution_gap_warnings'], 0)
+            self.assertEqual([child['id'] for child in exact_id['children']], ['child-a'])
+            self.assertEqual([child['id'] for child in session_ids_or['children']], ['child-a', 'child-ab'])
+            self.assertEqual([child['id'] for child in statuses_or['children']], ['child-a', 'child-ab', 'child-run'])
+            self.assertEqual(exact_id['children'][0]['status'], 'completed')
+            self.assertEqual(completed_without_final['children'][0]['status'], 'completed')
+            self.assertEqual([item['record_kind'] for item in completed_without_final['children'][0]['records']],
+                             ['child_assignment', 'child_result'])
+            unavailable_result = completed_without_final['children'][0]['records'][1]
+            self.assertIn('content_unavailable', unavailable_result['content_markers'])
+            self.assertFalse(any(item['record_kind'] == 'child_result'
+                                 for item in unlinked_child['children'][0]['records']))
+            self.assertEqual([child['id'] for child in status_running['children']], ['child-run'])
+            self.assertEqual(status_running['children'][0]['status'], 'running')
+            self.assertEqual([child['id'] for child in status_stale['children']], ['child-unassigned'])
+            self.assertEqual(status_stale['children'][0]['status'], 'stale')
+            self.assertEqual([child['id'] for child in status_unknown['children']], ['child-unknown'])
+            self.assertEqual(status_unknown['children'][0]['status'], 'unknown')
+            self.assertEqual(result_only['children'][0]['id'], 'child-a')
+            self.assertEqual([item['record_kind'] for item in result_only['children'][0]['records']], ['child_result'])
+            self.assertFalse(any('Unlinked final.' in item['text']
+                                 for child in filtered['children'] for item in child['records']))
+            self.assertTrue(no_match['no_match'])
+            self.assertEqual(no_match['children'], [])
+            self.assertIn('No child results matched', scout.render_child_search(no_match))
+            self.assertIn(f"missing_finals={filtered['coverage']['children_missing_readable_final']}", compact)
+            self.assertIn('partial_logs=1', compact)
+            self.assertIn('Filtered results are not a complete representation', compact)
+            self.assertNotIn('child-run', compact)
+            self.assertNotIn('child-unassigned', compact)
+            self.assertEqual(json.loads(legacy_output.getvalue()), report)
+            cli_filtered = json.loads(filtered_output.getvalue())
+            self.assertEqual(cli_filtered['filters']['keyword'], ['literal [foo].'])
+            self.assertEqual(cli_filtered['children'][0]['id'], 'child-a')
+            self.assertEqual(cli_filtered['children'][0]['status'], 'completed')
+            self.assertEqual(cli_filtered['children'][0]['records'][0]['source_refs'][0]['session_id'], 'main')
+
+    def test_child_keyword_filter_does_not_match_unavailable_completion_placeholders(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_session(directory, 'main.jsonl', 'main', agent_path='/root', events=[])
+            self.write_session(directory, 'child.jsonl', 'child', parent='main',
+                agent_path='/root/child', role='executor', events=[
+                    task_started('missing-turn', 'root-turn-one', '/root'),
+                    agent_message('missing-assignment', '/root', '/root/child', 'missing-turn',
+                                  'Message Type: NEW_TASK\nMissing completion fixture.'),
+                    record('event_msg', {'type': 'task_complete', 'turn_id': 'missing-turn'},
+                           '2026-01-01T00:00:05Z'),
+                    task_started('opaque-turn', 'root-turn-two', '/root'),
+                    agent_message('opaque-assignment', '/root', '/root/child', 'opaque-turn',
+                                  'Message Type: NEW_TASK\nOpaque completion fixture.'),
+                    record('event_msg', {'type': 'task_complete', 'turn_id': 'opaque-turn',
+                        'last_agent_message': {'type': 'encrypted_content', 'encrypted_content': 'FIXTURE-CIPHERTEXT'}},
+                        '2026-01-01T00:00:07Z'),
+                ])
+
+            with mock.patch.object(scout, 'build_source_roots', return_value=[('live', Path(directory))]), \
+                 mock.patch.object(scout, 'load_session_index_entries', return_value={}):
+                unavailable_keyword = scout.collect_conversation('main', 'live', {'keyword': ['unavailable']})
+                encrypted_keyword = scout.collect_conversation('main', 'live', {'keyword': ['encrypted']})
+                no_keyword = scout.collect_conversation('main', 'live', {'session_id': ['child']})
+
+            self.assertEqual(unavailable_keyword['children'], [])
+            self.assertEqual(encrypted_keyword['children'], [])
+            self.assertTrue(unavailable_keyword['no_match'])
+            self.assertTrue(encrypted_keyword['no_match'])
+            records = no_keyword['children'][0]['records']
+            results = [item for item in records if item['record_kind'] == 'child_result']
+            self.assertEqual([item['text'] for item in results], [
+                '[completion message unavailable]', '[encrypted completion unavailable]'])
+            self.assertEqual(results[0]['content_markers'], ['content_unavailable'])
+            self.assertEqual(results[1]['content_markers'], ['encrypted_content_unavailable'])
+
+    def test_child_keyword_filter_searches_source_text_not_non_text_display_markers(self):
+        mixed_text, mixed_search_text, mixed_markers = scout.conversation_text_parts([
+            {'type': 'input_text', 'text': 'Actual searchable assignment.'},
+            {'type': 'image', 'image_url': 'opaque-image-fixture'},
+        ])
+        image_text, image_search_text, image_markers = scout.conversation_text_parts([
+            {'type': 'image', 'image_url': 'opaque-image-only-fixture'},
+        ])
+        sessions = [
+            {'id': 'main', 'kind': 'main', 'available': False},
+            {'id': 'child-mixed', 'kind': 'subagent', 'parent_thread_id': 'main',
+             'agent_type': 'executor', 'agent_nickname': '', 'depth': 1, 'available': False},
+            {'id': 'child-image', 'kind': 'subagent', 'parent_thread_id': 'main',
+             'agent_type': 'executor', 'agent_nickname': '', 'depth': 1, 'available': False},
+        ]
+        report = {
+            'root_session_id': 'main',
+            'warnings': [],
+            'malformed_by_session': {},
+            'messages': [
+                {'record_kind': 'child_result', 'recording_session': {'id': 'child-mixed'},
+                 'text': mixed_text, 'content_markers': mixed_markers,
+                 '_searchable_text': mixed_search_text},
+                {'record_kind': 'child_result', 'recording_session': {'id': 'child-image'},
+                 'text': image_text, 'content_markers': image_markers,
+                 '_searchable_text': image_search_text},
+            ],
+        }
+
+        def filter_results(filters):
+            with mock.patch.object(scout, 'build_source_roots', return_value=[]), \
+                 mock.patch.object(scout, 'load_session_index_entries', return_value={}):
+                return scout.filter_conversation_child_results(
+                    report, sessions, 'live', filters, 300, 0)
+
+        actual_text = filter_results({'keyword': ['actual searchable']})
+        generated_marker = filter_results({'keyword': ['image']})
+        all_results = filter_results({'session_id': ['child-mixed', 'child-image']})
+
+        self.assertIn('[non-text content omitted: image]', mixed_text)
+        self.assertEqual(mixed_search_text, 'Actual searchable assignment.')
+        self.assertEqual(image_search_text, '')
+        event = record('response_item', {'type': 'agent_message', 'id': 'mixed-content',
+            'author': '/root', 'recipient': '/root/child', 'content': [
+                {'type': 'input_text', 'text': 'Actual searchable assignment.'},
+                {'type': 'image', 'image_url': 'opaque-image-fixture'},
+            ]})
+        self.assertNotIn('_searchable_text', scout.conversation_agent_message(event))
+        self.assertEqual(scout.conversation_agent_message(event, include_search_text=True)['_searchable_text'],
+                         mixed_search_text)
+        self.assertEqual([child['id'] for child in actual_text['children']], ['child-mixed'])
+        self.assertTrue(generated_marker['no_match'])
+        self.assertEqual(generated_marker['children'], [])
+        self.assertEqual(actual_text['coverage']['readable_finals'], 1)
+        self.assertEqual(actual_text['coverage']['children_missing_readable_final'], 1)
+        self.assertEqual(all_results['children'][0]['records'][0]['text'], mixed_text)
+        self.assertEqual(all_results['children'][0]['records'][0]['content_markers'], mixed_markers)
+        self.assertEqual(all_results['children'][1]['records'][0]['text'], image_text)
+        self.assertEqual(all_results['children'][1]['records'][0]['content_markers'], image_markers)
+        self.assertNotIn('_searchable_text', all_results['children'][0]['records'][0])
+
+    def test_unmatched_spawn_preview_counts_as_an_attribution_gap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shared_spawn = record('event_msg', {'type': 'item_completed', 'item': {
+                'type': 'CollabAgentToolCall', 'tool': 'spawn_agent', 'id': 'shared-spawn',
+                'prompt': 'One spawn may name multiple children.',
+                'receiver_thread_ids': ['child-a', 'child-b']}}, '2026-01-01T00:00:01Z')
+            missing_spawn = self.v1_spawn('missing-child', 'Unmatched preview must not be treated as delivered.')
+            self.write_v1_session(directory, 'main.jsonl', 'main', events=[shared_spawn])
+            self.write_v1_session(directory, 'child-a.jsonl', 'child-a', parent='main')
+            self.write_v1_session(directory, 'child-b.jsonl', 'child-b', parent='main')
+
+            with mock.patch.object(scout, 'build_source_roots', return_value=[('live', Path(directory))]), \
+                 mock.patch.object(scout, 'load_session_index_entries', return_value={}):
+                matched_only = scout.collect_conversation(
+                    'main', 'live', {'session_id': ['child-a', 'child-b']})
+                with (Path(directory) / 'main.jsonl').open('a') as stream:
+                    stream.write(json.dumps(missing_spawn) + '\n')
+                filtered = scout.collect_conversation(
+                    'main', 'live', {'session_id': ['child-a', 'child-b']})
+
+            self.assertEqual(filtered['coverage']['children_total'], 2)
+            self.assertEqual(filtered['coverage']['attribution_gap_warnings'],
+                             matched_only['coverage']['attribution_gap_warnings'] + 1)
+            self.assertTrue(any('spawn tool-call preview' in warning for warning in filtered['warnings']))
+
+    def test_filtered_coverage_counts_structured_attribution_warnings_and_parent_gaps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_session(directory, 'main.jsonl', 'main', agent_path='/root', events=[])
+            self.write_session(directory, 'child.jsonl', 'child', parent='main',
+                agent_path='/root/child', role='executor', events=[
+                    agent_message('unknown-party-one', '/root/child', '/outside/tree', 'turn-1', 'First message.'),
+                    agent_message('unknown-party-two', '/root/child', '/outside/tree', 'turn-1', 'Second message.'),
+                ])
+            with (Path(directory) / 'main.jsonl').open('a') as stream:
+                stream.write('{malformed parent evidence\n')
+
+            with mock.patch.object(scout, 'build_source_roots', return_value=[('live', Path(directory))]), \
+                 mock.patch.object(scout, 'load_session_index_entries', return_value={}):
+                filtered = scout.collect_conversation('main', 'live', {'session_id': ['child']})
+            json_report = json.loads(json.dumps(filtered, ensure_ascii=False))
+            compact = scout.render_child_search(filtered)
+
+            self.assertEqual(json_report['coverage']['scope'], 'discovered_tree_before_filtering')
+            self.assertEqual(json_report['coverage']['children_total'], 1)
+            # Two separate attribution warnings were generated by two records
+            # in one child: count warning entries, not affected children.
+            self.assertEqual(json_report['coverage']['attribution_gap_warnings'], 2)
+            self.assertEqual(json_report['coverage']['parent_partial_logs'], 1)
+            self.assertIn('scope=discovered_tree_before_filtering', compact)
+            self.assertIn('parent_partial_logs=1', compact)
+            self.assertIn('attribution_gap_warnings=2', compact)
+
+    def test_filtered_coverage_counts_missing_boundary_and_invalid_ordinal_warnings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_session(directory, 'main.jsonl', 'main', agent_path='/root', events=[])
+            self.write_session(directory, 'missing-boundary.jsonl', 'missing-boundary',
+                parent='main', agent_path='/root/missing-boundary', role='executor',
+                paginated=False, events=[task_complete('missing-turn', 'No boundary result.')])
+            invalid_path = self.write_session(directory, 'invalid-ordinal.jsonl', 'invalid-ordinal',
+                parent='main', agent_path='/root/invalid-ordinal', role='executor', events=[
+                    task_started('invalid-turn', 'root-turn', '/root'),
+                    agent_message('invalid-assignment', '/root', '/root/invalid-ordinal',
+                                  'invalid-turn', 'Message Type: NEW_TASK'),
+                    task_complete('invalid-turn', 'Ordinal result.'),
+                ])
+            values = [json.loads(line) for line in invalid_path.read_text().splitlines()]
+            next(value for value in values if (value.get('payload') or {}).get('type') == 'task_started')['ordinal'] = 0
+            invalid_path.write_text(''.join(json.dumps(value) + '\n' for value in values))
+
+            with mock.patch.object(scout, 'build_source_roots', return_value=[('live', Path(directory))]), \
+                 mock.patch.object(scout, 'load_session_index_entries', return_value={}):
+                missing_boundary = scout.collect_conversation(
+                    'main', 'live', {'session_id': ['missing-boundary']})
+                invalid_ordinal = scout.collect_conversation(
+                    'main', 'live', {'session_id': ['invalid-ordinal']})
+
+            self.assertEqual(missing_boundary['coverage']['attribution_gap_warnings'], 4)
+            self.assertTrue(any('No validated paginated child-history boundary' in warning
+                                for warning in missing_boundary['warnings']))
+            self.assertTrue(any('Child final ownership unproven' in warning
+                                for warning in missing_boundary['warnings']))
+            self.assertEqual(invalid_ordinal['coverage']['attribution_gap_warnings'], 4)
+            self.assertTrue(any('no valid child-segment ordinal' in warning
+                                for warning in invalid_ordinal['warnings']))
+            self.assertTrue(any('Child final ownership unproven' in warning
+                                for warning in invalid_ordinal['warnings']))
 
     def test_v1_child_without_matching_receiver_assignment_is_not_attributed(self):
         with tempfile.TemporaryDirectory() as directory:
