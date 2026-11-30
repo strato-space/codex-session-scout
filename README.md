@@ -104,6 +104,24 @@ Full-text search inside session content:
 uv run ./codex-session-scout list --source all --fulltext 'codex-plugin-session-repair-2026-03-21.md' --columns live,age,status,agent_type,id,title
 ```
 
+`--fulltext` is a case-insensitive literal substring search; `--fulltext-regex`
+accepts grep-style regular expressions. `--source live` searches current
+sessions and `--source all` also searches archived sessions. Text, status, cwd,
+repo, and other supplied filters intersect; repeatable regex/status values keep
+their documented OR behavior. Full-text search is local and cacheless: when
+`rg` is usable, literal queries narrow candidate files; regex-only searches use
+Python's exact regex semantics over session paths. If `rg` is missing or fails,
+Scout scans literal queries with its Python matcher, which also handles zstd
+files. No persistent search index/cache is maintained, so each invocation sees
+added, changed, and deleted files. Historical synthetic benchmark runs against
+the pinned prior implementation measured 9.48×–13.52× and 3.96×–5.23×. The latest
+stable-metadata rerun measured 2.50×–2.87× per-query repeated-median speedups
+(2.641× overall median) with exact stable result/metadata equality, including
+`agent_nickname`; only time-derived `age` and `live_age` are excluded.
+Fresh-process timings do not claim cold physical-storage reads. See
+[`benchmarks/scout-9-benchmark-2026-11-30.md`](benchmarks/scout-9-benchmark-2026-11-30.md)
+for corpus, repetitions, dispersion, and limitations.
+
 Regex search inside session content:
 
 ```bash
@@ -239,21 +257,64 @@ peer message (`delivery=unknown`). Child-local readable `UserMessage`,
 `AgentMessage`, and assistant commentary records can be shown without V2
 participant paths or ordinals. V1 child results come only from that child's
 `task_complete`; a missing final is explicitly marked unavailable. Tool traces
-pair `function_call`, `function_call_output`, and `CommandExecution` by stable
-call ID only; missing execution evidence remains unpaired. No text-only
-pairing/deduplication is used. Assistant reasoning is excluded.
+pair the recorded `function_call` input and `function_call_output` by stable
+`call_id`, then associate a `CommandExecution` only when its stable call ID
+matches. The trace preserves the recorded tool name/arguments and, when
+present, execution status, exit code, duration, and output; missing execution
+evidence remains unpaired. No text-only pairing/deduplication is used.
+Assistant reasoning is excluded.
+
+MultiAgentV2 session discovery identifies locally recorded child membership,
+not delivery or recoverability of every message. Scout may expose ordinary
+locally readable `AgentMessage` text; it attributes participants only where
+explicit recorded paths support the mapping, while missing or conflicting
+participants remain unknown. A recognized V2
+collaboration call may include an optional readable `task_message` audit copy;
+Scout returns only that explicitly stored copy with its source reference. It is
+not decryption, proof that the encrypted/delivered payload was identical, or
+proof of peer receipt. The ordinary `message` payload may remain opaque;
+conversation and overview projections do not decrypt, infer, or render
+ciphertext as plaintext. Lifecycle events are not conversation text or child
+results, and local logs may be incomplete. `fetch` prints raw logged records,
+which may include ciphertext or opaque values as-is; inspecting them does not
+recover plaintext.
+
+To search exact child assignments and recorded results within a session tree:
+
+```bash
+./codex-session-scout conversation ROOT_SESSION_ID \
+  --keyword 'auth timeout' --keyword 'retry' \
+  --role executor --status completed --format json
+```
+
+`--keyword` is a case-insensitive literal substring over recorded
+`child_assignment` and `child_result` text (not regex or semantic search).
+`--role` is a case-insensitive exact recorded role; `--session-id` is an exact
+child session ID; `--status` is locally derived (`completed`, `running`,
+`stale`, or `unknown` when status evidence is unavailable). Repeated values in
+one dimension are ORed; different dimensions are ANDed. With filters, compact
+output contains only matching children/records and explicitly says when there
+are no matches; its coverage footer reports discovered-tree missing-final,
+child and parent/root partial-log, attribution-gap-warning-entry, and
+excluded-child counts. The denominator is the metadata-discovered session
+tree, not exhaustive server-side history. JSON keeps the full
+matching text, child status, filter values, and provenance/source references.
+Without these options, the existing conversation output is unchanged. Status
+is not inferred from whether a readable final exists.
 
 V1 child messages and tool traces are extracted when `conversation` is invoked
 on the main/root session whose tree contains the parent's
 `receiver_thread_ids` assignment. Invoking `conversation` with a child ID does
 not include its parent or siblings; use the main/root ID for the V1 subtree.
 
-Selected stored text and tool arguments/results are returned exactly as logged,
-including credential-like values; there is no implicit redaction or runtime
-warning. Treat output as sensitive. Scout does not upload logs or decrypt
-encrypted payloads. Use `fetch` as the raw-log escape hatch when the compact
-projection does not expose the needed event details. Encrypted payloads and
-non-text blocks are marked unavailable/omitted, never decrypted.
+Conversation/overview projection text and tool arguments/results are returned
+exactly as logged, including credential-like values; there is no implicit
+redaction or runtime warning. Treat output as sensitive. The projections do
+not upload logs or decrypt encrypted payloads; opaque encrypted payloads and
+non-text blocks are marked unavailable/omitted. Use `fetch` as the raw-log
+escape hatch when a projection does not expose needed event details: raw
+records may contain ciphertext or opaque values and are printed as logged,
+without decryption or plaintext recovery.
 Timestamps are ordering hints: the deterministic merge preserves source-line
 order within each file and reports missing/regressing timestamps. Local logs
 may be incomplete; coverage warnings are part of the result, which is not
