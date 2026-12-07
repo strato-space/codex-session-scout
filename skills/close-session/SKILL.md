@@ -221,6 +221,14 @@ working, worktrees with work not merged anywhere. Stop what is this session's ow
 must stay (a scheduled job, a side session) goes in the close-out. Never stop something another session started:
 mention it in one line.
 
+Also inspect Codex chats in the current project whose last activity is more than seven days old. Use the last
+activity/update time, not the chat's creation date. Review the available summary and status, and inspect the handoff
+only as needed to determine whether the work is complete. Archive an eligible chat without asking again when its work
+is complete or its remaining work is durably handed off, and nothing belonging to it is running or uncommitted. Keep
+and report chats that are active, unfinished without a handoff, uncommitted, or unclear. Do not apply this cleanup to
+unrelated projects or ChatGPT conversations. This standing age-based rule does not replace the confirmation below
+for archiving the current session.
+
 Recommend archiving or keeping the session, in one line with the reason:
 - **Archive** when all open work is durably recorded in an appropriate accessible place, the necessary context can
   be recovered, nothing belonging to this session is running or uncommitted, and no session commits remain unpushed
