@@ -166,6 +166,7 @@ uncertainty instead of guessing a failing event or command.
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --message MESSAGE_ID --format json
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --format compact
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID OTHER_SESSION_ID
 ```
 
 Use `overview` when the user wants the first/final pair for a main session and
@@ -322,3 +323,18 @@ interrupted, missing, or unlinked answers instead of asserting a false match.
 It preserves all extracted text for each surfaced user message and available
 final reply as stored, without display truncation; images and other non-text
 content are not extracted. Existing JSON and JSONL output is unchanged.
+
+For multiple explicitly supplied IDs, omitted `--format` defaults to compact
+sections in input order (including duplicate occurrences). Each section shows
+its title when available, full copyable ID, `codex://threads/<session-id>`
+Desktop link, and a per-session result. Missing, unreadable, or message-missing
+sections do not prevent later output, but any failure returns a nonzero exit
+status. Repeated `--message` IDs are checked independently for each session;
+any missing selection suppresses that session's entire body. Multi-ID calls
+reject explicit JSON/JSONL formats. Scout processes only supplied IDs; local
+paths may be scanned to resolve them. Rootness and independence are caller
+preconditions. Scout does not automatically enumerate IDs or traverse/merge a
+session tree.
+Batch IDs containing non-printable characters are rejected with a generic
+usage error (exit status 2) before any batch sections are printed; single-ID
+behavior is unchanged.

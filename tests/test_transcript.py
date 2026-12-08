@@ -156,6 +156,334 @@ class TranscriptTests(unittest.TestCase):
         records, _ = self.run_events([user('u', 't', 'hello'), final('t', 'a'), final('t', 'b')])
         self.assertEqual(records[0]['association'], 'ambiguous_shared_turn')
 
+    def test_batch_compact_order_duplicate_and_title_sanitization(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = {}
+            for ident, text in [('synthetic-a', 'alpha'), ('synthetic-b', 'beta')]:
+                path = Path(d) / f'{ident}.jsonl'
+                path.write_text(json.dumps(user(f'msg-{ident}', 't', text)) + '\n')
+                paths[ident] = path
+            titles = {'synthetic-a': 'first\nsecond\x01 title'}
+            with mock.patch.object(scout, 'find_session_by_id', side_effect=lambda source, ident: paths.get(ident)), \
+                 mock.patch.object(scout, 'load_session_index_entries', return_value={k: {'thread_name': v} for k, v in titles.items()}):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    args = scout.build_parser().parse_args(['transcript', 'synthetic-a', 'synthetic-b', 'synthetic-a'])
+                    self.assertEqual(args.func(args), 0)
+                rendered = out.getvalue()
+                self.assertEqual(rendered.count('=== first second title ==='), 2)
+                self.assertEqual(rendered.count('=== (untitled session) ==='), 1)
+                self.assertEqual(rendered.count('Session ID: synthetic-a'), 2)
+                self.assertIn('Desktop: codex://threads/synthetic-b', rendered)
+                self.assertLess(rendered.index('Session ID: synthetic-a'), rendered.index('Session ID: synthetic-b'))
+                self.assertLess(rendered.index('Session ID: synthetic-b'), rendered.rindex('Session ID: synthetic-a'))
+                self.assertNotIn('\x01', rendered)
+                self.assertEqual(err.getvalue(), '')
+
+    def test_batch_failures_keep_later_results_and_hide_details(self):
+        with tempfile.TemporaryDirectory() as d:
+            good = Path(d) / 'good.jsonl'
+            good.write_text(json.dumps(user('good-message', 't', 'synthetic text')) + '\n')
+            paths = {'good': good, 'bad': Path(d) / 'private-path.jsonl'}
+            paths['bad'].write_text('unreadable')
+            original_transcript = scout.transcript
+            def read_transcript(path):
+                if path == paths['bad']:
+                    raise OSError('synthetic exception detail')
+                return original_transcript(path)
+            with mock.patch.object(scout, 'find_session_by_id', side_effect=lambda source, ident: None if ident == 'missing' else paths.get(ident)), \
+                 mock.patch.object(scout, 'transcript', side_effect=read_transcript):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    args = scout.build_parser().parse_args(['transcript', 'missing', 'bad', 'good'])
+                    self.assertEqual(args.func(args), 1)
+                rendered = out.getvalue()
+                self.assertIn('Result: missing', rendered)
+                self.assertIn('Result: unreadable', rendered)
+                self.assertIn('Result: ok', rendered)
+                self.assertNotIn(str(paths['bad']), rendered)
+                self.assertNotIn('synthetic exception detail', rendered)
+                self.assertIn('synthetic text', rendered)
+
+    def test_batch_rejects_structured_formats_and_message_mismatch_has_no_body(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'good.jsonl'
+            path.write_text(json.dumps(user('present', 't', 'selected text')) + '\n')
+            with mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                for fmt in ('json', 'jsonl'):
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        args = scout.build_parser().parse_args(['transcript', 'a', 'b', '--format', fmt])
+                        self.assertEqual(args.func(args), 2)
+                    self.assertEqual(out.getvalue(), '')
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    args = scout.build_parser().parse_args(['transcript', 'a', 'b', '--message', 'absent'])
+                    self.assertEqual(args.func(args), 1)
+                sections = out.getvalue().split('=== ')
+                self.assertIn('Result: message-not-found', sections[1])
+                self.assertNotIn('selected text', sections[1])
+
+    def test_batch_rejects_non_printable_ids_without_output_injection(self):
+        malicious_id = 'synthetic-line\nINJECTED\x1b[31mANSI\x1b[0m'
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            args = scout.build_parser().parse_args(['transcript', 'synthetic-safe', malicious_id])
+            self.assertEqual(args.func(args), 2)
+        self.assertEqual(out.getvalue(), '')
+        self.assertEqual(err.getvalue(), 'transcript: batch session IDs must contain only printable characters\n')
+        self.assertNotIn('INJECTED', err.getvalue())
+        self.assertNotIn('\x1b', err.getvalue())
+
+    def test_batch_skips_malformed_index_metadata_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            sessions = home / 'sessions'
+            sessions.mkdir()
+            paths = {}
+            for ident, body in [('synthetic-untitled', 'synthetic untitled body'),
+                                ('synthetic-later-title', 'synthetic titled body'),
+                                ('synthetic-no-index', 'synthetic no-index body')]:
+                path = sessions / f'{ident}.jsonl'
+                path.write_text(json.dumps(user(f'message-{ident}', f'turn-{ident}', body)) + '\n')
+                paths[ident] = path
+
+            index = home / 'session_index.jsonl'
+            index.write_text(
+                '{bad json\n[]\n'
+                + json.dumps({'id': 'synthetic-untitled', 'thread_name': ''}) + '\n'
+                + json.dumps({'id': 'synthetic-later-title', 'thread_name': 'Recovered synthetic title'}) + '\n'
+            )
+            with mock.patch.object(scout, 'build_source_roots', return_value=[('live', sessions)]), \
+                 mock.patch.object(scout, 'find_session_by_id', side_effect=lambda source, ident: paths.get(ident)):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    args = scout.build_parser().parse_args([
+                        'transcript', 'synthetic-untitled', 'synthetic-later-title', 'synthetic-no-index',
+                    ])
+                    self.assertEqual(args.func(args), 0)
+                rendered = out.getvalue()
+                self.assertIn('=== (untitled session) ===\nSession ID: synthetic-untitled', rendered)
+                self.assertIn('=== (untitled session) ===\nSession ID: synthetic-no-index', rendered)
+                self.assertIn('=== Recovered synthetic title ===\nSession ID: synthetic-later-title', rendered)
+                self.assertEqual(rendered.count('Result: ok'), 3)
+                self.assertIn('synthetic untitled body', rendered)
+                self.assertIn('synthetic titled body', rendered)
+                self.assertIn('synthetic no-index body', rendered)
+
+    def test_explicit_compact_and_repeated_message_selections_are_per_session(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = {}
+            for ident, prefix in [('synthetic-one', 'one'), ('synthetic-two', 'two')]:
+                path = Path(d) / f'{ident}.jsonl'
+                path.write_text(''.join(json.dumps(user(f'selected-{n}', f't-{n}', f'{prefix} text {n}')) + '\n'
+                                    for n in (1, 2)))
+                paths[ident] = path
+            with mock.patch.object(scout, 'find_session_by_id', side_effect=lambda source, ident: paths[ident]):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    args = scout.build_parser().parse_args([
+                        'transcript', 'synthetic-one', 'synthetic-two', '--format', 'compact',
+                        '--message', 'selected-2', '--message', 'selected-1',
+                    ])
+                    self.assertEqual(args.func(args), 0)
+                rendered = out.getvalue()
+                self.assertIn('Session ID: synthetic-one\nDesktop: codex://threads/synthetic-one\nResult: ok', rendered)
+                self.assertIn('Session ID: synthetic-two\nDesktop: codex://threads/synthetic-two\nResult: ok', rendered)
+                self.assertIn('one text 1', rendered)
+                self.assertIn('one text 2', rendered)
+                self.assertIn('two text 1', rendered)
+                self.assertIn('two text 2', rendered)
+
+    def test_batch_mixed_message_match_suppresses_entire_affected_section(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = {}
+            for ident, message_ids in [('synthetic-complete', ['shared-a', 'shared-b']),
+                                       ('synthetic-partial', ['shared-a'])]:
+                path = Path(d) / f'{ident}.jsonl'
+                path.write_text(''.join(json.dumps(user(message_id, f't-{message_id}', f'text-{message_id}')) + '\n'
+                                    for message_id in message_ids))
+                paths[ident] = path
+            with mock.patch.object(scout, 'find_session_by_id', side_effect=lambda source, ident: paths[ident]):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    args = scout.build_parser().parse_args([
+                        'transcript', 'synthetic-complete', 'synthetic-partial',
+                        '--message', 'shared-a', '--message', 'shared-b',
+                    ])
+                    self.assertEqual(args.func(args), 1)
+                sections = out.getvalue().split('=== ')
+                good_section = next(section for section in sections if section.startswith('(untitled session)') and 'synthetic-complete' in section)
+                failed_section = next(section for section in sections if section.startswith('(untitled session)') and 'synthetic-partial' in section)
+                self.assertIn('Result: ok', good_section)
+                self.assertIn('text-shared-a', good_section)
+                self.assertIn('text-shared-b', good_section)
+                self.assertIn('Result: message-not-found', failed_section)
+                self.assertNotIn('text-shared-a', failed_section)
+                self.assertIn('Session ID: synthetic-partial\nDesktop: codex://threads/synthetic-partial\nResult: message-not-found', failed_section)
+
+    def test_batch_malformed_transcript_line_warns_but_remains_successful(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'synthetic-malformed.jsonl'
+            path.write_text(json.dumps(user('synthetic-message', 'synthetic-turn', 'synthetic body')) + '\n{bad json\n')
+            with mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    args = scout.build_parser().parse_args(['transcript', 'synthetic-id', 'synthetic-id-2'])
+                    # The second supplied ID also resolves to the same synthetic readable fixture.
+                    self.assertEqual(args.func(args), 0)
+                self.assertEqual(out.getvalue().count('Result: ok'), 2)
+                self.assertIn('Session ID: synthetic-id\nDesktop: codex://threads/synthetic-id\nResult: ok', out.getvalue())
+                self.assertIn('Warning: skipped 1 malformed event(s) in synthetic-id.', err.getvalue())
+                self.assertIn('Warning: skipped 1 malformed event(s) in synthetic-id-2.', err.getvalue())
+
+    def test_batch_resolver_io_failure_does_not_stop_later_ids(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'synthetic-valid.jsonl'
+            path.write_text(json.dumps(user('synthetic-message', 'synthetic-turn', 'synthetic valid body')) + '\n')
+            def resolve(source, ident):
+                if ident == 'synthetic-broken':
+                    raise OSError('synthetic resolver detail')
+                return path
+            with mock.patch.object(scout, 'find_session_by_id', side_effect=resolve):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    args = scout.build_parser().parse_args(['transcript', 'synthetic-broken', 'synthetic-valid'])
+                    self.assertEqual(args.func(args), 1)
+                rendered = out.getvalue()
+                self.assertIn('Session ID: synthetic-broken\nDesktop: codex://threads/synthetic-broken\nResult: unreadable', rendered)
+                self.assertIn('Session ID: synthetic-valid\nDesktop: codex://threads/synthetic-valid\nResult: ok', rendered)
+                self.assertIn('synthetic valid body', rendered)
+                self.assertNotIn('synthetic resolver detail', rendered)
+                self.assertNotIn(str(path), rendered)
+
+    def test_batch_resolver_runtime_failure_does_not_stop_later_ids(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'synthetic-valid.jsonl'
+            path.write_text(json.dumps(user('synthetic-message', 'synthetic-turn', 'synthetic valid body')) + '\n')
+            def resolve(source, ident):
+                if ident == 'synthetic-broken':
+                    raise RuntimeError('synthetic resolver detail')
+                return path
+            with mock.patch.object(scout, 'find_session_by_id', side_effect=resolve):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    args = scout.build_parser().parse_args(['transcript', 'synthetic-broken', 'synthetic-valid'])
+                    self.assertEqual(args.func(args), 1)
+                rendered = out.getvalue()
+                self.assertIn('Session ID: synthetic-broken\nDesktop: codex://threads/synthetic-broken\nResult: unreadable', rendered)
+                self.assertIn('Session ID: synthetic-valid\nDesktop: codex://threads/synthetic-valid\nResult: ok', rendered)
+                self.assertIn('synthetic valid body', rendered)
+                self.assertNotIn('synthetic resolver detail', rendered)
+
+    def test_batch_structurally_malformed_json_event_does_not_stop_later_ids(self):
+        with tempfile.TemporaryDirectory() as d:
+            malformed = Path(d) / 'synthetic-malformed.jsonl'
+            valid = Path(d) / 'synthetic-valid.jsonl'
+            malformed.write_text(json.dumps({
+                'type': 'response_item',
+                'payload': {'type': 'message', 'role': 'assistant', 'phase': 'final_answer',
+                            'id': 'synthetic-final', 'turn_id': ['synthetic'], 'content': []},
+            }) + '\n')
+            valid.write_text(json.dumps(user('synthetic-message', 'synthetic-turn', 'synthetic valid body')) + '\n')
+            paths = {'synthetic-malformed': malformed, 'synthetic-valid': valid}
+            with mock.patch.object(scout, 'find_session_by_id', side_effect=lambda source, ident: paths[ident]):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    args = scout.build_parser().parse_args(['transcript', 'synthetic-malformed', 'synthetic-valid'])
+                    self.assertEqual(args.func(args), 1)
+                rendered = out.getvalue()
+                self.assertIn('Session ID: synthetic-malformed\nDesktop: codex://threads/synthetic-malformed\nResult: unreadable', rendered)
+                self.assertIn('Session ID: synthetic-valid\nDesktop: codex://threads/synthetic-valid\nResult: ok', rendered)
+                self.assertIn('synthetic valid body', rendered)
+
+    def test_batch_index_io_failure_uses_untitled_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'synthetic-valid.jsonl'
+            path.write_text(json.dumps(user('synthetic-message', 'synthetic-turn', 'synthetic body')) + '\n')
+            with mock.patch.object(scout, 'load_session_index_entries', side_effect=OSError('synthetic index detail')), \
+                 mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    args = scout.build_parser().parse_args(['transcript', 'synthetic-valid', 'synthetic-valid-2'])
+                    self.assertEqual(args.func(args), 0)
+                self.assertEqual(out.getvalue().count('=== (untitled session) ==='), 2)
+                self.assertEqual(out.getvalue().count('Result: ok'), 2)
+                self.assertNotIn('synthetic index detail', out.getvalue())
+                self.assertNotIn('synthetic index detail', err.getvalue())
+
+    def test_batch_unreadable_real_index_warns_without_leaking_metadata(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            sessions = home / 'sessions'
+            sessions.mkdir()
+            path = sessions / 'synthetic-valid.jsonl'
+            path.write_text(json.dumps(user('synthetic-message', 'synthetic-turn', 'synthetic body')) + '\n')
+            # A directory at the index path exists but cannot be opened as a JSONL file.
+            (home / 'session_index.jsonl').mkdir()
+            with mock.patch.object(scout, 'build_source_roots', return_value=[('live', sessions)]), \
+                 mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    args = scout.build_parser().parse_args(['transcript', 'synthetic-valid', 'synthetic-valid-2'])
+                    self.assertEqual(args.func(args), 0)
+                rendered, warning = out.getvalue(), err.getvalue()
+                self.assertIn('=== (untitled session) ===', rendered)
+                self.assertIn('Result: ok', rendered)
+                self.assertIn('synthetic body', rendered)
+                self.assertEqual(
+                    warning,
+                    'Warning: session title metadata unavailable; using untitled titles.\n',
+                )
+                for private in (d, 'IsADirectoryError', 'synthetic-valid', 'synthetic-message', 'synthetic body'):
+                    self.assertNotIn(private, warning)
+                self.assertNotIn(d, rendered)
+
+    def test_batch_runtime_error_loading_optional_index_keeps_valid_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'synthetic-valid.jsonl'
+            path.write_text(json.dumps(user('synthetic-message', 'synthetic-turn', 'synthetic body')) + '\n')
+            with mock.patch.object(scout, 'load_session_index_entries', side_effect=RuntimeError('synthetic index failure')), \
+                 mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                out = io.StringIO()
+                err = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    args = scout.build_parser().parse_args(['transcript', 'synthetic-valid', 'synthetic-valid-2'])
+                    self.assertEqual(args.func(args), 0)
+                self.assertIn('=== (untitled session) ===', out.getvalue())
+                self.assertIn('Result: ok', out.getvalue())
+                self.assertIn('synthetic body', out.getvalue())
+                self.assertIn('Warning: session title metadata unavailable; using untitled titles.', err.getvalue())
+                self.assertNotIn('synthetic index failure', err.getvalue())
+                self.assertNotIn('synthetic-valid', err.getvalue())
+                self.assertNotIn('synthetic body', err.getvalue())
+
+    def test_batch_unexpected_index_error_warns_without_leaking_detail(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'synthetic-valid.jsonl'
+            path.write_text(json.dumps(user('synthetic-message', 'synthetic-turn', 'synthetic body')) + '\n')
+            with mock.patch.object(scout, 'load_session_index_entries', side_effect=ValueError('synthetic private detail')), \
+                 mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    args = scout.build_parser().parse_args(['transcript', 'synthetic-valid', 'synthetic-valid-2'])
+                    self.assertEqual(args.func(args), 0)
+                self.assertIn('=== (untitled session) ===', out.getvalue())
+                self.assertIn('Result: ok', out.getvalue())
+                self.assertIn('synthetic body', out.getvalue())
+                self.assertIn('Warning: session title metadata unavailable; using untitled titles.', err.getvalue())
+                self.assertNotIn('synthetic private detail', err.getvalue())
+
+    def test_transcript_help_describes_batch_sections_and_results(self):
+        help_text = ' '.join(scout.build_parser()._subparsers._group_actions[0].choices['transcript'].format_help().split())
+        for expected in ('ordered compact sections', 'exit nonzero', 'full session ID',
+                         'codex://threads/<session-', 'Desktop link', 'per ID',
+                         'local paths may be scanned to resolve them',
+                         'Rootness/independence is a caller precondition',
+                         'does not automatically enumerate IDs or traverse/merge a session tree',
+                         'Batch IDs containing non-printable characters are rejected with a usage error'):
+            self.assertIn(expected, help_text)
+
 
 class SessionOverviewTests(unittest.TestCase):
     def write_session(self, directory, filename, session_id, *, parent=None, agent_path=None,
