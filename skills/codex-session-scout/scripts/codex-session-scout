@@ -278,7 +278,9 @@ def build_source_roots(source: str) -> list[tuple[str, Path]]:
     return roots
 
 
-def load_session_index_entries(source_roots: list[tuple[str, Path]]) -> dict[str, dict[str, str]]:
+def load_session_index_entries(
+    source_roots: list[tuple[str, Path]], *, warn_on_read_error: bool = False
+) -> dict[str, dict[str, str]]:
     entries: dict[str, dict[str, str]] = {}
     codex_homes = {str(root.resolve().parent) for _, root in source_roots}
     for codex_home in codex_homes:
@@ -292,6 +294,8 @@ def load_session_index_entries(source_roots: list[tuple[str, Path]]) -> dict[str
                         obj = json.loads(line)
                     except Exception:
                         continue
+                    if not isinstance(obj, dict):
+                        continue
                     thread_id = str(obj.get("id") or "").strip()
                     if not thread_id:
                         continue
@@ -300,6 +304,8 @@ def load_session_index_entries(source_roots: list[tuple[str, Path]]) -> dict[str
                         "updated_at": str(obj.get("updated_at") or "").strip(),
                     }
         except OSError:
+            if warn_on_read_error:
+                print("Warning: session title metadata unavailable; using untitled titles.", file=sys.stderr)
             continue
     return entries
 
@@ -2988,6 +2994,23 @@ def run_overview(args: argparse.Namespace) -> int:
 
 
 def run_transcript(args: argparse.Namespace) -> int:
+    session_ids = args.session_id
+    if isinstance(session_ids, str):  # Preserve callers constructing the legacy Namespace directly.
+        session_ids = [session_ids]
+    batch = len(session_ids) > 1
+    output_format = args.format or ("compact" if batch else "jsonl")
+    if batch and any(not session_id.isprintable() for session_id in session_ids):
+        print("transcript: batch session IDs must contain only printable characters", file=sys.stderr)
+        return 2
+    if batch and output_format != "compact":
+        print("transcript: multiple session IDs require --format compact (or omit --format)", file=sys.stderr)
+        return 2
+    if batch:
+        args.format = output_format
+        return run_batch_transcript(args, session_ids)
+
+    args.format = output_format
+    args.session_id = session_ids[0]
     path = find_session_by_id(args.source, args.session_id)
     if not path:
         print(f"Session id not found: {args.session_id}", file=sys.stderr)
@@ -3019,6 +3042,53 @@ def run_transcript(args: argparse.Namespace) -> int:
         for record in records:
             print(json.dumps(record, ensure_ascii=False))
     return 0
+
+
+def run_batch_transcript(args: argparse.Namespace, session_ids: list[str]) -> int:
+    """Render each explicitly requested session as an independent compact section."""
+    failed = False
+    source_roots = build_source_roots(args.source)
+    try:
+        index_entries = load_session_index_entries(source_roots, warn_on_read_error=True)
+    except (OSError, EOFError, subprocess.SubprocessError, RuntimeError):
+        index_entries = {}
+        print("Warning: session title metadata unavailable; using untitled titles.", file=sys.stderr)
+    except Exception:
+        index_entries = {}
+        print("Warning: session title metadata unavailable; using untitled titles.", file=sys.stderr)
+    for session_id in session_ids:
+        entry = index_entries.get(session_id, {})
+        title = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", entry.get("thread_name", "")).strip()
+        title = re.sub(r"\s+", " ", title) or "(untitled session)"
+        status = "ok"
+        rendered = ""
+        try:
+            path = find_session_by_id(args.source, session_id)
+            if not path:
+                status = "missing"
+            else:
+                records, malformed = transcript(path)
+                if malformed:
+                    print(f"Warning: skipped {malformed} malformed event(s) in {session_id}.", file=sys.stderr)
+                if args.message:
+                    requested = set(args.message)
+                    missing = requested - {record["id"] for record in records}
+                    if missing:
+                        status = "message-not-found"
+                    else:
+                        records = [record for record in records if record["id"] in requested]
+                if status == "ok":
+                    rendered = compact_transcript(records)
+        except (OSError, EOFError, subprocess.SubprocessError, RuntimeError, ValueError, TypeError):
+            status = "unreadable"
+        failed = failed or status != "ok"
+        print(f"=== {title} ===")
+        print(f"Session ID: {session_id}")
+        print(f"Desktop: codex://threads/{session_id}")
+        print(f"Result: {status}")
+        if status == "ok" and rendered:
+            print(rendered)
+    return 1 if failed else 0
 
 
 APP_FAILURE_RE = re.compile(r"\b(?:fail(?:ed|ure)?|error|exception|timed? ?out|exit(?:ed)? with code)\b", re.IGNORECASE)
@@ -3944,12 +4014,15 @@ def build_parser() -> argparse.ArgumentParser:
     diagnose_parser.set_defaults(func=run_diagnose)
 
     transcript_parser = subparsers.add_parser(
-        "transcript", help="List user messages and retrieve selected turn-level final answers.")
-    transcript_parser.add_argument("session_id", help="Session id to inspect.")
+        "transcript", help="Inspect user-message transcripts for one or more sessions.",
+        description="Single-ID output defaults to JSONL. Multiple IDs default to ordered compact sections; failures are reported per ID and make the command exit nonzero.",
+        epilog="Each batch section includes the full session ID and codex://threads/<session-id> Desktop link. Batch IDs containing non-printable characters are rejected with a usage error. Only supplied IDs are processed; local paths may be scanned to resolve them. Rootness/independence is a caller precondition; Scout does not automatically enumerate IDs or traverse/merge a session tree.")
+    transcript_parser.add_argument("session_id", nargs="+", help="One or more explicitly selected session IDs.")
     transcript_parser.add_argument("--source", choices=SOURCE_CHOICES, default="all")
     transcript_parser.add_argument("--message", action="append", default=[], metavar="ID",
                                    help="Select a message ID; repeat to select multiple messages.")
-    transcript_parser.add_argument("--format", choices=("jsonl", "json", "compact"), default="jsonl")
+    transcript_parser.add_argument("--format", choices=("jsonl", "json", "compact"), default=None,
+                                   help="Output format (single ID defaults to jsonl; multiple IDs default to ordered compact sections and require compact).")
     transcript_parser.set_defaults(func=run_transcript)
 
     conversation_parser = subparsers.add_parser(

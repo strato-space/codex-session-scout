@@ -174,6 +174,7 @@ printing tool output or intermediate assistant commentary:
 ./codex-session-scout transcript SESSION_ID
 ./codex-session-scout transcript SESSION_ID --message MESSAGE_ID --message OTHER_ID --format json
 ./codex-session-scout transcript SESSION_ID --format compact
+./codex-session-scout transcript SESSION_ID OTHER_SESSION_ID
 ```
 
 The command reconstructs user messages from the local session log and associates
@@ -205,6 +206,21 @@ without JSON metadata or tool output. It retains full extracted text without
 display truncation, labels ambiguous answers as candidates, and keeps missing or
 interrupted status in the agent marker. Non-text content such as images is not
 extracted. JSON and JSONL formats keep their existing behavior.
+
+With multiple explicitly supplied session IDs, the default is compact titled
+sections in argument order; duplicate IDs are retained. Each section includes
+the full copyable session ID, a `codex://threads/<session-id>` Desktop link, and
+`Result: ok`, `missing`, `unreadable`, or `message-not-found`. Failed sections
+do not hide later results, but any failure makes the command exit nonzero.
+Repeated `--message` selections are checked independently in each session; a
+session missing any requested message has no partial body. Multiple IDs require
+compact output, so explicit `--format json` and `--format jsonl` are rejected.
+Only supplied IDs are processed; local paths may be scanned to resolve them.
+Rootness and independence are caller preconditions. Scout does not automatically
+enumerate IDs or traverse/merge a session tree.
+Batch IDs containing non-printable characters are rejected with a usage error
+(exit status 2) before any batch sections are printed; single-ID behavior is
+unchanged.
 
 ## Conversation across a session tree
 
