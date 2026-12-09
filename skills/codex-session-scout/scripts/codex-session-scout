@@ -1670,8 +1670,17 @@ def _explicit_result_status(values: list[object]) -> str | None:
     return statuses[0] if len(set(statuses)) == 1 and statuses else ("conflict" if len(set(statuses)) > 1 else None)
 
 
-def _recorded_git_author(values: list[object]) -> str | None:
+def _recorded_git_author(values: list[object], verb: str | None = None,
+                         argv: list[str] | None = None) -> str | None:
     """Return a Git/commit author only when it is explicitly present in an output."""
+    allow_plain_commit_header = verb in {"show", "log"}
+    if allow_plain_commit_header and verb == "show" and argv:
+        # `git show REV:path` renders file contents, not commit metadata.
+        command_index = argv.index(verb) if verb in argv else len(argv) - 1
+        allow_plain_commit_header = not any(
+            ":" in argument for argument in argv[command_index + 1:]
+            if not argument.startswith("-")
+        )
     for value in values:
         output = value.get("aggregated_output") if isinstance(value, dict) and "aggregated_output" in value else value
         parsed = output
@@ -1679,9 +1688,16 @@ def _recorded_git_author(values: list[object]) -> str | None:
             try:
                 parsed = json.loads(output)
             except (TypeError, ValueError):
-                author_match = re.search(r"(?m)^[ \t]*Author:[ \t]*(.+?)[ \t]*$", output)
-                if author_match and author_match.group(1).strip():
-                    return author_match.group(1).strip()
+                # Git's plain show/log metadata is a commit header followed by
+                # a blank separator and body. Never treat arbitrary output as
+                # metadata (including file blobs containing an Author: line).
+                header = re.match(r"\Acommit [0-9a-fA-F]{7,64}(?:[ \t].*)?\r?\n", output)
+                if allow_plain_commit_header and header:
+                    header_end = re.search(r"\r?\n\r?\n", output)
+                    header_text = output[:header_end.start()] if header_end else output
+                    author_match = re.search(r"(?m)^Author:[ \t]*(.+?)[ \t]*$", header_text)
+                    if author_match and author_match.group(1).strip():
+                        return author_match.group(1).strip()
                 continue
         if not isinstance(parsed, dict):
             continue
@@ -1820,7 +1836,8 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
                 "exit_code": code, "status": status, "result_conflict": result_conflict,
                 "recorded_exit_codes": unique_codes, "recorded_statuses": unique_statuses,
                 "attempt": "recorded", "requested_by": trace["requested_by"] or "unknown",
-                "executor": tool_name or "unknown", "recorded_author": _recorded_git_author(results),
+                "executor": tool_name or "unknown",
+                "recorded_author": _recorded_git_author(results, git["verb"], argv),
             })
             if not git["invocation_cwd"] and not git["repo_root"]:
                 warnings.append(f"Git call {trace['call_id'] or 'line:'+str(min(trace['lines']))} has no recorded invocation cwd; target repository remains unknown.")

@@ -785,6 +785,10 @@ class TranscriptTests(unittest.TestCase):
                 tool_output('plain-author', 'commit 0123456789abcdef\nAuthor: Alice <alice@example.test>\nCommitter: Bob <bob@example.test>\n'),
                 tool_call('exec_command', 'committer-only', {'cmd': 'git show --format=fuller', 'cwd': str(repo)}),
                 tool_output('committer-only', 'commit abcdef0123456789\nCommitter: Bob <bob@example.test>\n'),
+                tool_call('exec_command', 'show-file-content', {'cmd': 'git show HEAD:README.md', 'cwd': str(repo)}),
+                tool_output('show-file-content', 'Author: Documentation Header\nThis is file content, not commit metadata.\n'),
+                tool_call('exec_command', 'grep-content', {'cmd': 'git grep -n Author -- README.md', 'cwd': str(repo)}),
+                tool_output('grep-content', 'README.md:99:Author: Documentation Header\n'),
             ]
             path.write_text(''.join(json.dumps(value) + '\n' for value in events))
             with mock.patch.object(scout, 'find_session_by_id', return_value=path):
@@ -798,9 +802,13 @@ class TranscriptTests(unittest.TestCase):
                 self.assertIn('recorded-git-author=Recorded Commit Author', rendered)
                 plain_line = next(line for line in rendered.splitlines() if 'call_id=plain-author' in line)
                 committer_only_line = next(line for line in rendered.splitlines() if 'call_id=committer-only' in line)
+                show_file_line = next(line for line in rendered.splitlines() if 'call_id=show-file-content' in line)
+                grep_line = next(line for line in rendered.splitlines() if 'call_id=grep-content' in line)
                 self.assertIn('recorded-git-author=Alice <alice@example.test>', plain_line)
                 self.assertNotIn('Bob <bob@example.test>', plain_line)
                 self.assertIn('recorded-git-author=unknown', committer_only_line)
+                self.assertIn('recorded-git-author=unknown', show_file_line)
+                self.assertIn('recorded-git-author=unknown', grep_line)
 
     def test_github_cli_issue_pr_and_commit_comment_events_are_explicit(self):
         with tempfile.TemporaryDirectory() as directory:
