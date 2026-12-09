@@ -232,24 +232,31 @@ class FullTextSearchTests(unittest.TestCase):
 
     def test_all_source_timeout_preserves_streamed_results_and_advises_narrowing(self):
         parser = SCOUT.build_parser()
-        args = parser.parse_args(["list", "--source", "all", "--fulltext", "marker", "--format", "json"])
+        match_id = "14141414-1414-4414-8414-141414141414"
+        later_id = "18181818-1818-4818-8818-181818181818"
+        newest = self.write_session(self.live, match_id, "incremental marker")
+        older = self.write_session(self.archived, later_id, "nonmatching content")
+        newest_stamp = time.time() - 1800
+        older_stamp = time.time() - 3600
+        os.utime(newest, (newest_stamp, newest_stamp))
+        os.utime(older, (older_stamp, older_stamp))
+        args = parser.parse_args(
+            ["list", "--source", "all", "--fulltext", "incremental marker", "--format", "json"]
+        )
         self.assertEqual(args.fulltext_timeout, 180)
-        record = {
-            "id": "14141414-1414-4414-8414-141414141414", "title": "match", "thread_name": "",
-            "preview": "", "cwd": "", "repo": "", "agent_type": "", "agent_nickname": "",
-            "status": "stale", "source": "live", "age": "", "live_age": "",
-            "started_at": self.NOW, "last_activity_at": self.NOW, "path": None, "recovery_kind": "",
-        }
-        def partial_then_timeout(*_args, on_match=None, **_kwargs):
-            on_match(record)
-            raise SCOUT.FullTextTimeout
+        original_matcher = SCOUT.session_text_matches
+        def timeout_on_older(path, *matcher_args, **matcher_kwargs):
+            if path == older:
+                raise SCOUT.FullTextTimeout
+            return original_matcher(path, *matcher_args, **matcher_kwargs)
         args.func = SCOUT.run_list
-        with patch.object(SCOUT, "collect_sessions", side_effect=partial_then_timeout), \
+        with patch.object(SCOUT, "rg_file_matches", side_effect=AssertionError("all-source search used rg")), \
+             patch.object(SCOUT, "session_text_matches", side_effect=timeout_on_older), \
              patch("sys.stdout", new_callable=io.StringIO) as stdout, \
              patch("sys.stderr", new_callable=io.StringIO) as stderr:
             code = SCOUT.run_list(args)
         self.assertEqual(code, 124)
-        self.assertEqual([row["id"] for row in json.loads(stdout.getvalue())], [record["id"]])
+        self.assertEqual([row["id"] for row in json.loads(stdout.getvalue())], [match_id])
         self.assertIn("--cwd", stderr.getvalue())
         self.assertIn("--active-within", stderr.getvalue())
         self.assertIn("--source live", stderr.getvalue())
@@ -259,6 +266,24 @@ class FullTextSearchTests(unittest.TestCase):
         self.write_session(self.archived, "16161616-1616-4616-8616-161616161616", "unrelated")
         with patch.object(SCOUT, "rg_file_matches", return_value=None), \
              patch.object(SCOUT.time, "monotonic", side_effect=[0.0, 0.0, 2.0]):
+            with self.assertRaises(SCOUT.FullTextTimeout):
+                SCOUT.collect_sessions(
+                    source="all", include_untitled=True, query=None, regexes=[], cwd_query=None,
+                    cwd_regexes=[], repo_query=None, repo_regexes=[], fulltext_query="missing",
+                    fulltext_regexes=[], now=self.NOW, running_window_seconds=300,
+                    fulltext_timeout=1,
+                )
+
+    def test_all_source_timeout_is_checked_during_candidate_enumeration(self):
+        for index in range(260):
+            (self.live / f"candidate-{index}.jsonl").touch()
+        clock_calls = 0
+        def clock():
+            nonlocal clock_calls
+            clock_calls += 1
+            return 2.0 if clock_calls >= 4 else 0.0
+        with patch.object(SCOUT, "rg_file_matches", side_effect=AssertionError("unexpected")), \
+             patch.object(SCOUT.time, "monotonic", side_effect=clock):
             with self.assertRaises(SCOUT.FullTextTimeout):
                 SCOUT.collect_sessions(
                     source="all", include_untitled=True, query=None, regexes=[], cwd_query=None,
@@ -301,7 +326,7 @@ class FullTextSearchTests(unittest.TestCase):
         self.assertEqual({record["id"] for record in json.loads(result.stdout)}, {session_id})
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required to validate the fast path")
-    def test_fulltext_materializes_only_ripgrep_hits(self):
+    def test_live_fulltext_materializes_only_ripgrep_hits(self):
         match_id = "66666666-6666-4666-8666-666666666666"
         self.write_session(self.live, match_id, "unique fast-path needle")
         self.write_session(self.live, "77777777-7777-4777-8777-777777777777", "unrelated session")
@@ -309,7 +334,7 @@ class FullTextSearchTests(unittest.TestCase):
 
         with patch.object(SCOUT, "session_info", wraps=SCOUT.session_info) as session_info:
             records = SCOUT.collect_sessions(
-                source="all",
+                source="live",
                 include_untitled=True,
                 query=None,
                 regexes=[],
@@ -381,7 +406,7 @@ class FullTextSearchTests(unittest.TestCase):
         # the matching session inside the selected source roots.
         with patch.object(SCOUT, "rg_file_matches", return_value={outside_hit.resolve()}):
             records = SCOUT.collect_sessions(
-                source="all",
+                source="live",
                 include_untitled=True,
                 query=None,
                 regexes=[],
@@ -407,7 +432,7 @@ class FullTextSearchTests(unittest.TestCase):
 
         with patch.object(SCOUT, "rg_file_matches", return_value={supported.resolve(), unsupported.resolve()}):
             records = SCOUT.collect_sessions(
-                source="all",
+                source="live",
                 include_untitled=True,
                 query=None,
                 regexes=[],
@@ -533,7 +558,7 @@ class FullTextSearchTests(unittest.TestCase):
                 with patch.object(SCOUT.shutil, "which", return_value=which_result):
                     with patch.object(SCOUT.subprocess, "run", return_value=run_result) as run:
                         records = SCOUT.collect_sessions(
-                            source="all",
+                            source="live",
                             include_untitled=True,
                             query=None,
                             regexes=[],

@@ -10,6 +10,7 @@ import json
 import os
 import re
 import functools
+import heapq
 import shutil
 import sqlite3
 import stat
@@ -279,17 +280,24 @@ def build_source_roots(source: str) -> list[tuple[str, Path]]:
 
 
 def load_session_index_entries(
-    source_roots: list[tuple[str, Path]], *, warn_on_read_error: bool = False
+    source_roots: list[tuple[str, Path]], *, warn_on_read_error: bool = False,
+    deadline: float | None = None,
 ) -> dict[str, dict[str, str]]:
     entries: dict[str, dict[str, str]] = {}
+    if deadline is not None and time.monotonic() >= deadline:
+        raise FullTextTimeout
     codex_homes = {str(root.resolve().parent) for _, root in source_roots}
     for codex_home in codex_homes:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise FullTextTimeout
         index_path = Path(codex_home) / SESSION_INDEX_FILE
         if not index_path.exists():
             continue
         try:
             with index_path.open("r", encoding="utf-8", errors="replace") as f:
                 for line in f:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise FullTextTimeout
                     try:
                         obj = json.loads(line)
                     except Exception:
@@ -319,6 +327,45 @@ def iter_session_paths(source_roots: list[tuple[str, Path]]):
             for path in root.rglob(pattern):
                 if path.is_file():
                     yield source_name, path
+
+
+def iter_newest_first_session_paths(
+    source_roots: list[tuple[str, Path]], deadline: float | None,
+):
+    """Enumerate and heap-order candidate sessions with periodic deadline checks."""
+    candidates = []
+    suffixes = (".jsonl", ".jsonl.gz", ".jsonl.zst")
+    visited = 0
+    for source_name, root in source_roots:
+        if not root.exists():
+            continue
+        pending = [root]
+        while pending:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise FullTextTimeout
+            directory = pending.pop()
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        visited += 1
+                        if visited % 256 == 0 and deadline is not None and time.monotonic() >= deadline:
+                            raise FullTextTimeout
+                        path = Path(entry.path)
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                pending.append(path)
+                            elif entry.is_file(follow_symlinks=True) and entry.name.endswith(suffixes):
+                                stamp = entry.stat(follow_symlinks=True).st_mtime
+                                heapq.heappush(candidates, (-stamp, str(path), source_name, path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    while candidates:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise FullTextTimeout
+        _, _, source_name, path = heapq.heappop(candidates)
+        yield source_name, path
 
 
 def read_last_json_line(path: Path) -> str | None:
@@ -729,14 +776,17 @@ def collect_sessions(
     fulltext_timeout: int | None = None,
     on_match=None,
 ) -> list[dict]:
-    source_roots = build_source_roots(source)
-    index_entries = load_session_index_entries(source_roots)
     bounded_all_search = source == "all" and bool(fulltext_query or fulltext_regexes)
     deadline = time.monotonic() + fulltext_timeout if bounded_all_search and fulltext_timeout is not None else None
-    # Keep ripgrep's candidate narrowing, but exact-check the candidates in
-    # stable newest-first file-mtime order so callers can emit matches early.
-    remaining = max(0.001, deadline - time.monotonic()) if deadline is not None else None
-    rg_matches = rg_file_matches(source_roots, fulltext_query, fulltext_regexes, remaining)
+    source_roots = build_source_roots(source)
+    index_entries = load_session_index_entries(source_roots, deadline=deadline)
+    # All-source full-text searches must not wait for a corpus-wide matcher:
+    # enumerate local session paths, then exact-check them one at a time.
+    # Live-only searches retain the ripgrep candidate-narrowing fast path.
+    if bounded_all_search:
+        rg_matches = None
+    else:
+        rg_matches = rg_file_matches(source_roots, fulltext_query, fulltext_regexes)
     indexed_candidate_ids: set[str] | None = None
     if (query or regexes) and not any((cwd_query, cwd_regexes, repo_query, repo_regexes, fulltext_query, fulltext_regexes)):
         matched_ids = {
@@ -754,11 +804,7 @@ def collect_sessions(
         session_paths = iter_fulltext_candidate_paths(source_roots, rg_matches)
         conservative_full_scan = session_paths is None
     if bounded_all_search:
-        if session_paths is None:
-            session_paths = list(iter_session_paths(source_roots))
-        session_paths.sort(key=lambda item: (-item[1].stat().st_mtime, str(item[1])))
-        if deadline is not None and time.monotonic() >= deadline:
-            raise FullTextTimeout
+        session_paths = iter_newest_first_session_paths(source_roots, deadline)
     for source_name, path in (
         session_paths if session_paths is not None else iter_session_paths(source_roots)
     ):
