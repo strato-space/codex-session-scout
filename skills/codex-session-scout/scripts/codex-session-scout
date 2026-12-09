@@ -3567,6 +3567,124 @@ def read_diagnose_tool_commands(path: Path, session_id: str, since_epoch: float,
     return report
 
 
+_SECRET_ARG_RE = re.compile(r"(?i)(--?(?:password|passwd|token|secret|api[-_]?key|authorization)(?:=|\s+))([^\s]+)")
+_INSTALL_RE = re.compile(r"(?i)(?:^|\s)(?:nvm\s+install|npm\s+(?:i|install|ci)|pnpm\s+(?:i|install)|yarn\s+add|brew\s+install|pip(?:3)?\s+install|uv\s+pip\s+install)(?:\s|$)")
+
+
+def redact_command_evidence(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    text = _SECRET_ARG_RE.sub(r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)\b(password|passwd|token|secret|api[-_]?key|authorization)(\s*[:=]\s*)([^\s,;]+)", r"\1\2[REDACTED]", text)
+    text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/-]+=*", r"\1[REDACTED]", text)
+    return text
+
+
+def _commands_roots(homes: list[str], source: str) -> list[tuple[str, Path]]:
+    roots = []
+    for home in homes:
+        codex_home = Path(home).expanduser()
+        alias = str(codex_home)
+        roots.append((alias, codex_home / "sessions"))
+        if source == "all":
+            roots.append((alias, codex_home / "archived_sessions"))
+    return roots
+
+
+def _scan_command_events(path: Path, sid: str, cutoff: float | None, limit: int) -> list[dict]:
+    grouped = {}
+    try:
+        with open_session_text(path) as stream:
+            for line_no, line in enumerate(stream, 1):
+                try:
+                    event = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                when = parse_iso(str(event.get("timestamp") or ""))
+                if cutoff is not None and when and when.timestamp() < cutoff:
+                    continue
+                parsed = _diagnose_event_tool_item(event)
+                if not parsed:
+                    continue
+                item, kind = parsed
+                cid = item.get("call_id") if kind != "command_execution" else item.get("id")
+                cid = str(cid or f"line:{line_no}")
+                row = grouped.setdefault(cid, {"call_id": cid, "tool": None, "command": None, "result": None,
+                                               "timestamp": when.isoformat() if when else event.get("timestamp"),
+                                               "line": line_no, "exit_code": None, "status": None})
+                if kind == "function_call":
+                    row["tool"] = item.get("name")
+                    row["command"] = _tool_input_command(item.get("arguments"), item.get("name"))
+                elif kind == "function_call_output":
+                    row["result"] = item.get("output")
+                else:
+                    row["status"] = item.get("status")
+                    row["exit_code"] = item.get("exit_code")
+                    row["result"] = item.get("aggregated_output")
+        rows = []
+        for row in grouped.values():
+            if not row["command"]:
+                continue
+            exit_code, status = row["exit_code"], str(row["status"] or "").lower()
+            recorded_failure = (isinstance(exit_code, int) and exit_code != 0) or status in {"failed", "failure", "error"}
+            recorded_success = exit_code == 0 or status in {"completed", "success", "succeeded"}
+            outcome = "unknown" if recorded_failure and recorded_success else (
+                "failure" if recorded_failure else "success" if recorded_success else "unknown")
+            command = redact_command_evidence(row["command"])
+            rows.append({"session_id": sid, "timestamp": row["timestamp"], "tool": row["tool"], "command": command,
+                         "install_heuristic": bool(_INSTALL_RE.search(command or "")), "attempt": "recorded",
+                         "outcome": outcome, "result": redact_command_evidence(row["result"]),
+                         "source": {"path": str(path), "line": row["line"], "call_id": row["call_id"]}})
+        return rows[:limit]
+    except (OSError, EOFError, subprocess.SubprocessError):
+        return []
+
+
+def run_commands(args: argparse.Namespace) -> int:
+    homes = args.codex_home or [_DEFAULT_CODEX_HOME]
+    roots = _commands_roots(homes, args.source)
+    entries = load_session_index_entries(roots)
+    cutoff = None if args.all_history else time.time() - args.lookback
+    candidates = []
+    for source_name, root in roots:
+        if not root.exists():
+            continue
+        for path in iter_session_paths([(source_name, root)]):
+            _, file_path = path
+            sid = extract_id_from_filename(file_path.name)
+            indexed = parse_iso(entries.get(sid, {}).get("updated_at", ""))
+            try:
+                activity = indexed.timestamp() if file_path.stat().st_size == 0 and indexed else file_path.stat().st_mtime
+            except OSError:
+                continue
+            if cutoff is not None and activity < cutoff:
+                continue
+            candidates.append((activity, source_name, file_path, sid))
+    candidates.sort(key=lambda row: (-row[0], row[2].as_posix(), row[3]))
+    output = []
+    for _, profile, path, sid in candidates:
+        if not sid:
+            continue
+        record = session_info(path, profile, entries)
+        events = _scan_command_events(path, sid, cutoff, args.limit)
+        for event in events:
+            event.update({"profile": profile, "title": record["title"], "cwd": record["cwd"], "agent": record["agent_type"],
+                          "coverage_warning": "child attribution unavailable unless validated ownership evidence is present; partial V2 traces may omit child commands"})
+            output.append(event)
+        if len(output) >= args.limit:
+            break
+    payload = {"lookback_seconds": None if args.all_history else args.lookback, "profiles": homes,
+               "candidate_sessions": len(candidates),
+               "coverage": "parent session tool events only; child commands are not inferred", "events": output[:args.limit]}
+    if args.format == "json":
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        for event in output[:args.limit]:
+            print(f"{event['timestamp']} [{event['profile']}] {event['session_id']} {event['cwd']} {event['tool']} {event['outcome']} {event['command']}\n  {event['source']['path']}:{event['source']['line']} call={event['source']['call_id']}")
+    return 0
+
+
 def _hook_diagnostic_records(native_errors: list[dict], app_logs: dict) -> list[dict]:
     hooks = []
     for record in native_errors:
@@ -4194,6 +4312,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not print a header row for table output.",
     )
     list_parser.set_defaults(func=run_list)
+
+    commands_parser = subparsers.add_parser(
+        "commands", help="Search recorded command/tool events across recent sessions (read-only).",
+        description="Search exact recorded tool command events. Defaults to the last 21 days in the current CODEX_HOME (or ~/.codex).",
+    )
+    commands_parser.add_argument("--codex-home", action="append", metavar="PATH",
+                                 help="Explicit CODEX_HOME root; repeat for multiple profiles. Defaults to current CODEX_HOME or ~/.codex.")
+    commands_parser.add_argument("--source", choices=SOURCE_CHOICES, default="all",
+                                 help="Search live sessions or also archived sessions. Default: all.")
+    commands_parser.add_argument("--lookback", type=parse_duration, default=parse_duration("21d"), metavar="DURATION",
+                                 help="Recent event/session lookback (e.g. 7d or 30d). Default: 21d.")
+    commands_parser.add_argument("--all-history", action="store_true", help="Explicitly search all available history.")
+    commands_parser.add_argument("--limit", type=int, default=100, help="Maximum command events to emit. Default: 100.")
+    commands_parser.add_argument("--format", choices=("text", "json"), default="text")
+    commands_parser.set_defaults(func=run_commands)
 
     fetch_parser = subparsers.add_parser(
         "fetch",

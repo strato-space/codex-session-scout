@@ -16,6 +16,7 @@ Typical uses:
 - fetch a session and inspect the latest messages or raw events
 - review user requests and recorded final replies in chronological order, preserving all extracted text without display truncation
 - investigate generic `Hook failed` messages using local session, OMX, Codex app-log, and optional tmux evidence
+- find recorded command events across recent sessions without broad transcript searches
 
 ## Choose the evidence source
 
@@ -43,6 +44,29 @@ Run the bundled tool directly:
 ```bash
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --view ops --active-within 24h
 ```
+
+### Find recorded commands across sessions
+
+Use the separate `commands` path for command-event discovery. It defaults to a
+21-day lookback and the active `CODEX_HOME` (or `~/.codex`); other profiles are
+opt-in and repeatable. Widen time with `--lookback 60d`, or explicitly request
+all history with `--all-history`:
+
+```bash
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands --lookback 60d --codex-home ~/.codex --codex-home ~/.codex2 --format json
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands --all-history --limit 50
+```
+
+This reports exact recorded tool inputs and any paired results with profile,
+session, event timestamp, session cwd, tool, source file/line/call ID. Credential-
+like values are redacted. Install labels are command-pattern heuristics only:
+they do not imply successful installation. Results are `success`, `failure`,
+or `unknown` based on recorded result evidence. The command is local/read-only
+and never runs logged commands. Child-event coverage is explicitly partial:
+commands are not assigned to a child unless validated ownership evidence is
+available; no text, time, or proximity inference is used. Use `commands` rather
+than changing the full-text behavior of `list`.
 
 The pinned operational table is `Live, Age, Status, Agent, Session, CWD, Title`; `Age` is time since the session was created and `Live` is time since the last log activity. Always keep `Session` as the full UUID because it is copied into `codex resume <session-id>`; do not abbreviate it in summaries.
 
