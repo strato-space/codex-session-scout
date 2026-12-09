@@ -368,7 +368,7 @@ def iter_newest_first_session_paths(
         yield source_name, path
 
 
-def read_last_json_line(path: Path) -> str | None:
+def read_last_json_line(path: Path, deadline: float | None = None) -> str | None:
     if path.name.endswith(".jsonl"):
         try:
             with path.open("rb") as f:
@@ -378,7 +378,11 @@ def read_last_json_line(path: Path) -> str | None:
                     return None
 
                 pos = end - 1
+                scanned = 0
                 while pos >= 0:
+                    scanned += 1
+                    if scanned % 4096 == 0 and deadline is not None and time.monotonic() >= deadline:
+                        raise FullTextTimeout
                     f.seek(pos)
                     if f.read(1) not in {b"\n", b"\r"}:
                         break
@@ -388,7 +392,11 @@ def read_last_json_line(path: Path) -> str | None:
                     return None
 
                 start = pos
+                scanned = 0
                 while start >= 0:
+                    scanned += 1
+                    if scanned % 4096 == 0 and deadline is not None and time.monotonic() >= deadline:
+                        raise FullTextTimeout
                     f.seek(start)
                     if f.read(1) == b"\n":
                         start += 1
@@ -404,20 +412,37 @@ def read_last_json_line(path: Path) -> str | None:
             return None
         return raw.decode("utf-8", errors="replace").strip() or None
 
-    tail = deque(maxlen=1)
+    tail = None
+    pending = []
     try:
         with open_session_text(path) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    tail.append(line)
+            while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise FullTextTimeout
+                chunk = f.read(64 * 1024)
+                if not chunk:
+                    break
+                parts = chunk.split("\n")
+                for index, part in enumerate(parts):
+                    line_parts = pending + [part] if index == 0 else [part]
+                    if index < len(parts) - 1:
+                        line = "".join(line_parts).strip()
+                        if line:
+                            tail = line
+                        pending = []
+                    else:
+                        pending = line_parts if part else []
+        if pending:
+            line = "".join(pending).strip()
+            if line:
+                tail = line
     except OSError:
         return None
-    return tail[0] if tail else None
+    return tail
 
 
-def tail_session_event(path: Path) -> tuple[datetime | None, bool]:
-    raw = read_last_json_line(path)
+def tail_session_event(path: Path, deadline: float | None = None) -> tuple[datetime | None, bool]:
+    raw = read_last_json_line(path, deadline)
     if not raw:
         return None, False
     try:
@@ -842,7 +867,7 @@ def collect_sessions(
                     continue
             elif not session_text_matches(path, fulltext_query, fulltext_regexes, deadline):
                 continue
-        _, record["completed"] = tail_session_event(path)
+        _, record["completed"] = tail_session_event(path, deadline)
         record["status"] = session_status(record, now, running_window_seconds)
         live_seconds = (now - record["last_activity_at"]).total_seconds()
         if status_filter is not None and record["status"] not in status_filter:

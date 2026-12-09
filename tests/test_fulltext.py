@@ -274,6 +274,50 @@ class FullTextSearchTests(unittest.TestCase):
                     fulltext_timeout=1,
                 )
 
+    def test_compressed_tail_read_observes_deadline_after_prior_match_streams(self):
+        first_id = "19191919-1919-4919-8919-191919191919"
+        later_id = "20202020-2020-4020-8020-202020202020"
+        newest = self.write_session(self.live, first_id, "compressed tail marker")
+        older = self.write_session(
+            self.archived, later_id, "compressed tail marker", large=True, compressed_gzip=True,
+        )
+        newest_stamp = time.time() - 1800
+        older_stamp = time.time() - 3600
+        os.utime(newest, (newest_stamp, newest_stamp))
+        os.utime(older, (older_stamp, older_stamp))
+        args = SCOUT.build_parser().parse_args(
+            ["list", "--source", "all", "--fulltext", "compressed tail marker",
+             "--format", "json", "--fulltext-timeout", "10"]
+        )
+        original_tail = SCOUT.tail_session_event
+        original_monotonic = time.monotonic
+        tail_context = {"path": None, "deadline": None, "checks": 0}
+
+        def tail_with_deadline(path, deadline=None):
+            if path == older:
+                tail_context.update(path=path, deadline=deadline, checks=0)
+            try:
+                return original_tail(path, deadline)
+            finally:
+                if path == older:
+                    tail_context["path"] = None
+
+        def clock_during_tail():
+            if tail_context["path"] == older:
+                tail_context["checks"] += 1
+                if tail_context["checks"] >= 2:
+                    return tail_context["deadline"] + 1
+            return original_monotonic()
+
+        with patch.object(SCOUT, "tail_session_event", side_effect=tail_with_deadline), \
+             patch.object(SCOUT.time, "monotonic", side_effect=clock_during_tail), \
+             patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+             patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            code = SCOUT.run_list(args)
+        self.assertEqual(code, 124)
+        self.assertEqual([row["id"] for row in json.loads(stdout.getvalue())], [first_id])
+        self.assertIn("timed out", stderr.getvalue())
+
     def test_all_source_timeout_is_checked_during_candidate_enumeration(self):
         for index in range(260):
             (self.live / f"candidate-{index}.jsonl").touch()
