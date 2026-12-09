@@ -174,6 +174,8 @@ uncertainty instead of guessing a failing event or command.
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --message MESSAGE_ID --format json
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --format compact
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --git-commands all --repository-activity none
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --comment-text none
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID OTHER_SESSION_ID
 ```
 
@@ -337,12 +339,43 @@ that evidence may still need interpretation. Missing text may represent an
 attachment, which the transcript reader does not extract. Malformed event counts
 go to stderr.
 
-Use `--format compact` when reviewing requests and replies across a session. It
-prints `---USER` / `---AGENT` blocks, skips tool output, and labels ambiguous,
-interrupted, missing, or unlinked answers instead of asserting a false match.
-It preserves all extracted text for each surfaced user message and available
-final reply as stored, without display truncation; images and other non-text
-content are not extracted. Existing JSON and JSONL output is unchanged.
+Omitted `--format` defaults to compact; `--compact` is an explicit alias. Use
+`--format json` or `--format jsonl` to preserve the established machine-readable
+transcript-record schema. Compact prints `---USER` / `---AGENT`, followed by
+separate `---GIT-COMMANDS` and `---REPOSITORY-ACTIVITY` blocks when evidence is
+recorded. Use `--git-commands {none,summary,all}` (default `summary`) for no
+Git activity, known state-changing Git invocations, or all recognized Git
+invocations. Use `--repository-activity {none,summary,all}` (default `summary`)
+for hosted issue, pull-request, and comment events from recorded GitHub
+connector calls or supported `gh` CLI commands; `all` also includes recognized
+reads. `--comment-text {none,summary,full}` hides, previews, or explicitly shows
+comment text; credential-like values remain redacted in every mode.
+Git actors are distinct: `requested-by` is the recorded requesting speaker,
+`executor` is the recorded tool, and `recorded-git-author` appears only when
+author metadata is present in recorded output; missing actors display `unknown`.
+
+Each Git event separates session cwd, exact tool invocation cwd, command-level
+cwd when directly evidenced, Git `-C` / `--git-dir` / `--work-tree` overrides,
+and a resolved local repository root when available. Invocation cwd is never
+substituted from session cwd. A simple initial `cd DIR && git ...` or
+`pushd DIR && git ...` may be identified; complex shell expressions remain
+unknown. Hosted target owner/repository/object identity is shown only when the
+recorded command or connector arguments/results contain it; Scout does not infer
+the target from the current repository, prose, or time proximity. A recorded call
+is an attempt, not proof of a remote effect. Output includes source line/event/
+call/turn references, result status or unknown, and coverage warnings for missing
+local Git targets. Reused call IDs across turns are not paired and keep their
+result/confirmation unknown or conflicted. No logged command is executed and no
+data is uploaded.
+
+Compact preserves all extracted dialogue text without display truncation and
+labels ambiguous, interrupted, missing, or unlinked answers instead of
+asserting a false match; images and other non-text content are not extracted.
+Successful `Success` / `completed` statuses and `exit_code=0` are omitted.
+Nonzero exit codes and recorded non-success statuses are preserved separately;
+when those values conflict, both are retained (including a conflicting zero
+code) and the mismatch is marked rather than normalized. Explicit JSON and JSONL
+output is unchanged.
 
 For multiple explicitly supplied IDs, omitted `--format` defaults to compact
 sections in input order (including duplicate occurrences). Each section shows

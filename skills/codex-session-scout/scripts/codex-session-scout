@@ -11,6 +11,7 @@ import os
 import re
 import functools
 import heapq
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -1276,8 +1277,670 @@ def transcript(path: Path) -> tuple[list[dict], int]:
     return result, malformed
 
 
-def compact_transcript(records: list[dict]) -> str:
-    """Render user messages with only linked final-answer evidence."""
+def _tool_arguments(value: object) -> dict:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, dict) else {}
+        except (ValueError, TypeError):
+            return {}
+    return {}
+
+
+def _tool_item_and_kind(event: dict) -> tuple[dict, str] | None:
+    return _diagnose_event_tool_item(event)
+
+
+def _call_identity(item: dict, source_kind: str) -> str | None:
+    raw = item.get("id") if source_kind == "command_execution" else item.get("call_id")
+    return raw if isinstance(raw, str) and raw and raw == raw.strip() else None
+
+
+def _local_path(value: object, base: str | None = None) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if re.search(r"[$`*?{}]", value):
+        return None
+    if value.startswith("file://"):
+        from urllib.parse import unquote, urlparse
+        parsed = urlparse(value)
+        if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+            return None
+        value = unquote(parsed.path)
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        if not base:
+            return None
+        path = Path(base) / path
+    try:
+        return str(path.resolve(strict=False))
+    except (OSError, RuntimeError):
+        return str(path)
+
+
+def _literal_cli_value(value: str | None) -> str | None:
+    if not isinstance(value, str) or re.search(r"[$`*?{}]", value):
+        return None
+    return value
+
+
+def _shell_invocation(command: object) -> tuple[str | None, list[str], str | None]:
+    """Return a safely recognized git/GitHub CLI invocation and simple command cwd."""
+    if isinstance(command, list) and all(isinstance(part, (str, int, float)) for part in command):
+        argv = [str(part) for part in command]
+        text = shlex.join(argv)
+    elif isinstance(command, str):
+        text = command.strip()
+        argv = []
+        # A leading simple `cd DIR && git ...` is sufficiently explicit to
+        # preserve the command-level cwd. Do not parse shell pipelines or lists.
+        match = re.fullmatch(r"\s*(?:cd|pushd)\s+(?P<dir>[^;&|]+?)\s*&&\s*(?P<cmd>(?:git|gh)(?:\s+.*)?)\s*", text)
+        if match:
+            try:
+                path_parts = shlex.split(match.group("dir"))
+                argv = shlex.split(match.group("cmd"))
+            except ValueError:
+                return None, [], None
+            command_cwd = path_parts[0] if len(path_parts) == 1 else None
+            return text, argv, command_cwd
+        # Only accept a direct git/gh command. Complex shell strings are not
+        # confidently interpreted as one VCS or hosted operation.
+        if re.search(r"[;&|<>\n]", text):
+            return text, [], None
+        try:
+            argv = shlex.split(text)
+        except ValueError:
+            return text, [], None
+    else:
+        return None, [], None
+    if not argv or Path(argv[0]).name not in {"git", "gh"}:
+        return text, [], None
+    return text, argv, None
+
+
+def _git_summary_operation(verb: str | None, args: list[str]) -> bool:
+    if not verb or any(arg in {"--help", "-h"} for arg in args):
+        return False
+    always_mutating = {
+        "add", "am", "apply", "cherry-pick", "clone", "commit", "fetch", "init", "merge",
+        "mv", "pull", "push", "rebase", "reset", "restore", "revert", "rm", "switch",
+        "update-index", "update-ref", "symbolic-ref",
+    }
+    if verb in always_mutating:
+        return not any(arg in {"--dry-run", "-n"} for arg in args)
+    if verb == "checkout":
+        return True
+    if verb == "clean":
+        return not any(arg in {"--dry-run", "-n"} for arg in args)
+    if verb == "branch":
+        read_only = {"-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "--verbose", "-vv",
+                     "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+                     "--show-current", "--no-color", "--color", "--format", "--sort", "--column"}
+        if any(arg in read_only or arg.startswith(("--format=", "--sort=", "--column=")) for arg in args):
+            return False
+        return any(arg in {"-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy", "-f", "--force"} or not arg.startswith("-") for arg in args)
+    if verb == "tag":
+        if any(arg in {"-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format"} for arg in args):
+            return False
+        return any(not arg.startswith("-") for arg in args) or any(arg in {"-d", "--delete", "-f", "--force", "-a", "-s", "-u"} for arg in args)
+    if verb == "worktree":
+        return bool(args and args[0] in {"add", "lock", "move", "prune", "remove", "repair", "unlock"})
+    if verb == "stash":
+        return not args or args[0] not in {"list", "show", "help"}
+    if verb == "remote":
+        return bool(args and args[0] in {"add", "remove", "rename", "set-head", "set-branches", "set-url", "update"})
+    if verb == "config":
+        return not any(arg in {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "--show-origin", "--show-scope", "--name-only"} for arg in args) and len(args) >= 2
+    if verb == "notes":
+        return bool(args and args[0] in {"add", "append", "copy", "edit", "merge", "prune", "remove"})
+    if verb == "submodule":
+        return bool(args and args[0] in {"add", "deinit", "init", "update", "set-branch", "set-url", "absorbgitdirs"})
+    if verb == "sparse-checkout":
+        return bool(args and args[0] in {"add", "disable", "init", "reapply", "set"})
+    return False
+
+
+def _git_details(argv: list[str], invocation_cwd: str | None, command_cwd: str | None,
+                 root_cache: dict | None = None) -> dict | None:
+    if not argv or Path(argv[0]).name != "git":
+        return None
+    explicit_c = explicit_git_dir = explicit_work_tree = None
+    position = 1
+    while position < len(argv):
+        arg = argv[position]
+        if arg == "-C" and position + 1 < len(argv):
+            explicit_c = argv[position + 1]
+            position += 2
+            continue
+        if arg.startswith("-C") and len(arg) > 2:
+            explicit_c = arg[2:]
+            position += 1
+            continue
+        if arg in ("--git-dir", "--work-tree") and position + 1 < len(argv):
+            if arg == "--git-dir":
+                explicit_git_dir = argv[position + 1]
+            else:
+                explicit_work_tree = argv[position + 1]
+            position += 2
+            continue
+        if arg.startswith("--git-dir="):
+            explicit_git_dir = arg.split("=", 1)[1]
+            position += 1
+            continue
+        if arg.startswith("--work-tree="):
+            explicit_work_tree = arg.split("=", 1)[1]
+            position += 1
+            continue
+        if arg in ("--no-pager", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs"):
+            position += 1
+            continue
+        if arg == "-c" and position + 1 < len(argv):
+            position += 2
+            continue
+        if arg.startswith("-"):
+            position += 1
+            continue
+        break
+    verb = argv[position] if position < len(argv) else None
+    operation_args = argv[position + 1:] if position < len(argv) else []
+    command_cwd_changed = command_cwd is not None
+    resolved_command_cwd = _local_path(command_cwd, invocation_cwd) if command_cwd_changed else invocation_cwd
+    base = resolved_command_cwd
+    target = _local_path(explicit_work_tree, base) or _local_path(explicit_c, base)
+    if not target and explicit_git_dir:
+        target = _local_path(explicit_git_dir, base)
+    if not target:
+        target = base
+    repo_root = None
+    cache_key = (explicit_c, explicit_git_dir, explicit_work_tree, target)
+    if root_cache is not None and cache_key in root_cache:
+        repo_root = root_cache[cache_key]
+    elif target or explicit_git_dir:
+        probe = ["git"]
+        if explicit_c:
+            probe.extend(["-C", _local_path(explicit_c, base) or explicit_c])
+        elif target and not explicit_git_dir:
+            probe.extend(["-C", target])
+        if explicit_git_dir:
+            probe.extend(["--git-dir", _local_path(explicit_git_dir, base) or explicit_git_dir])
+        if explicit_work_tree:
+            probe.extend(["--work-tree", _local_path(explicit_work_tree, base) or explicit_work_tree])
+        probe.extend(["rev-parse", "--show-toplevel"])
+        try:
+            clean_env = os.environ.copy()
+            for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES", "GIT_PREFIX"):
+                clean_env.pop(name, None)
+            completed = subprocess.run(
+                probe, capture_output=True, text=True, timeout=2, check=False,
+                env=clean_env,
+            )
+            if completed.returncode == 0:
+                repo_root = _local_path(completed.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if root_cache is not None:
+            root_cache[cache_key] = repo_root
+    return {
+        "verb": verb,
+        "invocation_cwd": invocation_cwd,
+        "command_cwd": resolved_command_cwd,
+        "explicit_git_c": _local_path(explicit_c, base) if explicit_c else None,
+        "explicit_git_dir": _local_path(explicit_git_dir, base) if explicit_git_dir else None,
+        "explicit_work_tree": _local_path(explicit_work_tree, base) if explicit_work_tree else None,
+        "target": target,
+        "repo_root": repo_root,
+        "summary": _git_summary_operation(verb, operation_args),
+    }
+
+
+_GITHUB_TOOL_ACTIONS = {
+    "create_issue": ("issue", "create", True),
+    "create_pull_request": ("pull_request", "create", True),
+    "update_issue": ("issue", "update", True),
+    "update_pull_request": ("pull_request", "update", True),
+    "add_comment_to_issue": ("issue_comment", "comment", True),
+    "update_issue_comment": ("issue_comment", "comment_update", True),
+    "update_review_comment": ("review_comment", "comment_update", True),
+    "add_comment_to_pr": ("pull_request_comment", "comment", True),
+    "add_comment_to_commit": ("commit_comment", "comment", True),
+    "reply_to_review_comment": ("review_comment", "comment", True),
+    "add_review_to_pr": ("pull_request_review", "review", True),
+    "dismiss_pull_request_review": ("pull_request_review", "update", True),
+    "resolve_review_thread": ("review_thread", "update", True),
+    "unresolve_review_thread": ("review_thread", "update", True),
+    "lock_issue_conversation": ("issue", "update", True),
+    "unlock_issue_conversation": ("issue", "update", True),
+    "fetch_issue": ("issue", "fetch", False),
+    "fetch_pr": ("pull_request", "fetch", False),
+    "fetch_issue_comments": ("issue_comments", "fetch", False),
+    "fetch_pr_comments": ("pull_request_comments", "fetch", False),
+    "add_issue_labels": ("issue", "update", True),
+    "remove_issue_label": ("issue", "update", True),
+    "add_issue_assignees": ("issue", "update", True),
+    "remove_issue_assignees": ("issue", "update", True),
+    "label_pr": ("pull_request", "update", True),
+    "search_issues": ("issue_or_pull_request", "search", False),
+    "search_prs": ("pull_request", "search", False),
+}
+
+
+def _connector_name(tool_name: object) -> str | None:
+    if not isinstance(tool_name, str):
+        return None
+    prefix = "mcp__codex_apps__github_"
+    return tool_name[len(prefix):] if tool_name.startswith(prefix) else None
+
+
+def _gh_option(argv: list[str], names: tuple[str, ...]) -> str | None:
+    for index, value in enumerate(argv):
+        for name in names:
+            if value == name and index + 1 < len(argv):
+                return argv[index + 1]
+            if value.startswith(name + "="):
+                return value.split("=", 1)[1]
+    return None
+
+
+def _gh_field(argv: list[str], field: str) -> str | None:
+    for index, value in enumerate(argv):
+        candidate = None
+        if value in ("--field", "-f") and index + 1 < len(argv):
+            candidate = argv[index + 1]
+        elif value.startswith(("--field=", "-f=")):
+            candidate = value.split("=", 1)[1]
+        if isinstance(candidate, str) and candidate.startswith(field + "="):
+            return candidate.split("=", 1)[1]
+    return None
+
+
+def _github_cli_activity(argv: list[str]) -> dict | None:
+    """Classify only explicit, common `gh issue`/`gh pr` and GitHub API calls."""
+    if not argv or Path(argv[0]).name != "gh" or len(argv) < 3:
+        return None
+    result = {"host": _literal_cli_value(_gh_option(argv, ("--hostname",))), "owner": None,
+              "repository": None, "artifact_kind": None, "operation": None, "mutating": False,
+              "object_id": None, "title": None, "body": None, "url": None}
+    command_index = 1
+    while command_index < len(argv):
+        value = argv[command_index]
+        if value in ("--repo", "-R", "--hostname", "-H"):
+            command_index += 2
+        elif value.startswith(("--repo=", "--hostname=")):
+            command_index += 1
+        else:
+            break
+    repo = _literal_cli_value(_gh_option(argv, ("--repo", "-R")))
+    if isinstance(repo, str):
+        parts = repo.split("/")
+        if len(parts) == 2 and all(parts):
+            result["owner"], result["repository"] = parts
+        elif len(parts) == 3 and all(parts):
+            result["host"], result["owner"], result["repository"] = result["host"] or parts[0], parts[1], parts[2]
+    if command_index + 1 < len(argv) and argv[command_index] in ("issue", "pr"):
+        plural, action = argv[command_index], argv[command_index + 1]
+        kind = "issue" if plural == "issue" else "pull_request"
+        operations = {"create": "create", "edit": "update", "close": "close", "comment": "comment"}
+        if action in operations:
+            result.update({"artifact_kind": kind + ("_comment" if action == "comment" else ""),
+                           "operation": operations[action], "mutating": True})
+            if action != "create" and len(argv) > command_index + 2 and not argv[command_index + 2].startswith("-"):
+                result["object_id"] = _literal_cli_value(argv[command_index + 2])
+            result["title"] = _literal_cli_value(_gh_option(argv, ("--title",)))
+            result["body"] = _literal_cli_value(_gh_option(argv, ("--body", "-b", "--comment")))
+            if result["body"] == "-" or (isinstance(result["body"], str) and result["body"].startswith("@")):
+                result["body"] = None
+            if result["operation"] == "update" and (_gh_option(argv, ("--state",)) or "").casefold() == "closed":
+                result["operation"] = "close"
+            return result
+        if action in {"view", "list", "status"}:
+            result.update({"artifact_kind": kind, "operation": action, "mutating": False})
+            if len(argv) > command_index + 2 and not argv[command_index + 2].startswith("-"):
+                result["object_id"] = _literal_cli_value(argv[command_index + 2])
+            return result
+    if argv[command_index] == "api" and len(argv) > command_index + 1:
+        endpoint = None
+        index = command_index + 1
+        while index < len(argv):
+            if argv[index] in ("--method", "-X", "--hostname", "-H"):
+                index += 2
+                continue
+            if argv[index].startswith("-"):
+                index += 1
+                continue
+            endpoint = argv[index].lstrip("/")
+            break
+        if not endpoint:
+            return None
+        endpoint = _literal_cli_value(endpoint)
+        if not endpoint:
+            return None
+        fields_present = any(arg in ("--field", "-f", "--raw-field", "-F") or arg.startswith(("--field=", "-f=", "--raw-field=", "-F=")) for arg in argv)
+        method = (_gh_option(argv, ("--method", "-X")) or ("POST" if fields_present else "GET")).upper()
+        parts = endpoint.split("/")
+        if len(parts) >= 4 and parts[0] == "repos":
+            result["owner"], result["repository"] = parts[1], parts[2]
+            if len(parts) == 4 and parts[3] == "issues" and method == "POST":
+                result.update({"artifact_kind": "issue", "operation": "create", "mutating": True})
+            elif len(parts) == 4 and parts[3] == "pulls" and method == "POST":
+                result.update({"artifact_kind": "pull_request", "operation": "create", "mutating": True})
+            elif len(parts) >= 5 and parts[3] == "issues":
+                result["object_id"] = _literal_cli_value(parts[4])
+                if len(parts) == 6 and parts[5] == "comments" and method == "POST":
+                    result.update({"artifact_kind": "issue_or_pull_request_comment", "operation": "comment", "mutating": True})
+                elif len(parts) == 5 and method in {"PATCH", "PUT"}:
+                    result.update({"artifact_kind": "issue_or_pull_request", "operation": "update", "mutating": True})
+            elif len(parts) >= 5 and parts[3] == "pulls":
+                result["object_id"] = _literal_cli_value(parts[4])
+                if len(parts) == 6 and parts[5] == "comments" and method == "POST":
+                    result.update({"artifact_kind": "pull_request_comment", "operation": "comment", "mutating": True})
+                elif len(parts) == 5 and method in {"PATCH", "PUT"}:
+                    result.update({"artifact_kind": "pull_request", "operation": "update", "mutating": True})
+            elif len(parts) >= 5 and parts[3] == "commits" and len(parts) == 6 and parts[5] == "comments" and method == "POST":
+                result["object_id"] = _literal_cli_value(parts[4])
+                result.update({"artifact_kind": "commit_comment", "operation": "comment", "mutating": True})
+            if result["artifact_kind"]:
+                result["title"] = _literal_cli_value(_gh_field(argv, "title"))
+                result["body"] = _literal_cli_value(_gh_field(argv, "body"))
+                if isinstance(result["body"], str) and result["body"].startswith("@"):
+                    result["body"] = None
+                if result["operation"] == "update" and (_gh_field(argv, "state") or "").casefold() == "closed":
+                    result["operation"] = "close"
+                return result
+    return None
+
+
+def _explicit_result_status(values: list[object]) -> str | None:
+    statuses = []
+    for value in values:
+        parsed = value
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except (TypeError, ValueError):
+                continue
+        if isinstance(parsed, dict):
+            status = parsed.get("status") or parsed.get("result_status")
+            if isinstance(status, str) and status:
+                statuses.append(status)
+            if parsed.get("error"):
+                statuses.append("failed")
+    return statuses[0] if len(set(statuses)) == 1 and statuses else ("conflict" if len(set(statuses)) > 1 else None)
+
+
+def _recorded_git_author(values: list[object], verb: str | None = None,
+                         argv: list[str] | None = None) -> str | None:
+    """Return a Git/commit author only when it is explicitly present in an output."""
+    allow_commit_metadata = verb in {"show", "log"}
+    if not allow_commit_metadata:
+        return None
+    if verb == "show":
+        if not argv:
+            return None
+        # `git show REV:path` renders file contents, not commit metadata.
+        command_index = argv.index(verb) if verb in argv else len(argv) - 1
+        if any(
+            ":" in argument for argument in argv[command_index + 1:]
+            if not argument.startswith("-")
+        ):
+            return None
+    for value in values:
+        output = value.get("aggregated_output") if isinstance(value, dict) and "aggregated_output" in value else value
+        parsed = output
+        if isinstance(output, str):
+            try:
+                parsed = json.loads(output)
+            except (TypeError, ValueError):
+                # Git's plain show/log metadata is a commit header followed by
+                # a blank separator and body. Never treat arbitrary output as
+                # metadata (including file blobs containing an Author: line).
+                header = re.match(r"\Acommit [0-9a-fA-F]{7,64}(?:[ \t].*)?\r?\n", output)
+                if header:
+                    header_end = re.search(r"\r?\n\r?\n", output)
+                    header_text = output[:header_end.start()] if header_end else output
+                    author_match = re.search(r"(?m)^Author:[ \t]*(.+?)[ \t]*$", header_text)
+                    if author_match and author_match.group(1).strip():
+                        return author_match.group(1).strip()
+                continue
+        if not isinstance(parsed, dict):
+            continue
+        commit = parsed.get("commit") if isinstance(parsed.get("commit"), dict) else parsed
+        author = commit.get("author") if isinstance(commit, dict) else None
+        if isinstance(author, dict):
+            name = author.get("name") or author.get("login")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+        elif isinstance(author, str) and author.strip():
+            return author.strip()
+    return None
+
+
+def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
+                         include_all_hosted: bool = False) -> tuple[list[dict], list[dict], list[str]]:
+    """Project only explicitly recorded root-session Git and GitHub tool events."""
+    groups: dict[str, dict] = {}
+    warnings = []
+    try:
+        with open_transcript_text(path) as stream:
+            for line_number, line in enumerate(stream, 1):
+                try:
+                    event = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                item_record = _tool_item_and_kind(event)
+                if not item_record:
+                    continue
+                item, source_kind = item_record
+                call_id = _call_identity(item, source_kind)
+                key = call_id if call_id else f"unpaired-line:{line_number}"
+                trace = groups.setdefault(key, {
+                    "call_id": call_id, "input_observations": [],
+                    "function_outputs": [], "command_executions": [], "source_refs": [],
+                    "function_statuses": [], "timestamps": [], "turn_ids": [], "lines": [],
+                    "requested_by": None,
+                })
+                payload = event.get("payload") or {}
+                turn_id = conversation_turn_id(item) or conversation_turn_id(payload)
+                timestamp = event.get("timestamp")
+                source_ref = {
+                    "session_id": session_id, "line": line_number,
+                    "event_id": str(item.get("id") or f"line:{line_number}"),
+                    "call_id": call_id, "source_kind": source_kind,
+                    "timestamp": timestamp, "turn_id": turn_id or None,
+                }
+                trace["source_refs"].append(source_ref)
+                trace["lines"].append(line_number)
+                if timestamp:
+                    trace["timestamps"].append(str(timestamp))
+                if turn_id and turn_id not in trace["turn_ids"]:
+                    trace["turn_ids"].append(turn_id)
+                if source_kind == "function_call":
+                    observation = {"tool_name": item.get("name"), "arguments": _tool_arguments(item.get("arguments"))}
+                    if observation not in trace["input_observations"]:
+                        trace["input_observations"].append(observation)
+                    speaker = item.get("speaker") or item.get("role") or payload.get("speaker") or payload.get("role")
+                    if isinstance(speaker, str) and speaker.strip():
+                        trace["requested_by"] = speaker.strip()
+                    if isinstance(item.get("status"), str) and item.get("status"):
+                        trace["function_statuses"].append(item["status"])
+                elif source_kind == "function_call_output":
+                    trace["function_outputs"].append(item.get("output"))
+                else:
+                    trace["command_executions"].append({
+                        field: item.get(field) for field in (
+                            "command", "cwd", "working_directory", "status", "exit_code",
+                            "duration", "aggregated_output",
+                        )
+                    })
+    except (OSError, EOFError, subprocess.SubprocessError) as exc:
+        return [], [], [f"Activity evidence unavailable: {redact_log_detail(exc, 200)}"]
+
+    git_events, hosted_events = [], []
+    git_root_cache = {}
+    for trace in groups.values():
+        cross_turn_reuse = len(trace["turn_ids"]) > 1
+        if cross_turn_reuse:
+            warnings.append(
+                f"Call {trace['call_id'] or 'line:'+str(min(trace['lines']))} spans multiple turns; inputs/results were not paired and confirmation is unknown."
+            )
+        if len(trace["input_observations"]) > 1:
+            warnings.append(f"Call {trace['call_id'] or 'line:'+str(min(trace['lines']))} has conflicting recorded inputs; activity was not classified.")
+            continue
+        input_observation = trace["input_observations"][0] if trace["input_observations"] else {}
+        args = input_observation.get("arguments") if isinstance(input_observation.get("arguments"), dict) else {}
+        tool_name = input_observation.get("tool_name")
+        command = None
+        invocation_cwd = None
+        execution = trace["command_executions"][0] if not cross_turn_reuse and len(trace["command_executions"]) == 1 else None
+        if execution:
+            command = execution.get("command")
+            invocation_cwd = execution.get("cwd") or execution.get("working_directory")
+        if not command:
+            command = _tool_input_command(input_observation.get("arguments"), tool_name)
+        if not invocation_cwd:
+            invocation_cwd = next((args.get(key) for key in ("working_directory", "cwd", "workdir")
+                                   if isinstance(args.get(key), str)), None)
+        invocation_cwd = _local_path(invocation_cwd)
+        raw_command, argv, raw_command_cwd = _shell_invocation(command)
+        git = _git_details(argv, invocation_cwd, raw_command_cwd, git_root_cache) if argv else None
+        hosted_cli = _github_cli_activity(argv) if argv else None
+        results = [] if cross_turn_reuse else trace["function_outputs"] + trace["command_executions"]
+        serialized_outputs = [] if cross_turn_reuse else [json.dumps(value, sort_keys=True, ensure_ascii=False, default=str) for value in trace["function_outputs"]]
+        output_conflict = len(set(serialized_outputs)) > 1
+        explicit_status = _explicit_result_status(results)
+        exit_codes = [] if cross_turn_reuse else [item.get("exit_code") for item in trace["command_executions"]
+                      if isinstance(item.get("exit_code"), int) and not isinstance(item.get("exit_code"), bool)]
+        statuses = [] if cross_turn_reuse else trace["function_statuses"] + [item.get("status") for item in trace["command_executions"]
+                                                   if isinstance(item.get("status"), str) and item.get("status")]
+        unique_codes = list(dict.fromkeys(exit_codes))
+        unique_statuses = list(dict.fromkeys(statuses))
+        code = unique_codes[0] if len(unique_codes) == 1 else None
+        status = "conflict" if cross_turn_reuse else (unique_statuses[0] if len(unique_statuses) == 1 else ("conflict" if len(unique_statuses) > 1 else explicit_status))
+        status_folded = status.casefold() if isinstance(status, str) else ""
+        status_failed = bool(re.search(r"fail|error|exception|timeout|timed.?out|cancel", status_folded))
+        status_success = status_folded in {"success", "succeeded", "completed", "complete"}
+        result_conflict = bool(
+            cross_turn_reuse or len(unique_codes) > 1 or len(unique_statuses) > 1 or output_conflict
+            or (code is not None and ((code == 0 and status_failed) or (code != 0 and status_success)))
+        )
+        if git:
+            git_events.append({
+                "timestamp": trace["source_refs"][0].get("timestamp"), "session_id": session_id,
+                "event_id": trace["source_refs"][0].get("event_id"),
+                "call_id": trace["call_id"], "turn_id": trace["turn_ids"][0] if len(trace["turn_ids"]) == 1 else None,
+                "line": min(trace["lines"]), "source_refs": trace["source_refs"],
+                "command": redact_log_detail(raw_command), "session_cwd": session_cwd,
+                "invocation_cwd": git["invocation_cwd"], "command_cwd": git["command_cwd"],
+                "explicit_git_c": git["explicit_git_c"], "explicit_git_dir": git["explicit_git_dir"],
+                "explicit_work_tree": git["explicit_work_tree"], "target": git["target"],
+                "repo_root": git["repo_root"], "verb": git["verb"], "summary": git["summary"],
+                "exit_code": code, "status": status, "result_conflict": result_conflict,
+                "recorded_exit_codes": unique_codes, "recorded_statuses": unique_statuses,
+                "attempt": "recorded", "requested_by": trace["requested_by"] or "unknown",
+                "executor": tool_name or "unknown",
+                "recorded_author": _recorded_git_author(results, git["verb"], argv),
+            })
+            if not git["invocation_cwd"] and not git["repo_root"]:
+                warnings.append(f"Git call {trace['call_id'] or 'line:'+str(min(trace['lines']))} has no recorded invocation cwd; target repository remains unknown.")
+            elif not git["repo_root"]:
+                warnings.append(f"Git call {trace['call_id'] or 'line:'+str(min(trace['lines']))} repository root could not be resolved from recorded local evidence.")
+
+        action_name = _connector_name(tool_name)
+        action = _GITHUB_TOOL_ACTIONS.get(action_name) if action_name else None
+        if action is None and hosted_cli:
+            action = (hosted_cli["artifact_kind"], hosted_cli["operation"], hosted_cli["mutating"])
+        if action:
+            artifact_kind, operation, mutating = action
+            if operation is None:
+                continue
+            if operation == "update" and str(args.get("state") or args.get("status") or "").casefold() in {"closed", "close"}:
+                operation = "close"
+            if not mutating:
+                # Read-only GitHub connector calls appear only in explicit `all` mode.
+                if not include_all_hosted:
+                    continue
+            raw_body = next((args[key] for key in ("body", "comment", "text") if isinstance(args.get(key), str)), None)
+            if raw_body is None and hosted_cli:
+                raw_body = hosted_cli.get("body")
+            is_comment = "comment" in artifact_kind or operation in {"comment", "review"}
+            comment_body = raw_body if is_comment else None
+            artifact_body = raw_body if raw_body is not None and not is_comment else None
+            author = None
+            result_url = result_id = result_title = result_body = None
+            recorded_outputs = ([] if output_conflict or cross_turn_reuse else trace["function_outputs"]) + [
+                item.get("aggregated_output") for item in trace["command_executions"]
+                if not cross_turn_reuse and item.get("aggregated_output") is not None
+            ]
+            for value in recorded_outputs:
+                parsed = value
+                if isinstance(value, str):
+                    try:
+                        parsed = json.loads(value)
+                    except (TypeError, ValueError):
+                        parsed = None
+                    if value and not result_url:
+                        url_match = re.search(r"https?://[^\s]+/(?:issues|pull)/\d+(?:#[A-Za-z0-9_-]+)?", value)
+                        if url_match:
+                            result_url = url_match.group(0).rstrip(".,)")
+                if isinstance(parsed, dict):
+                    recorded_author = parsed.get("author") or parsed.get("user")
+                    if isinstance(recorded_author, dict):
+                        recorded_author = recorded_author.get("login") or recorded_author.get("name")
+                    if isinstance(recorded_author, str) and recorded_author:
+                        author = recorded_author
+                    result_url = result_url or parsed.get("html_url") or parsed.get("url")
+                    result_id = result_id or parsed.get("issue_number") or parsed.get("pull_number") or parsed.get("number") or parsed.get("sha") or parsed.get("id")
+                    result_title = result_title or parsed.get("title")
+                    result_body = result_body or parsed.get("body")
+            if hosted_cli and result_url:
+                from urllib.parse import urlparse
+                parsed_url = urlparse(str(result_url))
+                if not hosted_cli.get("host"):
+                    hosted_cli["host"] = parsed_url.netloc or None
+                path_parts = parsed_url.path.strip("/").split("/")
+                if len(path_parts) >= 2:
+                    hosted_cli["owner"] = hosted_cli.get("owner") or path_parts[0]
+                    hosted_cli["repository"] = hosted_cli.get("repository") or path_parts[1]
+                if not hosted_cli.get("object_id") and len(path_parts) >= 4 and path_parts[3].isdigit():
+                    hosted_cli["object_id"] = path_parts[3]
+            hosted_events.append({
+                "timestamp": trace["source_refs"][0].get("timestamp"), "session_id": session_id,
+                "event_id": trace["source_refs"][0].get("event_id"),
+                "call_id": trace["call_id"], "turn_id": trace["turn_ids"][0] if len(trace["turn_ids"]) == 1 else None,
+                "line": min(trace["lines"]), "source_refs": trace["source_refs"],
+                "host": (hosted_cli.get("host") or "unknown") if hosted_cli else "GitHub",
+                "owner": args.get("owner") or args.get("owner_login") or (hosted_cli.get("owner") if hosted_cli else None),
+                "repository": args.get("repo") or args.get("repository") or (hosted_cli.get("repository") if hosted_cli else None),
+                "session_cwd": session_cwd,
+                "invocation_cwd": invocation_cwd,
+                "command_cwd": _local_path(raw_command_cwd, invocation_cwd) if raw_command_cwd else invocation_cwd,
+                "local_repo_root": None,
+                "artifact_kind": artifact_kind, "operation": operation,
+                "object_id": args.get("issue_number") or args.get("pull_number") or args.get("commit_sha") or args.get("number") or (hosted_cli.get("object_id") if hosted_cli else None) or result_id,
+                "url": args.get("url") or (hosted_cli.get("url") if hosted_cli else None) or result_url,
+                "title": args.get("title") or (hosted_cli.get("title") if hosted_cli else None) or result_title,
+                "artifact_body": artifact_body or (hosted_cli.get("body") if hosted_cli and operation != "comment" else None) or result_body,
+                "author": author, "requested_by": trace["requested_by"] or "unknown",
+                "executor": tool_name or ("GitHub CLI (gh)" if hosted_cli else "unknown"),
+                "attempt": "recorded",
+                "result_status": ("unknown" if not status or (status_success and not result_conflict) else status),
+                "result_conflict": result_conflict,
+                "recorded_exit_codes": unique_codes, "recorded_statuses": unique_statuses,
+                "comment_body": comment_body or (hosted_cli.get("body") if hosted_cli and operation == "comment" else None),
+                "exit_code": code,
+                "confirmation": "unknown" if cross_turn_reuse else ("recorded-url" if ((hosted_cli.get("url") if hosted_cli else None) or result_url) else "unknown"),
+            })
+    return git_events, hosted_events, warnings
+
+
+def compact_transcript(records: list[dict], *, git_events: list[dict] | None = None,
+                       hosted_events: list[dict] | None = None,
+                       comment_text: str = "summary", warnings: list[str] | None = None) -> str:
+    """Render dialogue and optionally sourced activity in separate blocks."""
     blocks = []
     for record in records:
         status = record["association"]
@@ -1308,6 +1971,87 @@ def compact_transcript(records: list[dict]) -> str:
             blocks.append("---AGENT [no_final; no final answer recorded]")
         else:
             blocks.append("---AGENT [unknown_turn; cannot link a final answer]")
+    if git_events:
+        rendered = ["---GIT-COMMANDS"]
+        for item in git_events:
+            fields = [f"line={item['line']}"]
+            if item.get("timestamp"):
+                fields.append(f"timestamp={redact_log_detail(item['timestamp'], 100)}")
+            if item.get("call_id"):
+                fields.append(f"call_id={redact_log_detail(item['call_id'], 120)}")
+            if item.get("turn_id"):
+                fields.append(f"turn_id={redact_log_detail(item['turn_id'], 120)}")
+            fields.append(f"attempt={item['attempt']}")
+            fields.append(f"session-id={redact_log_detail(item.get('session_id') or 'unknown', 120)}")
+            if item.get("event_id"):
+                fields.append(f"event-id={redact_log_detail(item['event_id'], 120)}")
+            status = item.get("status")
+            recorded_statuses = item.get("recorded_statuses") or []
+            if len(recorded_statuses) > 1:
+                fields.append("recorded-statuses=" + ",".join(redact_log_detail(value, 80) for value in recorded_statuses))
+            elif status and (item.get("result_conflict") or status.casefold() not in {"success", "succeeded", "completed", "complete"}):
+                fields.append(f"status={redact_log_detail(status, 80)}")
+            recorded_codes = item.get("recorded_exit_codes") or []
+            if len(recorded_codes) > 1:
+                fields.append("recorded-exit-codes=" + ",".join(str(value) for value in recorded_codes))
+            elif item.get("exit_code") is not None and (item.get("exit_code") != 0 or item.get("result_conflict")):
+                fields.append(f"exit_code={item['exit_code']}")
+            if not status and item.get("exit_code") is None:
+                fields.append("result=unknown")
+            if item.get("result_conflict"):
+                fields.append("result_conflict=true")
+            fields.extend([f"session-cwd={redact_log_detail(item.get('session_cwd') or 'unknown', 500)}",
+                           f"invocation-cwd={redact_log_detail(item.get('invocation_cwd') or 'unknown', 500)}",
+                           f"command-cwd={redact_log_detail(item.get('command_cwd') or 'unknown', 500)}",
+                           f"repo-root={redact_log_detail(item.get('repo_root') or 'unknown', 500)}"])
+            for key, label in (("explicit_git_c", "git-C"), ("explicit_git_dir", "git-dir"), ("explicit_work_tree", "work-tree")):
+                if item.get(key):
+                    fields.append(f"{label}={redact_log_detail(item[key], 500)}")
+            fields.append(f"requested-by={redact_log_detail(item.get('requested_by') or 'unknown', 120)}")
+            fields.append(f"recorded-git-author={redact_log_detail(item.get('recorded_author') or 'unknown', 120)}")
+            rendered.append(f"- [{'; '.join(fields)}] executor={redact_log_detail(item.get('executor') or 'unknown', 120)}")
+            rendered.append(f"  {redact_log_detail(item['command'])}")
+        blocks.append("\n".join(rendered))
+    if hosted_events:
+        rendered = ["---REPOSITORY-ACTIVITY"]
+        for item in hosted_events:
+            fields = [f"line={item['line']}", f"host={item['host']}", f"artifact={item['artifact_kind']}",
+                      f"operation={item['operation']}"]
+            recorded_statuses = item.get("recorded_statuses") or []
+            if len(recorded_statuses) > 1:
+                fields.append("recorded-statuses=" + ",".join(redact_log_detail(value, 80) for value in recorded_statuses))
+            elif item.get("result_status"):
+                fields.append(f"recorded-status={redact_log_detail(item['result_status'], 80)}")
+            fields.append(f"confirmation={item.get('confirmation') or 'unknown'}")
+            fields.append(f"session-id={redact_log_detail(item.get('session_id') or 'unknown', 120)}")
+            if item.get("event_id"):
+                fields.append(f"event-id={redact_log_detail(item['event_id'], 120)}")
+            fields.extend([f"session-cwd={redact_log_detail(item.get('session_cwd') or 'unknown', 500)}",
+                           f"invocation-cwd={redact_log_detail(item.get('invocation_cwd') or 'unknown', 500)}",
+                           f"command-cwd={redact_log_detail(item.get('command_cwd') or 'unknown', 500)}",
+                           f"repo-root={redact_log_detail(item.get('local_repo_root') or 'unknown', 500)}"])
+            recorded_codes = item.get("recorded_exit_codes") or []
+            if len(recorded_codes) > 1:
+                fields.append("recorded-exit-codes=" + ",".join(str(value) for value in recorded_codes))
+            elif item.get("exit_code") is not None and (item.get("exit_code") != 0 or item.get("result_conflict")):
+                fields.append(f"exit_code={item['exit_code']}")
+            for key in ("timestamp", "call_id", "turn_id", "owner", "repository", "object_id", "url", "author"):
+                if item.get(key):
+                    fields.append(f"{key}={redact_log_detail(item[key], 500)}")
+            if item.get("result_conflict"):
+                fields.append("result_conflict=true")
+            rendered.append(f"- [{'; '.join(fields)}] requested-by={redact_log_detail(item.get('requested_by') or 'unknown', 120)} executor={redact_log_detail(item.get('executor') or 'unknown', 120)}")
+            if item.get("title"):
+                rendered.append(f"  title: {redact_log_detail(item['title'], 300)}")
+            if item.get("artifact_body"):
+                rendered.append(f"  body: {redact_log_detail(item['artifact_body'], 600)}")
+            body = item.get("comment_body")
+            if body is not None and comment_text != "none":
+                text = redact_log_detail(body, 280) if comment_text == "summary" else redact_log_detail(body, 1000000000)
+                rendered.append(f"  comment: {text}")
+        blocks.append("\n".join(rendered))
+    if warnings:
+        blocks.append("---COVERAGE-WARNINGS\n" + "\n".join(f"- {warning}" for warning in warnings))
     return "\n\n".join(blocks)
 
 
@@ -3230,7 +3974,11 @@ def run_transcript(args: argparse.Namespace) -> int:
     if isinstance(session_ids, str):  # Preserve callers constructing the legacy Namespace directly.
         session_ids = [session_ids]
     batch = len(session_ids) > 1
-    output_format = args.format or ("compact" if batch else "jsonl")
+    explicit_format = getattr(args, "format", None)
+    if getattr(args, "compact", False) and explicit_format not in (None, "compact"):
+        print("transcript: --compact cannot be combined with --format json or --format jsonl", file=sys.stderr)
+        return 2
+    output_format = "compact" if getattr(args, "compact", False) else (explicit_format or "compact")
     if batch and any(not session_id.isprintable() for session_id in session_ids):
         print("transcript: batch session IDs must contain only printable characters", file=sys.stderr)
         return 2
@@ -3265,7 +4013,23 @@ def run_transcript(args: argparse.Namespace) -> int:
         # Fast overview: finals are retrieved only when messages are selected.
         records = [{k: v for k, v in record.items() if k != "final_answers"} for record in records]
     if args.format == "compact":
-        rendered = compact_transcript(records)
+        git_events, hosted_events, activity_warnings = _transcript_activity(
+            path, args.session_id, _local_path(read_session_header(path, args.source).get("cwd")),
+            include_all_hosted=getattr(args, "repository_activity", "summary") == "all",
+        )
+        git_mode = getattr(args, "git_commands", "summary")
+        repo_mode = getattr(args, "repository_activity", "summary")
+        if git_mode == "none":
+            git_events = []
+        elif git_mode == "summary":
+            git_events = [event for event in git_events if event["summary"]]
+        if repo_mode == "none":
+            hosted_events = []
+        elif repo_mode == "summary":
+            hosted_events = [event for event in hosted_events if event["operation"] != "fetch" and event["operation"] != "search"]
+        rendered = compact_transcript(records, git_events=git_events, hosted_events=hosted_events,
+                                      comment_text=getattr(args, "comment_text", "summary"),
+                                      warnings=activity_warnings if git_mode != "none" or repo_mode != "none" else None)
         if rendered:
             print(rendered)
     elif args.format == "json":
@@ -3310,7 +4074,24 @@ def run_batch_transcript(args: argparse.Namespace, session_ids: list[str]) -> in
                     else:
                         records = [record for record in records if record["id"] in requested]
                 if status == "ok":
-                    rendered = compact_transcript(records)
+                    header = read_session_header(path, args.source)
+                    git_events, hosted_events, activity_warnings = _transcript_activity(
+                        path, session_id, _local_path(header.get("cwd")),
+                        include_all_hosted=getattr(args, "repository_activity", "summary") == "all",
+                    )
+                    git_mode = getattr(args, "git_commands", "summary")
+                    repo_mode = getattr(args, "repository_activity", "summary")
+                    if git_mode == "none":
+                        git_events = []
+                    elif git_mode == "summary":
+                        git_events = [event for event in git_events if event["summary"]]
+                    if repo_mode == "none":
+                        hosted_events = []
+                    elif repo_mode == "summary":
+                        hosted_events = [event for event in hosted_events if event["operation"] not in ("fetch", "search")]
+                    rendered = compact_transcript(records, git_events=git_events, hosted_events=hosted_events,
+                                                  comment_text=getattr(args, "comment_text", "summary"),
+                                                  warnings=activity_warnings if git_mode != "none" or repo_mode != "none" else None)
         except (OSError, EOFError, subprocess.SubprocessError, RuntimeError, ValueError, TypeError):
             status = "unreadable"
         failed = failed or status != "ok"
@@ -3329,13 +4110,42 @@ APP_FAILURE_RE = re.compile(r"\b(?:fail(?:ed|ure)?|error|exception|timed? ?out|e
 def redact_log_detail(value: object, max_length: int = 700) -> str:
     """Bound and redact local diagnostic text before displaying it."""
     text = str(value or "").replace("\x00", " ").replace("\n", " ").replace("\r", " ")
-    text = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [REDACTED]", text)
+    text = re.sub(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", " ", text)
+    # Stop at JSON/string delimiters so adjacent fields are not consumed.
+    text = re.sub(r"(?i)\bBearer\s+([^\s,}\"']+)", "Bearer [REDACTED]", text)
+    # Support provider-prefixed environment variables plus common standalone
+    # credential keys, both bare assignments and quoted JSON-style keys.
+    credential_name = (
+        r'(?:[A-Z][A-Z0-9_]*(?:KEY(?:_ID)?|TOKEN|PASSWORD|SECRET|CREDENTIALS?)'
+        r'|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret'
+        r'|private[_-]?key|password|passwd|secret|token|authorization)'
+    )
+    assignment_pattern = re.compile(
+        rf'(?i)(?P<prefix>"?{credential_name}"?\s*[:=]\s*)'
+        r'(?:(?P<double_quote>")(?P<double_value>(?:\\.|[^"\\])*)(?P=double_quote)'
+        r"|'(?P<single_value>(?:\\.|[^'\\])*)'|(?P<bare_value>[^\s,;}]+))"
+    )
+
+    def redact_assignment(match: re.Match) -> str:
+        if match.group("double_quote"):
+            value = '"[REDACTED]"'
+        elif match.group("single_value") is not None:
+            value = "'[REDACTED]'"
+        else:
+            value = "[REDACTED]"
+        return match.group("prefix") + value
+
+    text = assignment_pattern.sub(redact_assignment, text)
+    text = re.sub(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@", r"\1[REDACTED]@", text)
+    user_credential = r'(?:"[^"\s]*:[^"\s]*"|\'[^\'\s]*:[^\'\s]*\'|[^\s,;]+:[^\s,;]+)'
+    text = re.sub(r"(?i)(--user|-u)(=)" + user_credential, r"\1=[REDACTED]", text)
+    text = re.sub(r"(?i)(--user|-u)(\s+)" + user_credential, r"\1\2[REDACTED]", text)
     text = re.sub(
-        r"(?i)(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|authorization)\b\s*[=:]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)",
+        r"(?i)(--?(?:password|passwd|token|secret|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|private[-_]?key|authorization|access[-_]?key|credentials?)(?:=|\s+))(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)",
         r"\1[REDACTED]",
         text,
     )
-    text = re.sub(r"\b(?:sk|rk)-[A-Za-z0-9_-]{16,}\b", "[REDACTED]", text)
+    text = re.sub(r"\b(?:sk|rk|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{12,}\b", "[REDACTED]", text)
     if len(text) > max_length:
         text = text[: max_length - 1] + "…"
     return text
@@ -4254,14 +5064,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     transcript_parser = subparsers.add_parser(
         "transcript", help="Inspect user-message transcripts for one or more sessions.",
-        description="Single-ID output defaults to JSONL. Multiple IDs default to ordered compact sections; failures are reported per ID and make the command exit nonzero.",
+        description="Output defaults to compact dialogue and separately sourced local Git and hosted repository activity. Explicit JSON and JSONL formats remain available. Multiple IDs render ordered compact sections; failures are reported per ID and make the command exit nonzero.",
         epilog="Each batch section includes the full session ID and codex://threads/<session-id> Desktop link. Batch IDs containing non-printable characters are rejected with a usage error. Only supplied IDs are processed; local paths may be scanned to resolve them. Rootness/independence is a caller precondition; Scout does not automatically enumerate IDs or traverse/merge a session tree.")
     transcript_parser.add_argument("session_id", nargs="+", help="One or more explicitly selected session IDs.")
     transcript_parser.add_argument("--source", choices=SOURCE_CHOICES, default="all")
     transcript_parser.add_argument("--message", action="append", default=[], metavar="ID",
                                    help="Select a message ID; repeat to select multiple messages.")
     transcript_parser.add_argument("--format", choices=("jsonl", "json", "compact"), default=None,
-                                   help="Output format (single ID defaults to jsonl; multiple IDs default to ordered compact sections and require compact).")
+                                   help="Output format (defaults to compact; explicit json and jsonl retain machine-readable transcript records).")
+    transcript_parser.add_argument("--compact", action="store_true",
+                                   help="Shortcut for --format compact; compact is already the default.")
+    transcript_parser.add_argument("--git-commands", choices=("none", "summary", "all"), default="summary",
+                                   help="Compact local Git activity: none, state-changing summary (default), or all recorded Git invocations.")
+    transcript_parser.add_argument("--repository-activity", choices=("none", "summary", "all"), default="summary",
+                                   help="Compact recorded GitHub repository activity: none, state-changing summary (default), or all recognized reads and writes.")
+    transcript_parser.add_argument("--comment-text", choices=("none", "summary", "full"), default="summary",
+                                   help="Hosted (and future Beads) comment body: none, redacted bounded preview (default), or full redacted text.")
     transcript_parser.set_defaults(func=run_transcript)
 
     conversation_parser = subparsers.add_parser(
