@@ -128,6 +128,9 @@ are emitted as they are found. These searches time out after 180 seconds by
 default; use `--fulltext-timeout SECONDS` to override. If a broad search times
 out, narrow it with `--cwd`, `--active-within`, `--source live`, or a more
 distinctive phrase. Use JSON format when consuming a partial result stream.
+Before the first match, Scout enumerates candidate paths and modification times
+to establish this order; that deadline-bounded setup phase counts against the
+timeout, after which matching and output proceed sequentially.
 
 Regex search inside session content:
 
