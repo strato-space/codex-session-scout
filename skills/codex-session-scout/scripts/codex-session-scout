@@ -1673,14 +1673,19 @@ def _explicit_result_status(values: list[object]) -> str | None:
 def _recorded_git_author(values: list[object], verb: str | None = None,
                          argv: list[str] | None = None) -> str | None:
     """Return a Git/commit author only when it is explicitly present in an output."""
-    allow_plain_commit_header = verb in {"show", "log"}
-    if allow_plain_commit_header and verb == "show" and argv:
+    allow_commit_metadata = verb in {"show", "log"}
+    if not allow_commit_metadata:
+        return None
+    if verb == "show":
+        if not argv:
+            return None
         # `git show REV:path` renders file contents, not commit metadata.
         command_index = argv.index(verb) if verb in argv else len(argv) - 1
-        allow_plain_commit_header = not any(
+        if any(
             ":" in argument for argument in argv[command_index + 1:]
             if not argument.startswith("-")
-        )
+        ):
+            return None
     for value in values:
         output = value.get("aggregated_output") if isinstance(value, dict) and "aggregated_output" in value else value
         parsed = output
@@ -1692,7 +1697,7 @@ def _recorded_git_author(values: list[object], verb: str | None = None,
                 # a blank separator and body. Never treat arbitrary output as
                 # metadata (including file blobs containing an Author: line).
                 header = re.match(r"\Acommit [0-9a-fA-F]{7,64}(?:[ \t].*)?\r?\n", output)
-                if allow_plain_commit_header and header:
+                if header:
                     header_end = re.search(r"\r?\n\r?\n", output)
                     header_text = output[:header_end.start()] if header_end else output
                     author_match = re.search(r"(?m)^Author:[ \t]*(.+?)[ \t]*$", header_text)
