@@ -473,6 +473,7 @@ def session_info(
     agent_nickname = ""
     agent_path = ""
     parent_thread_id = ""
+    is_subagent = False
     try:
         with open_session_text(path) as f:
             for line_number, line in enumerate(f, start=1):
@@ -505,6 +506,8 @@ def session_info(
                         agent_path = extract_agent_path(payload)
                     if not parent_thread_id:
                         parent_thread_id = extract_parent_thread_id(payload)
+                    if not is_subagent:
+                        is_subagent = payload.get("thread_source") == "subagent" or bool(source_subagent_spawn(payload.get("source")))
                 elif obj.get("type") == "event_msg":
                     if payload.get("type") == "user_message" and not preview:
                         preview = extract_title_from_message(payload.get("message") or "")
@@ -544,6 +547,7 @@ def session_info(
         "agent_nickname": agent_nickname,
         "agent_path": agent_path,
         "parent_thread_id": parent_thread_id,
+        "is_subagent": is_subagent,
         "source": source_name,
         "path": path,
         "started_at": started_at,
@@ -3579,6 +3583,7 @@ _SECRET_ASSIGNMENT_RE = re.compile(
 _AUTHORIZATION_RE = re.compile(r"(?i)(\bauthorization\s*[:=]\s*)(?:bearer\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+(?:\s+[^\s,;}]+)?)")
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[^\s,;}\"']+")
 _ENV_SECRET_RE = re.compile(r"(?i)(\b[A-Z_][A-Z0-9_]*(?:PASSWORD|PASSWD|TOKEN|SECRET|API_KEY|ACCESS_KEY|CREDENTIAL|AUTHORIZATION)[A-Z0-9_]*\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)")
+_COMMAND_QUERY_BATCH_SIZE = 16
 _INSTALL_RE = re.compile(r"(?i)(?:^|\s)(?:nvm\s+install|npm\s+(?:i|install|ci)|pnpm\s+(?:i|install)|yarn\s+add|brew\s+install|pip(?:3)?\s+install|uv\s+pip\s+install)(?:\s|$)")
 
 
@@ -3778,51 +3783,89 @@ def run_commands(args: argparse.Namespace) -> int:
         warnings.append({"path": str(path), "kind": "enumeration_error",
                          "message": f"Candidate enumeration failed ({type(exc).__name__}); search coverage is partial."})
 
-    for source_name, file_path in iter_newest_first_session_paths(roots, deadline=None, on_error=report_walk_error):
-        sid = extract_id_from_filename(file_path.name)
-        profile_entries = entries_by_profile.get(source_name, {})
-        indexed = parse_iso(profile_entries.get(sid, {}).get("updated_at", ""))
-        try:
-            activity = indexed.timestamp() if file_path.stat().st_size == 0 and indexed else file_path.stat().st_mtime
-        except OSError as exc:
-            warnings.append({"path": str(file_path), "kind": "stat_error",
-                             "message": f"Candidate metadata unavailable ({type(exc).__name__}); candidate was skipped."})
-            continue
-        if cutoff is not None and activity < cutoff:
-            continue
-        candidates.append((activity, source_name, file_path, sid))
-    # Apply the time window before ripgrep reads candidate content. Match
-    # returned paths only against this profile-scoped, recent candidate set.
-    if args.contains:
-        rg_matches = _literal_command_candidates([candidate[2] for candidate in candidates], args.contains)
-        if rg_matches is None:
-            warnings.append({"kind": "query_prefilter_unavailable",
-                             "message": "Literal command prefilter failed; no-match status is unavailable."})
-            candidates = []
-        else:
-            candidates = [candidate for candidate in candidates if candidate[2].resolve() in rg_matches]
-    candidates.sort(key=lambda row: (-row[0], row[2].as_posix(), row[3]))
     output = []
-    for _, profile, path, sid in candidates:
+    child_sessions_skipped = 0
+    literal_candidate_files = 0
+
+    def scan_candidate(profile: str, path: Path, sid: str) -> None:
+        nonlocal child_sessions_skipped
         if not sid:
-            continue
+            return
         profile_entries = entries_by_profile.get(profile, {})
         record = session_info(path, profile, profile_entries)
-        if record.get("parent_thread_id") or record.get("agent_path") or record.get("agent_type") == "subagent":
+        if record.get("parent_thread_id") or record.get("is_subagent"):
+            child_sessions_skipped += 1
             warnings.append({"path": str(path), "kind": "child_session_skipped",
                              "message": "Session may be a child/subagent; omitted because validated ownership projection is unavailable."})
-            continue
+            return
         scan = _scan_command_events(path, sid, cutoff, args.limit, args.contains, args.install_only)
         warnings.extend(scan["warnings"])
-        events = scan["events"]
-        for event in events:
+        for event in scan["events"]:
             event.update({"profile": profile, "title": record["title"], "cwd": record["cwd"], "agent": record["agent_type"],
                           "coverage_warning": "child attribution unavailable unless validated ownership evidence is present; partial V2 traces may omit child commands"})
             output.append(event)
-        if len(output) >= args.limit:
-            break
+
+    if args.contains:
+        # Candidate paths are yielded newest-first; apply the timestamp gate
+        # before bounded ripgrep batches, then stop after the global limit.
+        query_candidates = []
+        for profile, path in iter_newest_first_session_paths(roots, deadline=None, on_error=report_walk_error):
+            sid = extract_id_from_filename(path.name)
+            profile_entries = entries_by_profile.get(profile, {})
+            indexed = parse_iso(profile_entries.get(sid, {}).get("updated_at", ""))
+            try:
+                stat = path.stat()
+                activity = indexed.timestamp() if stat.st_size == 0 and indexed else stat.st_mtime
+            except OSError as exc:
+                warnings.append({"path": str(path), "kind": "stat_error",
+                                 "message": f"Candidate metadata unavailable ({type(exc).__name__}); candidate was skipped."})
+                continue
+            if cutoff is not None and activity < cutoff:
+                continue
+            # Empty files cannot contain a recorded command and use index-only
+            # metadata for default recent discovery, not literal command hits.
+            if stat.st_size == 0:
+                continue
+            query_candidates.append((activity, profile, path, sid))
+        for start in range(0, len(query_candidates), _COMMAND_QUERY_BATCH_SIZE):
+            batch = query_candidates[start:start + _COMMAND_QUERY_BATCH_SIZE]
+            rg_matches = _literal_command_candidates([candidate[2] for candidate in batch], args.contains)
+            if rg_matches is None:
+                warnings.append({"kind": "query_prefilter_unavailable",
+                                 "message": "Literal command prefilter failed; this and subsequent batches are unavailable."})
+                break
+            for _, profile, path, sid in batch:
+                if path.resolve() not in rg_matches:
+                    continue
+                literal_candidate_files += 1
+                scan_candidate(profile, path, sid)
+                if len(output) >= args.limit:
+                    break
+            if len(output) >= args.limit:
+                break
+        candidate_count = literal_candidate_files
+    else:
+        for source_name, file_path in iter_newest_first_session_paths(roots, deadline=None, on_error=report_walk_error):
+            sid = extract_id_from_filename(file_path.name)
+            profile_entries = entries_by_profile.get(source_name, {})
+            indexed = parse_iso(profile_entries.get(sid, {}).get("updated_at", ""))
+            try:
+                activity = indexed.timestamp() if file_path.stat().st_size == 0 and indexed else file_path.stat().st_mtime
+            except OSError as exc:
+                warnings.append({"path": str(file_path), "kind": "stat_error",
+                                 "message": f"Candidate metadata unavailable ({type(exc).__name__}); candidate was skipped."})
+                continue
+            if cutoff is not None and activity < cutoff:
+                continue
+            candidates.append((activity, source_name, file_path, sid))
+        candidates.sort(key=lambda row: (-row[0], row[2].as_posix(), row[3]))
+        for _, profile, path, sid in candidates:
+            scan_candidate(profile, path, sid)
+            if len(output) >= args.limit:
+                break
+        candidate_count = len(candidates)
     payload = {"lookback_seconds": None if args.all_history else args.lookback, "profiles": homes,
-               "candidate_sessions": len(candidates),
+               "candidate_sessions": candidate_count, "child_sessions_skipped": child_sessions_skipped,
                "coverage": "parent-session candidates only; child/subagent sessions are conservatively omitted unless validated ownership projection is available",
                "partial": bool(warnings), "warnings": warnings, "events": output[:args.limit]}
     if args.format == "json":

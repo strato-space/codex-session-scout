@@ -15,6 +15,10 @@ SCRIPT = Path(__file__).resolve().parents[1] / "skills/codex-session-scout/scrip
 SID = "abcdef01-1234-5678-90ab-abcdef012345"
 
 
+def extract_id_from_path_for_test(name):
+    return name.removeprefix("rollout-").removesuffix(".jsonl")
+
+
 class CommandsTests(unittest.TestCase):
     def test_recent_events_profiles_redaction_results_and_old_filter(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -125,7 +129,7 @@ class CommandsTests(unittest.TestCase):
                 directory = home / "sessions" / "2026" / "12" / "09"
                 directory.mkdir(parents=True)
                 events = [
-                    {"type": "session_meta", "payload": {"id": sid, "cwd": "/tmp/work", "timestamp": now, "agent_role": "main-agent"}},
+                    {"type": "session_meta", "payload": {"id": sid, "cwd": "/tmp/work", "timestamp": now, "agent_role": "main-agent", "agent_path": "/root"}},
                     {"type": "response_item", "timestamp": now, "payload": {"type": "function_call", "name": "exec_command", "call_id": "same", "arguments": json.dumps({"cmd": "npm ci"})}},
                 ]
                 (directory / f"rollout-{sid}.jsonl").write_text("\n".join(json.dumps(event) for event in events) + "\n")
@@ -228,6 +232,41 @@ class CommandsTests(unittest.TestCase):
             self.assertTrue(all(row["outcome"] == "unknown" and row["result"] is None for row in report["events"]))
             self.assertTrue(all(row["result_source"] is None for row in report["events"]))
             self.assertTrue(any(warning["kind"] == "conflicting_call_id" for warning in report["warnings"]))
+
+    def test_all_history_contains_limit_stops_before_prefiltering_older_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "codex"
+            directory = home / "sessions" / "2026" / "12" / "09"
+            directory.mkdir(parents=True)
+            now = datetime.now(timezone.utc).isoformat()
+            paths = []
+            for index in range(17):
+                sid = f"abcdef{index:02d}-1234-5678-90ab-abcdef012345"
+                path = directory / f"rollout-{sid}.jsonl"
+                events = [
+                    {"type": "session_meta", "payload": {"id": sid, "cwd": "/tmp/work", "timestamp": now}},
+                    {"type": "response_item", "timestamp": now, "payload": {"type": "function_call", "name": "exec_command", "call_id": f"c{index}", "arguments": json.dumps({"cmd": "nvm install 24.22.1"})}},
+                ]
+                path.write_text("\n".join(json.dumps(event) for event in events) + "\n")
+                os.utime(path, (200 - index, 200 - index))
+                paths.append(path)
+            newest_batch, older_file = paths[:16], paths[16]
+            module = runpy.run_path(str(SCRIPT))
+            seen = []
+            def spy(candidate_paths, query):
+                seen.extend(path.resolve() for path in candidate_paths)
+                return {path.resolve() for path in candidate_paths}
+            module["run_commands"].__globals__["_literal_command_candidates"] = spy
+            args = argparse.Namespace(codex_home=[str(home)], source="all", all_history=True, lookback=21 * 86400,
+                                     contains="nvm install 24.22.1", install_only=False, limit=1, format="json")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                module["run_commands"](args)
+            report = json.loads(output.getvalue())
+            self.assertEqual(len(report["events"]), 1)
+            self.assertEqual(report["events"][0]["session_id"], extract_id_from_path_for_test(newest_batch[0].name))
+            self.assertEqual(seen, [path.resolve() for path in newest_batch])
+            self.assertNotIn(older_file.resolve(), seen)
 
 
 if __name__ == "__main__":

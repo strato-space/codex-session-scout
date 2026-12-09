@@ -386,8 +386,10 @@ exit signal instead of looking like zero matches. Profile indexes are isolated
 by selected CODEX_HOME. Recent candidates are filtered using file activity and
 profile-local zero-byte session index timestamps before event scanning.
 Use `--contains TEXT` for a literal command filter, or `--install-only` to
-limit output to heuristic install candidates; `--limit 1` can stop after the
-first ordered match.
+limit output to heuristic install candidates; `--limit 1` stops after the first
+newest-first match. Literal prefiltering is applied to bounded newest-first
+batches only after the recent-activity cutoff; later batches are not read after
+the event limit is reached.
 
 Use `overview` to show the initial request/task, the final answer when the
 session is recorded as completed, and the derived status for a session plus all

@@ -73,8 +73,10 @@ signal. Profile indexes are isolated by selected CODEX_HOME, including
 zero-byte timestamp fallback. No text, time, or proximity inference is used.
 Use `commands` rather than changing the full-text behavior of `list`.
 Use `--contains TEXT` for a literal command query or `--install-only` for
-heuristic package-install candidates; `--limit 1` returns the first matching
-event in deterministic recent-session order.
+heuristic package-install candidates; `--limit 1` stops after the first
+matching event in deterministic newest-first candidate order. Literal
+prefiltering uses bounded newest-first batches after the recent-activity gate;
+later batches are not scanned after the event limit is reached.
 
 The pinned operational table is `Live, Age, Status, Agent, Session, CWD, Title`; `Age` is time since the session was created and `Live` is time since the last log activity. Always keep `Session` as the full UUID because it is copied into `codex resume <session-id>`; do not abbreviate it in summaries.
 
