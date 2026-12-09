@@ -10,6 +10,7 @@ import json
 import os
 import re
 import functools
+import heapq
 import shutil
 import sqlite3
 import stat
@@ -279,17 +280,24 @@ def build_source_roots(source: str) -> list[tuple[str, Path]]:
 
 
 def load_session_index_entries(
-    source_roots: list[tuple[str, Path]], *, warn_on_read_error: bool = False
+    source_roots: list[tuple[str, Path]], *, warn_on_read_error: bool = False,
+    deadline: float | None = None,
 ) -> dict[str, dict[str, str]]:
     entries: dict[str, dict[str, str]] = {}
+    if deadline is not None and time.monotonic() >= deadline:
+        raise FullTextTimeout
     codex_homes = {str(root.resolve().parent) for _, root in source_roots}
     for codex_home in codex_homes:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise FullTextTimeout
         index_path = Path(codex_home) / SESSION_INDEX_FILE
         if not index_path.exists():
             continue
         try:
             with index_path.open("r", encoding="utf-8", errors="replace") as f:
                 for line in f:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise FullTextTimeout
                     try:
                         obj = json.loads(line)
                     except Exception:
@@ -321,7 +329,46 @@ def iter_session_paths(source_roots: list[tuple[str, Path]]):
                     yield source_name, path
 
 
-def read_last_json_line(path: Path) -> str | None:
+def iter_newest_first_session_paths(
+    source_roots: list[tuple[str, Path]], deadline: float | None,
+):
+    """Enumerate and heap-order candidate sessions with periodic deadline checks."""
+    candidates = []
+    suffixes = (".jsonl", ".jsonl.gz", ".jsonl.zst")
+    visited = 0
+    for source_name, root in source_roots:
+        if not root.exists():
+            continue
+        pending = [root]
+        while pending:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise FullTextTimeout
+            directory = pending.pop()
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        visited += 1
+                        if visited % 256 == 0 and deadline is not None and time.monotonic() >= deadline:
+                            raise FullTextTimeout
+                        path = Path(entry.path)
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                pending.append(path)
+                            elif entry.is_file(follow_symlinks=True) and entry.name.endswith(suffixes):
+                                stamp = entry.stat(follow_symlinks=True).st_mtime
+                                heapq.heappush(candidates, (-stamp, str(path), source_name, path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    while candidates:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise FullTextTimeout
+        _, _, source_name, path = heapq.heappop(candidates)
+        yield source_name, path
+
+
+def read_last_json_line(path: Path, deadline: float | None = None) -> str | None:
     if path.name.endswith(".jsonl"):
         try:
             with path.open("rb") as f:
@@ -331,7 +378,11 @@ def read_last_json_line(path: Path) -> str | None:
                     return None
 
                 pos = end - 1
+                scanned = 0
                 while pos >= 0:
+                    scanned += 1
+                    if scanned % 4096 == 0 and deadline is not None and time.monotonic() >= deadline:
+                        raise FullTextTimeout
                     f.seek(pos)
                     if f.read(1) not in {b"\n", b"\r"}:
                         break
@@ -341,7 +392,11 @@ def read_last_json_line(path: Path) -> str | None:
                     return None
 
                 start = pos
+                scanned = 0
                 while start >= 0:
+                    scanned += 1
+                    if scanned % 4096 == 0 and deadline is not None and time.monotonic() >= deadline:
+                        raise FullTextTimeout
                     f.seek(start)
                     if f.read(1) == b"\n":
                         start += 1
@@ -357,20 +412,37 @@ def read_last_json_line(path: Path) -> str | None:
             return None
         return raw.decode("utf-8", errors="replace").strip() or None
 
-    tail = deque(maxlen=1)
+    tail = None
+    pending = []
     try:
         with open_session_text(path) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    tail.append(line)
+            while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise FullTextTimeout
+                chunk = f.read(64 * 1024)
+                if not chunk:
+                    break
+                parts = chunk.split("\n")
+                for index, part in enumerate(parts):
+                    line_parts = pending + [part] if index == 0 else [part]
+                    if index < len(parts) - 1:
+                        line = "".join(line_parts).strip()
+                        if line:
+                            tail = line
+                        pending = []
+                    else:
+                        pending = line_parts if part else []
+        if pending:
+            line = "".join(pending).strip()
+            if line:
+                tail = line
     except OSError:
         return None
-    return tail[0] if tail else None
+    return tail
 
 
-def tail_session_event(path: Path) -> tuple[datetime | None, bool]:
-    raw = read_last_json_line(path)
+def tail_session_event(path: Path, deadline: float | None = None) -> tuple[datetime | None, bool]:
+    raw = read_last_json_line(path, deadline)
     if not raw:
         return None, False
     try:
@@ -561,6 +633,7 @@ def session_text_matches(
     path: Path,
     fulltext_query: str | None,
     fulltext_regexes: list[re.Pattern[str]],
+    deadline: float | None = None,
 ) -> bool:
     if not fulltext_query and not fulltext_regexes:
         return True
@@ -572,6 +645,8 @@ def session_text_matches(
     try:
         with open_session_text(path) as f:
             for line in f:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise FullTextTimeout
                 if not query_hit and query_norm and query_norm in line.casefold():
                     query_hit = True
                 if not regex_hit and any(pattern.search(line) for pattern in fulltext_regexes):
@@ -583,10 +658,15 @@ def session_text_matches(
     return False
 
 
+class FullTextTimeout(Exception):
+    """The bounded all-source full-text search exceeded its deadline."""
+
+
 def rg_file_matches(
     source_roots: list[tuple[str, Path]],
     fulltext_query: str | None,
     fulltext_regexes: list[re.Pattern[str]],
+    timeout_seconds: float | None = None,
 ) -> set[Path] | None:
     if not fulltext_query and not fulltext_regexes:
         return None
@@ -607,6 +687,7 @@ def rg_file_matches(
         return set()
 
     common_args = ["--hidden", "--no-ignore", "--no-config", "--search-zip"]
+    rg_started = time.monotonic()
 
     def run_rg(args: list[str]) -> set[Path] | None:
         try:
@@ -616,7 +697,11 @@ def rg_file_matches(
                 stderr=subprocess.DEVNULL,
                 text=True,
                 check=False,
+                timeout=(max(0.001, timeout_seconds - (time.monotonic() - rg_started))
+                         if timeout_seconds is not None else None),
             )
+        except subprocess.TimeoutExpired as exc:
+            raise FullTextTimeout from exc
         except OSError:
             return None
         # rg exit code: 0 match, 1 no match, 2 error
@@ -713,10 +798,20 @@ def collect_sessions(
     running_window_seconds: int,
     status_filter: set[str] | None = None,
     active_within_seconds: int | None = None,
+    fulltext_timeout: int | None = None,
+    on_match=None,
 ) -> list[dict]:
+    bounded_all_search = source == "all" and bool(fulltext_query or fulltext_regexes)
+    deadline = time.monotonic() + fulltext_timeout if bounded_all_search and fulltext_timeout is not None else None
     source_roots = build_source_roots(source)
-    index_entries = load_session_index_entries(source_roots)
-    rg_matches = rg_file_matches(source_roots, fulltext_query, fulltext_regexes)
+    index_entries = load_session_index_entries(source_roots, deadline=deadline)
+    # All-source full-text searches must not wait for a corpus-wide matcher:
+    # enumerate local session paths, then exact-check them one at a time.
+    # Live-only searches retain the ripgrep candidate-narrowing fast path.
+    if bounded_all_search:
+        rg_matches = None
+    else:
+        rg_matches = rg_file_matches(source_roots, fulltext_query, fulltext_regexes)
     indexed_candidate_ids: set[str] | None = None
     if (query or regexes) and not any((cwd_query, cwd_regexes, repo_query, repo_regexes, fulltext_query, fulltext_regexes)):
         matched_ids = {
@@ -733,9 +828,13 @@ def collect_sessions(
     if rg_matches is not None and (fulltext_query or fulltext_regexes):
         session_paths = iter_fulltext_candidate_paths(source_roots, rg_matches)
         conservative_full_scan = session_paths is None
+    if bounded_all_search:
+        session_paths = iter_newest_first_session_paths(source_roots, deadline)
     for source_name, path in (
         session_paths if session_paths is not None else iter_session_paths(source_roots)
     ):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise FullTextTimeout
         session_id_from_name = extract_id_from_filename(path.name)
         try:
             path_stat = path.stat()
@@ -766,9 +865,9 @@ def collect_sessions(
                         continue
                 else:
                     continue
-            elif not session_text_matches(path, fulltext_query, fulltext_regexes):
+            elif not session_text_matches(path, fulltext_query, fulltext_regexes, deadline):
                 continue
-        _, record["completed"] = tail_session_event(path)
+        _, record["completed"] = tail_session_event(path, deadline)
         record["status"] = session_status(record, now, running_window_seconds)
         live_seconds = (now - record["last_activity_at"]).total_seconds()
         if status_filter is not None and record["status"] not in status_filter:
@@ -776,6 +875,8 @@ def collect_sessions(
         record["age"] = format_age(record["started_at"], now)
         record["live_age"] = format_age(record["last_activity_at"], now)
         records.append(record)
+        if on_match is not None:
+            on_match(record)
         if record["id"]:
             seen_ids.add(record["id"])
 
@@ -4020,6 +4121,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Case-insensitive regex match against the full session event stream. Repeatable.",
     )
     list_parser.add_argument(
+        "--fulltext-timeout",
+        type=int,
+        default=180,
+        metavar="SECONDS",
+        help="Timeout for --source all full-text searches. Default: 180 seconds.",
+    )
+    list_parser.add_argument(
         "--status",
         action="append",
         choices=STATUS_CHOICES,
@@ -4234,6 +4342,9 @@ def run_list(args: argparse.Namespace) -> int:
     if args.max_title < 0:
         print("--max-title must be zero or greater.", file=sys.stderr)
         return 2
+    if args.fulltext_timeout <= 0:
+        print("--fulltext-timeout must be greater than zero.", file=sys.stderr)
+        return 2
 
     regexes = []
     for raw in args.regex:
@@ -4266,22 +4377,68 @@ def run_list(args: argparse.Namespace) -> int:
 
     now = datetime.now(timezone.utc)
     status_filter = set(args.status) if args.status else None
-    records = collect_sessions(
-        source=args.source,
-        include_untitled=args.include_untitled,
-        query=args.query,
-        regexes=regexes,
-        cwd_query=args.cwd,
-        cwd_regexes=cwd_regexes,
-        repo_query=args.repo,
-        repo_regexes=repo_regexes,
-        fulltext_query=args.fulltext,
-        fulltext_regexes=fulltext_regexes,
-        now=now,
-        running_window_seconds=args.running_window,
-        status_filter=status_filter,
-        active_within_seconds=args.active_within,
-    )
+    stream_all_fulltext = args.source == "all" and bool(args.fulltext or args.fulltext_regex)
+    emitted = 0
+    if stream_all_fulltext and args.format == "json":
+        print("[", flush=True)
+
+    def emit_match(record: dict) -> None:
+        nonlocal emitted
+        if emitted >= args.limit:
+            return
+        if args.format == "json":
+            if emitted:
+                print(",", flush=True)
+            print(json.dumps(record_json(record), ensure_ascii=False, indent=2), end="", flush=True)
+        elif args.format == "tsv":
+            columns = args.columns or VIEW_COLUMNS[args.view]
+            print("\t".join(render_column(record, column, args.max_title)), flush=True)
+        else:
+            columns = args.columns or VIEW_COLUMNS[args.view]
+            if emitted == 0 and not args.no_header:
+                print("  ".join(COLUMN_LABELS[column] for column in columns), flush=True)
+            print_table([record], columns, args.max_title, show_header=False)
+            sys.stdout.flush()
+        emitted += 1
+
+    try:
+        records = collect_sessions(
+            source=args.source,
+            include_untitled=args.include_untitled,
+            query=args.query,
+            regexes=regexes,
+            cwd_query=args.cwd,
+            cwd_regexes=cwd_regexes,
+            repo_query=args.repo,
+            repo_regexes=repo_regexes,
+            fulltext_query=args.fulltext,
+            fulltext_regexes=fulltext_regexes,
+            now=now,
+            running_window_seconds=args.running_window,
+            status_filter=status_filter,
+            active_within_seconds=args.active_within,
+            fulltext_timeout=args.fulltext_timeout,
+            on_match=emit_match if stream_all_fulltext else None,
+        )
+    except FullTextTimeout:
+        if stream_all_fulltext and args.format == "json":
+            print("\n]", flush=True)
+        print(
+            "Full-text search timed out after "
+            f"{args.fulltext_timeout}s. Narrow the search with --cwd, --active-within, "
+            "--source live, or a more distinctive phrase; already emitted matches are preserved.",
+            file=sys.stderr,
+        )
+        return 124
+    except KeyboardInterrupt:
+        if stream_all_fulltext and args.format == "json":
+            print("\n]", flush=True)
+        return 130
+
+    if stream_all_fulltext:
+        if args.format == "json":
+            print("\n]", flush=True)
+        return 0
 
     if args.status:
         allowed = set(args.status)
