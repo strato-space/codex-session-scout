@@ -4125,8 +4125,14 @@ def redact_log_detail(value: object, max_length: int = 700) -> str:
         text,
     )
     text = re.sub(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@", r"\1[REDACTED]@", text)
-    text = re.sub(r"(?i)(?:--?user|-u)\s+\S+:\S+", "--user [REDACTED]", text)
-    text = re.sub(r"(?i)(--?(?:password|passwd|token|secret|api[-_]?key|access[-_]?token)(?:=|\s+))([^\s]+)", r"\1[REDACTED]", text)
+    user_credential = r'(?:"[^"\s]*:[^"\s]*"|\'[^\'\s]*:[^\'\s]*\'|[^\s,;]+:[^\s,;]+)'
+    text = re.sub(r"(?i)(--user|-u)(=)" + user_credential, r"\1=[REDACTED]", text)
+    text = re.sub(r"(?i)(--user|-u)(\s+)" + user_credential, r"\1\2[REDACTED]", text)
+    text = re.sub(
+        r"(?i)(--?(?:password|passwd|token|secret|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|private[-_]?key|authorization|access[-_]?key|credentials?)(?:=|\s+))(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)",
+        r"\1[REDACTED]",
+        text,
+    )
     text = re.sub(r"\b(?:sk|rk|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{12,}\b", "[REDACTED]", text)
     if len(text) > max_length:
         text = text[: max_length - 1] + "…"

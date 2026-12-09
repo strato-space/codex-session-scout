@@ -718,10 +718,10 @@ class TranscriptTests(unittest.TestCase):
             path = Path(directory) / 'session.jsonl'
             events = [
                 {'type': 'session_meta', 'payload': {'id': 'session'}},
-                tool_call('exec_command', 'git-first', {'cmd': 'git push https://alice:secret@example.com/repo token=my-token-value AWS_SECRET_ACCESS_KEY=aws-command-secret OPENAI_API_KEY=openai-command-secret {"AWS_SECRET_ACCESS_KEY":"AKIAIOSFODNN7EXAMPLE","OPENAI_API_KEY":"nonprefixed-secret"}'}),
+                tool_call('exec_command', 'git-first', {'cmd': 'git push https://alice:secret@example.com/repo token=my-token-value --user=alice:cmd-equals-secret -u=bob:cmd-equals-secret AWS_SECRET_ACCESS_KEY=aws-command-secret OPENAI_API_KEY=openai-command-secret {"AWS_SECRET_ACCESS_KEY":"AKIAIOSFODNN7EXAMPLE","OPENAI_API_KEY":"nonprefixed-secret"}'}),
                 tool_call('mcp__codex_apps__github_add_comment_to_issue', 'comment-second', {
                     'owner': 'example', 'repo': 'project', 'issue_number': 1,
-                    'body': 'Bearer secret-token-value AWS_SECRET_ACCESS_KEY=aws-comment-secret OPENAI_API_KEY=openai-comment-secret {"AWS_SECRET_ACCESS_KEY":"AKIAIOSFODNN7EXAMPLE","OPENAI_API_KEY":"nonprefixed-secret"}',
+                    'body': 'Bearer secret-token-value --user=alice:comment-equals-secret -u=bob:comment-equals-secret AWS_SECRET_ACCESS_KEY=aws-comment-secret OPENAI_API_KEY=openai-comment-secret {"AWS_SECRET_ACCESS_KEY":"AKIAIOSFODNN7EXAMPLE","OPENAI_API_KEY":"nonprefixed-secret"}',
                 }),
             ]
             path.write_text(''.join(json.dumps(value) + '\n' for value in events))
@@ -732,9 +732,12 @@ class TranscriptTests(unittest.TestCase):
                     self.assertEqual(args.func(args), 0)
                 rendered = output.getvalue()
                 self.assertLess(rendered.index('---GIT-COMMANDS'), rendered.index('---REPOSITORY-ACTIVITY'))
+                self.assertIn('--user=[REDACTED]', rendered)
+                self.assertIn('-u=[REDACTED]', rendered)
                 for secret in ('alice:secret', 'my-token-value', 'secret-token-value', 'aws-command-secret',
                                'openai-command-secret', 'aws-comment-secret', 'openai-comment-secret',
-                               'AKIAIOSFODNN7EXAMPLE', 'nonprefixed-secret'):
+                               'AKIAIOSFODNN7EXAMPLE', 'nonprefixed-secret', 'cmd-equals-secret',
+                               'comment-equals-secret'):
                     self.assertNotIn(secret, rendered)
 
     def test_activity_reused_call_id_across_turns_does_not_pair_results(self):
