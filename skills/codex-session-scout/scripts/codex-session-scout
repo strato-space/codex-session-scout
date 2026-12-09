@@ -3576,6 +3576,8 @@ def read_diagnose_tool_commands(path: Path, session_id: str, since_epoch: float,
 
 
 _SECRET_ARG_RE = re.compile(r"(?i)(--?(?:password|passwd|token|secret|api[-_]?key|authorization)(?:=|\s+))(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)")
+_BASIC_AUTH_ARG_RE = re.compile(r"(?i)(^|\s)((?:-u|--user)(?:=|\s+))(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)")
+_URL_USERINFO_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^/@\s?#]+@")
 _SECRET_KEY_RE = re.compile(r"(?i)(?:password|passwd|token|secret|api[-_]?key|access[-_]?key|credential|authorization|private[-_]?key)")
 _SECRET_ASSIGNMENT_RE = re.compile(
     r"(?i)([\"']?[A-Z0-9_.-]*(?:password|passwd|token|secret|api[-_]?key|access[-_]?key|credential|authorization|private[-_]?key)[A-Z0-9_.-]*[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)"
@@ -3613,6 +3615,8 @@ def redact_command_evidence(value: object) -> str | None:
             pass
     text = _AUTHORIZATION_RE.sub(r"\1[REDACTED]", text)
     text = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    text = _BASIC_AUTH_ARG_RE.sub(r"\1\2[REDACTED]", text)
+    text = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
     text = _ENV_SECRET_RE.sub(r"\1[REDACTED]", text)
     text = _SECRET_ARG_RE.sub(r"\1[REDACTED]", text)
     text = _SECRET_ASSIGNMENT_RE.sub(r"\1[REDACTED]", text)

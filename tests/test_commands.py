@@ -39,7 +39,7 @@ class CommandsTests(unittest.TestCase):
                                     env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(result.stdout)
-            self.assertEqual(len(report["events"]), 1)
+            self.assertEqual(len(report["events"]), 1, result.stdout)
             event = report["events"][0]
             for key in ("session_id", "profile", "timestamp", "cwd", "tool", "command", "outcome", "source", "result_source", "result"):
                 self.assertTrue(event.get(key), key)
@@ -95,6 +95,36 @@ class CommandsTests(unittest.TestCase):
             self.assertEqual(exit_code, 1)
             self.assertEqual(report["events"][0]["command"], "nvm install 24.22.1")
             self.assertTrue(any(warning["kind"] == "query_prefilter_unavailable" for warning in report["warnings"]))
+
+    def test_basic_auth_and_url_userinfo_are_redacted_in_command_and_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "codex"
+            directory = home / "sessions" / "2026" / "12" / "09"
+            directory.mkdir(parents=True)
+            sid = "abcdef17-1234-5678-90ab-abcdef012345"
+            timestamp = datetime.now(timezone.utc).isoformat()
+            command = "curl -u alice:hunter2 --user=bob:otherSecret https://example.test/users/alice/repo"
+            result_text = "git clone https://alice:ghp_abc@example.test/repo; visited https://example.test/users/alice/repo"
+            events = [
+                {"type": "session_meta", "payload": {"id": sid, "cwd": "/tmp/work", "timestamp": timestamp}},
+                {"type": "response_item", "timestamp": timestamp, "payload": {"type": "function_call", "name": "exec_command", "call_id": "auth", "arguments": json.dumps({"cmd": command})}},
+                {"type": "response_item", "timestamp": timestamp, "payload": {"type": "CommandExecution", "id": "auth", "status": "completed", "exit_code": 0, "aggregated_output": result_text}},
+            ]
+            (directory / f"rollout-{sid}.jsonl").write_text("\n".join(json.dumps(event) for event in events) + "\n")
+            env = {**os.environ, "CODEX_HOME": str(home)}
+            proc = subprocess.run([sys.executable, str(SCRIPT), "commands", "--contains", "curl -u", "--format", "json"],
+                                  env=env, text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertEqual(len(report["events"]), 1, proc.stdout)
+            row = report["events"][0]
+            for secret in ("hunter2", "otherSecret", "ghp_abc"):
+                self.assertNotIn(secret, proc.stdout)
+            self.assertIn("-u [REDACTED]", row["command"])
+            self.assertIn("--user=[REDACTED]", row["command"])
+            self.assertIn("https://[REDACTED]@example.test/repo", row["result"])
+            self.assertIn("https://example.test/users/alice/repo", row["command"])
+            self.assertIn("https://example.test/users/alice/repo", row["result"])
 
     def test_recent_events_profiles_redaction_results_and_old_filter(self):
         with tempfile.TemporaryDirectory() as tmp:
