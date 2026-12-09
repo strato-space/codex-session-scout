@@ -20,6 +20,38 @@ def extract_id_from_path_for_test(name):
 
 
 class CommandsTests(unittest.TestCase):
+    def test_default_profile_contains_finds_motivating_command_with_redacted_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "default-codex-home"
+            directory = home / "sessions" / "2026" / "12" / "09"
+            directory.mkdir(parents=True)
+            sid = "abcdef14-1234-5678-90ab-abcdef012345"
+            timestamp = datetime.now(timezone.utc).isoformat()
+            events = [
+                {"type": "session_meta", "payload": {"id": sid, "cwd": "/tmp/default-profile-work", "timestamp": timestamp}},
+                {"type": "response_item", "timestamp": timestamp, "payload": {"type": "function_call", "name": "exec_command", "call_id": "default-call", "arguments": json.dumps({"cmd": "nvm install 24.22.1 --token=defaultSecret"})}},
+                {"type": "response_item", "timestamp": timestamp, "payload": {"type": "CommandExecution", "id": "default-call", "status": "completed", "exit_code": 0, "aggregated_output": '{"token":"resultSecret","message":"hello"}'}},
+            ]
+            path = directory / f"rollout-{sid}.jsonl"
+            path.write_text("\n".join(json.dumps(event) for event in events) + "\n")
+            env = {**os.environ, "CODEX_HOME": str(home)}
+            result = subprocess.run([sys.executable, str(SCRIPT), "commands", "--contains", "nvm install 24.22.1", "--format", "json"],
+                                    env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(len(report["events"]), 1)
+            event = report["events"][0]
+            for key in ("session_id", "profile", "timestamp", "cwd", "tool", "command", "outcome", "source", "result_source", "result"):
+                self.assertTrue(event.get(key), key)
+            self.assertEqual(event["session_id"], sid)
+            self.assertEqual(event["profile"], str(home))
+            self.assertEqual(event["cwd"], "/tmp/default-profile-work")
+            self.assertEqual(event["outcome"], "success")
+            self.assertIn("--token=[REDACTED]", event["command"])
+            self.assertIn("hello", event["result"])
+            self.assertNotIn("defaultSecret", result.stdout)
+            self.assertNotIn("resultSecret", result.stdout)
+
     def test_recent_events_profiles_redaction_results_and_old_filter(self):
         with tempfile.TemporaryDirectory() as tmp:
             homes = [Path(tmp) / "one", Path(tmp) / "two"]
