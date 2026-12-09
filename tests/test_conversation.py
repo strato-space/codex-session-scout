@@ -319,6 +319,85 @@ class ConversationTests(unittest.TestCase):
                 'mismatched-readable-message'])
             self.assertEqual(report['messages'], self.collect(directory)['messages'])
 
+    def test_v2_child_tool_traces_project_owned_local_and_exact_parent_boundary_pairs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = meta('main', agent_path='/root'); root['payload']['multi_agent_version'] = 'v2'
+            (Path(directory) / 'main.jsonl').write_text(json.dumps(root) + '\n')
+            events = [
+                record('response_item', {'type': 'function_call', 'turn_id': 'inherited', 'call_id': 'cross',
+                    'name': 'exec_command', 'arguments': 'parent args'}, '2026-01-01T00:00:01Z'),
+                task_started('child-turn', 'root-turn', '/root'),
+                agent_message('assignment', '/root', '/root/child', 'child-turn', 'Message Type: NEW_TASK'),
+                record('response_item', {'type': 'function_call', 'turn_id': 'child-turn', 'call_id': 'local',
+                    'name': 'exec_command', 'arguments': 'local args'}, '2026-01-01T00:00:04Z'),
+                record('response_item', {'type': 'function_call_output', 'turn_id': 'child-turn', 'call_id': 'local',
+                    'output': 'local result'}, '2026-01-01T00:00:05Z'),
+                record('event_msg', {'type': 'item_completed', 'turn_id': 'child-turn', 'item': {
+                    'type': 'CommandExecution', 'id': 'local', 'status': 'completed', 'exit_code': 0,
+                    'aggregated_output': 'local result'}}, '2026-01-01T00:00:06Z'),
+                record('response_item', {'type': 'function_call_output', 'turn_id': 'child-turn', 'call_id': 'cross',
+                    'output': 'cross result'}, '2026-01-01T00:00:07Z'),
+                record('response_item', {'type': 'function_call', 'turn_id': 'inherited', 'call_id': 'unmatched',
+                    'name': 'exec_command', 'arguments': 'not child work'}, '2026-01-01T00:00:08Z'),
+            ]
+            for ordinal, event in enumerate(events, 2): event['ordinal'] = ordinal
+            child = meta('child', 'main', '/root/child'); child['payload']['multi_agent_version'] = 'v2'
+            child['payload'].update({'history_mode': 'paginated', 'parent_thread_id': 'main',
+                                     'subagent_history_start_ordinal': 3})
+            child_path = Path(directory) / 'child.jsonl'
+            child_path.write_text(''.join(json.dumps(value) + '\n' for value in [child, *events]) + '{malformed partial tail\n')
+            report = self.collect(directory)
+            traces = [item for item in report['messages'] if item['record_kind'] == 'tool_trace']
+            self.assertEqual({item['call_id'] for item in traces}, {'local', 'cross'})
+            local = next(item for item in traces if item['call_id'] == 'local')
+            self.assertEqual(local['call_output_pairing'], 'paired')
+            self.assertEqual(local['command_execution_pairing'], 'paired')
+            cross = next(item for item in traces if item['call_id'] == 'cross')
+            self.assertEqual(cross['call_output_pairing'], 'paired')
+            self.assertEqual(cross['origin'], 'parent_pre_boundary')
+            parent_ref = next(ref for ref in cross['source_refs'] if ref['origin'] == 'parent_pre_boundary')
+            self.assertEqual(parent_ref['source_label'], 'parent/pre-boundary')
+            self.assertIn('SUBAGENT-TOOL parent/pre-boundary exec_command', scout.render_conversation(report))
+            self.assertTrue(any('Skipped 1 malformed event' in warning for warning in report['warnings']))
+
+    def test_v2_child_tool_traces_missing_and_duplicate_ids_stay_unpaired(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = meta('main', agent_path='/root'); root['payload']['multi_agent_version'] = 'v2'
+            (Path(directory) / 'main.jsonl').write_text(json.dumps(root) + '\n')
+            events = [task_started('t', 'rt', '/root'),
+                agent_message('assignment', '/root', '/root/child', 't', 'Message Type: NEW_TASK'),
+                record('response_item', {'type': 'function_call', 'turn_id': 't', 'name': 'exec_command'}, '2026-01-01T00:00:04Z'),
+                record('response_item', {'type': 'function_call', 'turn_id': 't', 'call_id': 'dup', 'name': 'exec_command'}, '2026-01-01T00:00:05Z'),
+                record('response_item', {'type': 'function_call', 'turn_id': 't', 'call_id': 'dup', 'name': 'exec_command'}, '2026-01-01T00:00:06Z')]
+            for ordinal, event in enumerate(events, 2): event['ordinal'] = ordinal
+            child = meta('child', 'main', '/root/child'); child['payload']['multi_agent_version'] = 'v2'
+            child['payload'].update({'history_mode': 'paginated', 'parent_thread_id': 'main', 'subagent_history_start_ordinal': 1})
+            (Path(directory) / 'child.jsonl').write_text(''.join(json.dumps(value) + '\n' for value in [child, *events]))
+            report = self.collect(directory)
+            traces = [item for item in report['messages'] if item['record_kind'] == 'tool_trace']
+            self.assertEqual(len(traces), 2)
+            self.assertTrue(all(item['call_output_pairing'] == 'unpaired' for item in traces))
+            self.assertTrue(next(item for item in traces if item['call_id'] == 'dup')['conflict'])
+            self.assertTrue(any('missing IDs' in warning for warning in report['warnings']))
+            self.assertTrue(any('duplicate or conflicting IDs' in warning for warning in report['warnings']))
+
+    def test_v2_tool_events_are_omitted_when_history_boundary_is_missing_or_invalid(self):
+        for boundary_mode in ('missing', 'invalid'):
+            with self.subTest(boundary_mode=boundary_mode), tempfile.TemporaryDirectory() as directory:
+                root = meta('main', agent_path='/root'); root['payload']['multi_agent_version'] = 'v2'
+                (Path(directory) / 'main.jsonl').write_text(json.dumps(root) + '\n')
+                child = meta('child', 'main', '/root/child'); child['payload']['multi_agent_version'] = 'v2'
+                events = [record('response_item', {'type': 'function_call', 'turn_id': 't',
+                    'call_id': 'hidden', 'name': 'exec_command'}, '2026-01-01T00:00:02Z')]
+                events[0]['ordinal'] = 2
+                if boundary_mode == 'invalid':
+                    child['payload'].update({'history_mode': 'paginated', 'parent_thread_id': 'wrong',
+                                             'subagent_history_start_ordinal': 1})
+                (Path(directory) / 'child.jsonl').write_text(''.join(json.dumps(value) + '\n' for value in [child, *events]))
+                report = self.collect(directory)
+                self.assertFalse(any(item['record_kind'] == 'tool_trace' for item in report['messages']))
+                self.assertTrue(any('tool traces unavailable' in warning for warning in report['warnings']))
+
     def test_child_result_filters_are_exact_and_keep_whole_tree_coverage(self):
         with tempfile.TemporaryDirectory() as directory:
             root_events = [self.v1_spawn('child-a', 'Prompt literal [Foo].'),

@@ -323,6 +323,17 @@ on the main/root session whose tree contains the parent's
 `receiver_thread_ids` assignment. Invoking `conversation` with a child ID does
 not include its parent or siblings; use the main/root ID for the V1 subtree.
 
+V2 child tool traces are emitted only for events in a validated paginated
+child-local history segment and a proven owned turn. Earlier inherited history
+is not treated as child work; an exact unique `call_id` may connect one
+pre-boundary parent call to its matching child output, and that source is
+explicitly labeled `parent/pre-boundary` in provenance and text output.
+Unmatched inherited calls are omitted. Missing/invalid boundaries suppress
+tool-event payloads; missing or duplicate IDs remain unpaired, and malformed
+or partial logs are reported as coverage gaps. These observations describe
+locally persisted events only; Scout does not decrypt, infer missing events, or
+claim complete tool history.
+
 Conversation/overview projection text and tool arguments/results are returned
 exactly as logged, including credential-like values; there is no implicit
 redaction or runtime warning. Treat output as sensitive. The projections do
