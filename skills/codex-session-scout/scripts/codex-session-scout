@@ -1541,6 +1541,23 @@ def conversation_turn_id(payload: dict) -> str:
     return str(payload.get("turn_id") or (metadata.get("turn_id") if isinstance(metadata, dict) else "") or "")
 
 
+def _conversation_tool_item(event: dict) -> dict | None:
+    payload = event.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    item = payload.get("item") if isinstance(payload.get("item"), dict) else payload
+    return item if item.get("type") in ("function_call", "function_call_output", "CommandExecution") else None
+
+
+def _conversation_tool_call_id(item: dict | None) -> str | None:
+    if not isinstance(item, dict):
+        return None
+    value = item.get("id") if item.get("type") == "CommandExecution" else item.get("call_id")
+    # IDs are opaque protocol tokens. Do not normalize whitespace: a padded
+    # value must never compare equal to a different exact logged identifier.
+    return value if isinstance(value, str) and value and value == value.strip() else None
+
+
 def read_conversation_events(path: Path) -> tuple[list[tuple[int, dict]], int, str | None]:
     """Read a session's JSONL records, retaining line numbers and per-file failures."""
     events = []
@@ -2363,6 +2380,119 @@ def collect_conversation(
         if session["id"] in v1_children:
             continue
         events = event_sets.get(session["id"], [])
+        # V2 tool observations are useful only inside a proven child turn and
+        # the validated child-local segment. The pre-boundary prefix is retained
+        # solely as a possible exact-ID parent call source for a child output.
+        boundary = child_history_boundaries.get(session["id"])
+        owned = owned_turns.get(session["id"], set())
+        if session.get("multi_agent_version") == "v2" and boundary is None:
+            if any(_conversation_tool_item(event) for _, event in events):
+                add_warning(f"V2 tool traces unavailable for subagent {session['id']}: no validated history boundary; event payloads omitted.", category="attribution_gap")
+        elif session.get("multi_agent_version") == "v2" and not owned:
+            if any(_conversation_tool_item(event) for _, event in events):
+                add_warning(f"V2 tool traces unavailable for subagent {session['id']}: no proven owned turn; event payloads omitted.", category="attribution_gap")
+        elif session.get("multi_agent_version") == "v2":
+            observations = []
+            for line_number, event in events:
+                item = _conversation_tool_item(event)
+                if not item:
+                    continue
+                turn_id = conversation_turn_id(event.get("payload") or {})
+                ordinal = event.get("ordinal")
+                if (turn_id not in owned or not isinstance(ordinal, int) or isinstance(ordinal, bool)
+                        or ordinal < boundary
+                        or ordinal <= ownership_proof_ordinals.get(session["id"], {}).get(turn_id, -1)):
+                    continue
+                observations.append((line_number, event, item, "child_local"))
+            # Only exact, globally unique IDs can connect an inherited parent
+            # call to a child-local output. Other inherited observations vanish.
+            pre_calls = []
+            for line_number, event in events:
+                item = _conversation_tool_item(event)
+                ordinal = event.get("ordinal")
+                if item and item.get("type") == "function_call" and isinstance(ordinal, int) and not isinstance(ordinal, bool) and ordinal < boundary:
+                    pre_calls.append((line_number, event, item, "parent_pre_boundary"))
+            kind_counts = {}
+            for _, _, item, _ in observations:
+                ident = _conversation_tool_call_id(item)
+                if ident:
+                    kind = item.get("type")
+                    kind_counts.setdefault(ident, {}).setdefault(kind, 0)
+                    kind_counts[ident][kind] += 1
+            pre_counts = {}
+            for _, _, item, _ in pre_calls:
+                ident = _conversation_tool_call_id(item)
+                if ident:
+                    pre_counts[ident] = pre_counts.get(ident, 0) + 1
+            output_ids = {}
+            for _, _, item, _ in observations:
+                if item.get("type") == "function_call_output":
+                    ident = _conversation_tool_call_id(item)
+                    if ident:
+                        output_ids[ident] = output_ids.get(ident, 0) + 1
+            for call in pre_calls:
+                ident = _conversation_tool_call_id(call[2])
+                if (ident and pre_counts.get(ident) == 1 and output_ids.get(ident) == 1
+                        and not kind_counts.get(ident, {}).get("function_call")):
+                    observations.append(call)
+            groups = {}
+            for line_number, event, item, origin in observations:
+                kind = item.get("type")
+                ident = _conversation_tool_call_id(item)
+                # Missing IDs stay distinct; repeated IDs coalesce only as an
+                # explicitly conflicting, unpaired observation group.
+                key = ident if ident else f"unpaired-line:{line_number}"
+                trace = groups.setdefault(key, {"call_id": ident, "function_calls": [], "function_call_outputs": [],
+                    "command_executions": [], "source_refs": [], "origins": [], "_turn_ids": [],
+                    "_line": line_number, "_timestamp": event.get("timestamp"),
+                    "_sort_time": parse_iso(str(event.get("timestamp") or ""))})
+                source_kind = {"function_call": "function_call", "function_call_output": "function_call_output",
+                               "CommandExecution": "command_execution"}[kind]
+                turn_id = conversation_turn_id(event.get("payload") or {})
+                ref = {"session_id": session["id"], "line": line_number,
+                       "event_id": str(item.get("id") or f"line:{line_number}"), "source_kind": source_kind,
+                       "timestamp": event.get("timestamp"), "turn_id": turn_id,
+                       "origin": origin, "source_label": "parent/pre-boundary" if origin == "parent_pre_boundary" else "child-local"}
+                trace["source_refs"].append(ref)
+                trace["origins"].append(origin)
+                if origin == "child_local" and turn_id and turn_id not in trace["_turn_ids"]:
+                    trace["_turn_ids"].append(turn_id)
+                observation = ({"name": item.get("name"), "arguments": item.get("arguments"), "status": item.get("status")}
+                               if kind == "function_call" else item.get("output") if kind == "function_call_output"
+                               else {field: item.get(field) for field in ("status", "exit_code", "duration", "aggregated_output")})
+                trace[{"function_call": "function_calls", "function_call_output": "function_call_outputs",
+                       "CommandExecution": "command_executions"}[kind]].append(observation)
+            for trace in groups.values():
+                trace.update({"record_kind": "tool_trace", "speaker_kind": "subagent", "source_kind": "tool_trace",
+                    "id": trace["call_id"] or f"line:{trace['_line']}", "call_id": trace["call_id"],
+                    "timestamp": trace.pop("_timestamp"), "depth": session["depth"], "ownership": "verified",
+                    "completion": "not_applicable", "delivery": "not_applicable",
+                    "recording_session": {"id": session["id"], "role": session["agent_type"],
+                        "nickname": session["agent_nickname"], "agent_path": session["agent_path"]}})
+                trace["timestamp_valid"] = bool(trace["_sort_time"] is not None and trace["_sort_time"].tzinfo is not None)
+                trace["order_basis"] = "timestamp_head_merge" if trace["timestamp_valid"] else "source_line_fallback"
+                trace["function_call"] = trace["function_calls"][0] if len(trace["function_calls"]) == 1 else None
+                trace["function_call_output"] = trace["function_call_outputs"][0] if len(trace["function_call_outputs"]) == 1 else None
+                trace["command_execution"] = trace["command_executions"][0] if len(trace["command_executions"]) == 1 else None
+                trace["tool_name"] = trace["function_call"].get("name") if trace["function_call"] else None
+                trace["arguments"] = trace["function_call"].get("arguments") if trace["function_call"] else None
+                trace["output"] = trace["function_call_output"]
+                trace["origin"] = "parent_pre_boundary" if "parent_pre_boundary" in trace["origins"] else "child_local"
+                trace["conflict"] = bool(any(len(trace[k]) > 1 for k in ("function_calls", "function_call_outputs", "command_executions")) or len(trace["_turn_ids"]) > 1)
+                trace["call_output_pairing"] = "paired" if not trace["conflict"] and trace["function_call"] and trace["function_call_output"] is not None else "unpaired"
+                trace["command_execution_pairing"] = "paired" if not trace["conflict"] and trace["function_call"] and trace["command_execution"] else "unpaired"
+                trace["text"] = json.dumps({"tool": trace["tool_name"], "arguments": trace["arguments"], "output": trace["output"],
+                    "command_execution": trace["command_execution"], "conflicting_observations": trace["conflict"]}, ensure_ascii=False)
+                trace["content_markers"] = []
+                trace["_line"] = min(ref["line"] for ref in trace["source_refs"])
+                trace["_sort_time"] = trace["_sort_time"] if isinstance(trace["_sort_time"], datetime) else None
+                trace.pop("_turn_ids", None); trace.pop("origins", None)
+                per_file_records[session["id"]].append(trace)
+            if any(not _conversation_tool_call_id(_conversation_tool_item(event)) for _, event in events if _conversation_tool_item(event)):
+                add_warning(f"V2 tool observations in subagent {session['id']} with missing or whitespace-padded IDs remain unpaired.", category="attribution_gap")
+            if (any(count > 1 for counts in kind_counts.values() for count in counts.values())
+                    or any(count > 1 for count in pre_counts.values())):
+                add_warning(f"V2 tool observations in subagent {session['id']} contain duplicate or conflicting IDs; affected observations remain unpaired.", category="attribution_gap")
         if session["id"] not in owned_turns:
             has_candidate_result = any(
                 (event.get("type") == "event_msg" and (event.get("payload") or {}).get("type") == "task_complete")
@@ -2823,7 +2953,8 @@ def render_conversation(report: dict, max_chars: int = 1200) -> str:
         elif item["record_kind"] == "child_assignment":
             label = "CHILD-ASSIGNMENT-PREVIEW"
         elif item["record_kind"] == "tool_trace":
-            label = f"SUBAGENT-TOOL {item.get('tool_name') or 'unknown'}"
+            trace_origin = item.get("origin")
+            label = ("SUBAGENT-TOOL parent/pre-boundary " if trace_origin == "parent_pre_boundary" else "SUBAGENT-TOOL ") + (item.get('tool_name') or 'unknown')
         elif kind == "user":
             label = "USER"
         elif kind == "main_agent":

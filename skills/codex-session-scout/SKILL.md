@@ -245,6 +245,18 @@ conflicting links remain unpaired/unknown. Use `fetch` when the projection
 omits raw event fields; raw presence still does not prove delivery or external
 execution.
 
+V2 child tool traces require both a validated paginated child-history boundary
+and a proven owned turn; child-local `function_call`, `function_call_output`,
+and `CommandExecution` observations retain source references and ordering.
+An exact, unique stable `call_id` may pair a pre-boundary inherited parent call
+with one child-local output; the call carries structured
+`origin=parent_pre_boundary` provenance and is labeled `parent/pre-boundary`,
+never child-local. Unmatched inherited calls are omitted. Missing/invalid
+boundaries omit event payloads with an unavailable warning; missing,
+whitespace-padded, duplicate, or conflicting IDs remain unpaired. Malformed/partial logs are explicit
+coverage limitations. This is projection of local records only: Scout does
+not decrypt payloads, infer ownership by text/proximity, or claim completeness.
+
 For V2, distinguish discovering a child/session from recovering its local
 message text. Scout may extract ordinary locally readable `AgentMessage`
 content; it attributes participants only where explicit author/recipient
