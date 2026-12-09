@@ -3652,6 +3652,11 @@ def _literal_command_candidates(paths: list[Path], query: str) -> set[Path] | No
     return matches
 
 
+def _query_requires_json_escape_bypass(query: str) -> bool:
+    """Avoid raw-text prefilter false negatives for JSON-escaped command text."""
+    return any(char in query for char in ('"', "\\", "\r", "\n", "\t"))
+
+
 def _load_commands_index(profile: str) -> tuple[dict[str, dict[str, str]], list[dict]]:
     index_path = Path(profile) / SESSION_INDEX_FILE
     entries = {}
@@ -3829,7 +3834,14 @@ def run_commands(args: argparse.Namespace) -> int:
             query_candidates.append((activity, profile, path, sid))
         for start in range(0, len(query_candidates), _COMMAND_QUERY_BATCH_SIZE):
             batch = query_candidates[start:start + _COMMAND_QUERY_BATCH_SIZE]
-            rg_matches = _literal_command_candidates([candidate[2] for candidate in batch], args.contains)
+            batch_paths = [candidate[2] for candidate in batch]
+            if _query_requires_json_escape_bypass(args.contains):
+                # Command text is serialized inside JSON strings, so a literal
+                # raw-text search can miss quotes/backslashes after escaping.
+                # Safely scan this bounded batch with the exact Python parser.
+                rg_matches = {path.resolve() for path in batch_paths}
+            else:
+                rg_matches = _literal_command_candidates(batch_paths, args.contains)
             if rg_matches is None:
                 warnings.append({"kind": "query_prefilter_unavailable",
                                  "message": "Literal command prefilter failed; this and subsequent batches are unavailable."})

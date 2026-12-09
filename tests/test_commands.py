@@ -52,6 +52,26 @@ class CommandsTests(unittest.TestCase):
             self.assertNotIn("defaultSecret", result.stdout)
             self.assertNotIn("resultSecret", result.stdout)
 
+    def test_contains_finds_quote_escaped_command_in_jsonl_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "default-codex-home"
+            directory = home / "sessions" / "2026" / "12" / "09"
+            directory.mkdir(parents=True)
+            sid = "abcdef15-1234-5678-90ab-abcdef012345"
+            timestamp = datetime.now(timezone.utc).isoformat()
+            events = [
+                {"type": "session_meta", "payload": {"id": sid, "cwd": "/tmp/work", "timestamp": timestamp}},
+                {"type": "response_item", "timestamp": timestamp, "payload": {"type": "function_call", "name": "exec_command", "call_id": "quoted", "arguments": json.dumps({"cmd": 'echo "hello"'})}},
+            ]
+            (directory / f"rollout-{sid}.jsonl").write_text("\n".join(json.dumps(event) for event in events) + "\n")
+            env = {**os.environ, "CODEX_HOME": str(home)}
+            result = subprocess.run([sys.executable, str(SCRIPT), "commands", "--contains", 'echo "hello"', "--format", "json"],
+                                    env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = json.loads(result.stdout)["events"]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["command"], 'echo "hello"')
+
     def test_recent_events_profiles_redaction_results_and_old_filter(self):
         with tempfile.TemporaryDirectory() as tmp:
             homes = [Path(tmp) / "one", Path(tmp) / "two"]
