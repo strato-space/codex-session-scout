@@ -101,6 +101,23 @@ Fresh-process timings are not cold-storage measurements. See
 [`benchmarks/scout-9-benchmark-2026-11-30.md`](../../benchmarks/scout-9-benchmark-2026-11-30.md)
 for method and limits.
 
+Optional repeated-search index (explicit commands only; search never creates it):
+
+```bash
+codex-session-scout index update --source all --sessions all --repo ~/src/project
+codex-session-scout search 'connection refused' --mode keywords --source all --repo project
+codex-session-scout index rebuild --profile work --source sessions --sessions live
+codex-session-scout index clear
+```
+
+Only `index update` / `index rebuild` write the local SQLite FTS5 index; existing
+`list --fulltext` and `--fulltext-regex` remain index-free. Code sources must be
+explicitly selected with `--repo`. Session/repository sources remain read-only,
+the index stays local, and `index clear` removes its database and sidecars. Use
+`--profile` and `--index-file` to isolate or relocate local storage. Results
+include source path/line and session/repository references when recorded. If
+FTS5 is unavailable, scan-based search remains supported.
+
 For `--source all`, matches stream newest-first by session-file modification
 time (path breaks ties), with a 180-second default timeout. Override it with
 `--fulltext-timeout SECONDS`. On timeout, emitted JSON results remain available;

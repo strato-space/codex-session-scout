@@ -122,6 +122,32 @@ Fresh-process timings do not claim cold physical-storage reads. See
 [`benchmarks/scout-9-benchmark-2026-11-30.md`](benchmarks/scout-9-benchmark-2026-11-30.md)
 for corpus, repetitions, dispersion, and limitations.
 
+### Optional local indexed search
+
+The explicit index commands build an optional private SQLite FTS5 index. Existing
+`list --fulltext` and `--fulltext-regex` remain index-free and see current source
+files on every run. Only `index update` / `index rebuild` write the index; `search`
+is read-only and never creates it. Code indexing is limited to tracked files in
+repositories explicitly supplied with `--repo`. Session files and repository
+files are read-only; no transcript data is uploaded. The database is stored under
+`CODEX_HOME/scout-search.sqlite3` (override with `--index-file`), with restrictive
+directory/file permissions, and `index clear` removes it and SQLite sidecars.
+
+```bash
+codex-session-scout index update --source all --sessions all --repo ~/src/project
+codex-session-scout search 'connection refused' --mode keywords --source all --repo project
+codex-session-scout index rebuild --profile work --source sessions --sessions live
+codex-session-scout index clear
+```
+
+Use `--profile NAME` on update/rebuild/search to isolate indexes. Search results
+include source path and line plus session ID/repository root when available.
+Updates hash selected files to detect same-size/same-mtime edits and prune missing
+or no-longer-tracked files in the selected scope. If SQLite lacks FTS5, indexed
+commands fail clearly and scan-based search remains available. See
+[`benchmarks/scout-22-index-2026-12-09.md`](benchmarks/scout-22-index-2026-12-09.md)
+for the sanitized benchmark and limitations.
+
 For `--source all`, full-text candidates are checked newest-first by session
 file modification time, with path as a deterministic tie-breaker, and matches
 are emitted as they are found. These searches time out after 180 seconds by
