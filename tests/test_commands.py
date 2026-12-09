@@ -47,6 +47,7 @@ class CommandsTests(unittest.TestCase):
             self.assertIn("[REDACTED]", event["command"])
             self.assertNotIn("secret", result.stdout)
             self.assertIn("call_id", event["source"])
+            self.assertEqual(event["result_source"]["line"], 3)
             self.assertIn("partial V2", event["coverage_warning"])
 
     def test_recent_zero_byte_index_fallback_candidate_is_not_dropped(self):

@@ -3612,16 +3612,19 @@ def _scan_command_events(path: Path, sid: str, cutoff: float | None, limit: int)
                 cid = str(cid or f"line:{line_no}")
                 row = grouped.setdefault(cid, {"call_id": cid, "tool": None, "command": None, "result": None,
                                                "timestamp": when.isoformat() if when else event.get("timestamp"),
-                                               "line": line_no, "exit_code": None, "status": None})
+                                               "line": line_no, "result_line": None,
+                                               "exit_code": None, "status": None})
                 if kind == "function_call":
                     row["tool"] = item.get("name")
                     row["command"] = _tool_input_command(item.get("arguments"), item.get("name"))
                 elif kind == "function_call_output":
                     row["result"] = item.get("output")
+                    row["result_line"] = line_no
                 else:
                     row["status"] = item.get("status")
                     row["exit_code"] = item.get("exit_code")
                     row["result"] = item.get("aggregated_output")
+                    row["result_line"] = line_no
         rows = []
         for row in grouped.values():
             if not row["command"]:
@@ -3635,7 +3638,9 @@ def _scan_command_events(path: Path, sid: str, cutoff: float | None, limit: int)
             rows.append({"session_id": sid, "timestamp": row["timestamp"], "tool": row["tool"], "command": command,
                          "install_heuristic": bool(_INSTALL_RE.search(command or "")), "attempt": "recorded",
                          "outcome": outcome, "result": redact_command_evidence(row["result"]),
-                         "source": {"path": str(path), "line": row["line"], "call_id": row["call_id"]}})
+                         "source": {"path": str(path), "line": row["line"], "call_id": row["call_id"]},
+                         "result_source": ({"path": str(path), "line": row["result_line"], "call_id": row["call_id"]}
+                                           if row["result_line"] is not None else None)})
         return rows[:limit]
     except (OSError, EOFError, subprocess.SubprocessError):
         return []
