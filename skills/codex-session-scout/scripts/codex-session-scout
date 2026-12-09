@@ -1673,11 +1673,15 @@ def _explicit_result_status(values: list[object]) -> str | None:
 def _recorded_git_author(values: list[object]) -> str | None:
     """Return a Git/commit author only when it is explicitly present in an output."""
     for value in values:
-        parsed = value
-        if isinstance(value, str):
+        output = value.get("aggregated_output") if isinstance(value, dict) and "aggregated_output" in value else value
+        parsed = output
+        if isinstance(output, str):
             try:
-                parsed = json.loads(value)
+                parsed = json.loads(output)
             except (TypeError, ValueError):
+                author_match = re.search(r"(?m)^[ \t]*Author:[ \t]*(.+?)[ \t]*$", output)
+                if author_match and author_match.group(1).strip():
+                    return author_match.group(1).strip()
                 continue
         if not isinstance(parsed, dict):
             continue

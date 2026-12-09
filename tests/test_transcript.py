@@ -781,6 +781,10 @@ class TranscriptTests(unittest.TestCase):
                 {'type': 'session_meta', 'payload': {'id': 'session', 'cwd': str(repo)}},
                 call,
                 tool_output('actors', {'commit': {'author': {'name': 'Recorded Commit Author'}}}),
+                tool_call('exec_command', 'plain-author', {'cmd': 'git log -1 --format=fuller', 'cwd': str(repo)}),
+                tool_output('plain-author', 'commit 0123456789abcdef\nAuthor: Alice <alice@example.test>\nCommitter: Bob <bob@example.test>\n'),
+                tool_call('exec_command', 'committer-only', {'cmd': 'git show --format=fuller', 'cwd': str(repo)}),
+                tool_output('committer-only', 'commit abcdef0123456789\nCommitter: Bob <bob@example.test>\n'),
             ]
             path.write_text(''.join(json.dumps(value) + '\n' for value in events))
             with mock.patch.object(scout, 'find_session_by_id', return_value=path):
@@ -792,6 +796,11 @@ class TranscriptTests(unittest.TestCase):
                 self.assertIn('requested-by=explicit-requester', rendered)
                 self.assertIn('executor=exec_command', rendered)
                 self.assertIn('recorded-git-author=Recorded Commit Author', rendered)
+                plain_line = next(line for line in rendered.splitlines() if 'call_id=plain-author' in line)
+                committer_only_line = next(line for line in rendered.splitlines() if 'call_id=committer-only' in line)
+                self.assertIn('recorded-git-author=Alice <alice@example.test>', plain_line)
+                self.assertNotIn('Bob <bob@example.test>', plain_line)
+                self.assertIn('recorded-git-author=unknown', committer_only_line)
 
     def test_github_cli_issue_pr_and_commit_comment_events_are_explicit(self):
         with tempfile.TemporaryDirectory() as directory:
