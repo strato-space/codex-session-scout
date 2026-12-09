@@ -1403,6 +1403,25 @@ def _git_summary_operation(verb: str | None, args: list[str]) -> bool:
     return False
 
 
+_GIT_REDIRECT_ENV = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_CEILING_DIRECTORIES", "GIT_PREFIX",
+)
+
+
+def _readonly_git_environment() -> dict[str, str]:
+    """Keep inspection local and side-effect-light, even for promisor repositories."""
+    env = os.environ.copy()
+    for name in _GIT_REDIRECT_ENV:
+        env.pop(name, None)
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    # Also prohibit every transport. GIT_NO_LAZY_FETCH is the primary guard;
+    # the protocol allow-list is a fail-closed fallback for older Git builds.
+    env["GIT_ALLOW_PROTOCOL"] = ""
+    return env
+
+
 def _git_details(argv: list[str], invocation_cwd: str | None, command_cwd: str | None,
                  root_cache: dict | None = None) -> dict | None:
     if not argv or Path(argv[0]).name != "git":
@@ -1470,12 +1489,9 @@ def _git_details(argv: list[str], invocation_cwd: str | None, command_cwd: str |
             probe.extend(["--work-tree", _local_path(explicit_work_tree, base) or explicit_work_tree])
         probe.extend(["rev-parse", "--show-toplevel"])
         try:
-            clean_env = os.environ.copy()
-            for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES", "GIT_PREFIX"):
-                clean_env.pop(name, None)
             completed = subprocess.run(
                 probe, capture_output=True, text=True, timeout=2, check=False,
-                env=clean_env,
+                env=_readonly_git_environment(),
             )
             if completed.returncode == 0:
                 repo_root = _local_path(completed.stdout.strip())
@@ -2142,13 +2158,11 @@ def _session_git_evidence(path: Path, session_id: str) -> tuple[str | None, list
 
 def _run_git_readonly(root: str, *arguments: str, timeout: int = 10) -> tuple[int, str, str]:
     """Run an explicit local read-only Git query with inherited Git redirection removed."""
-    env = os.environ.copy()
-    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES", "GIT_PREFIX"):
-        env.pop(key, None)
     try:
         completed = subprocess.run(
             ["git", "-C", root, *arguments], capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=timeout, check=False, env=env,
+            encoding="utf-8", errors="replace", timeout=timeout, check=False,
+            env=_readonly_git_environment(),
         )
         return completed.returncode, completed.stdout, completed.stderr
     except (OSError, subprocess.SubprocessError) as exc:
@@ -2167,13 +2181,11 @@ def _fallback_repository_root(git: dict) -> str | None:
         return None
     if path.name == ".git":
         return str(path.parent)
-    env = os.environ.copy()
-    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES", "GIT_PREFIX"):
-        env.pop(key, None)
     try:
         completed = subprocess.run(
             ["git", "--git-dir", str(path), "rev-parse", "--is-bare-repository"],
-            capture_output=True, text=True, timeout=5, check=False, env=env,
+            capture_output=True, text=True, timeout=5, check=False,
+            env=_readonly_git_environment(),
         )
         if completed.returncode == 0 and completed.stdout.strip() == "true":
             return str(path)
@@ -2186,16 +2198,18 @@ def _commit_metadata(root: str, sha: str) -> dict:
     """Resolve commit identity and diff/stat details from one exact local repository."""
     result = {"repository_root": root, "sha": sha, "subject": None, "refs": None,
               "changed_files": [], "changed_files_status": "unknown", "diff_stat": None,
-              "diff_stat_status": "unknown", "history_status": "unknown"}
-    code, resolved, _ = _run_git_readonly(root, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
+              "diff_stat_status": "unknown", "history_status": "unknown", "coverage_warnings": []}
+    code, resolved, error = _run_git_readonly(root, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
     if code != 0 or not re.fullmatch(r"[0-9a-fA-F]{40}", resolved.strip()):
         result["history_status"] = "not-found-or-unavailable"
+        result["coverage_warnings"].append(redact_log_detail(error or "commit object is not available locally", 500))
         return result
     full_sha = resolved.strip().lower()
     result["sha"] = full_sha
-    code, detail, _ = _run_git_readonly(root, "show", "-s", "--format=%H%x1f%s%x1f%D", full_sha)
+    code, detail, error = _run_git_readonly(root, "show", "-s", "--format=%H%x1f%s%x1f%D", full_sha)
     if code != 0:
         result["history_status"] = "metadata-unavailable"
+        result["coverage_warnings"].append(redact_log_detail(error or "commit metadata is not available locally", 500))
         return result
     pieces = detail.rstrip("\n").split("\x1f", 2)
     result["subject"] = pieces[1] if len(pieces) > 1 else None
@@ -2209,14 +2223,18 @@ def _commit_metadata(root: str, sha: str) -> dict:
         if tag_code == 0:
             refs.extend(tag.strip() for tag in tag_text.splitlines() if tag.strip())
         result["refs"] = ", ".join(dict.fromkeys(refs)) or None
-    code, files, _ = _run_git_readonly(root, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", full_sha)
+    code, files, error = _run_git_readonly(root, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", full_sha)
     if code == 0:
         result["changed_files"] = [redact_log_detail(name, 1000) for name in files.split("\x00") if name]
         result["changed_files_status"] = "verified"
-    code, stat_text, _ = _run_git_readonly(root, "show", "--no-ext-diff", "--no-textconv", "--stat", "--format=oneline", full_sha)
+    else:
+        result["coverage_warnings"].append(redact_log_detail(error or "changed-file metadata is not available locally", 500))
+    code, stat_text, error = _run_git_readonly(root, "show", "--no-ext-diff", "--no-textconv", "--stat", "--format=oneline", full_sha)
     if code == 0:
         result["diff_stat"] = "\n".join(redact_log_detail(line, 1000) for line in stat_text.splitlines())[:12000]
         result["diff_stat_status"] = "verified"
+    else:
+        result["coverage_warnings"].append(redact_log_detail(error or "diff-stat is not available locally", 500))
     result["history_status"] = "verified"
     return result
 
@@ -2313,7 +2331,7 @@ def run_changes(args: argparse.Namespace) -> int:
                     "association": "candidate", "repository_root": root, "sha": canonical_sha,
                     "evidence": [], "changed_files": [], "changed_files_status": "unknown",
                     "subject": None, "refs": None, "diff_stat": None,
-                    "diff_stat_status": "unknown", "history_status": "unknown",
+                    "diff_stat_status": "unknown", "history_status": "unknown", "coverage_warnings": [],
                 })
                 link["evidence"].append({
                     "kind": source, "line": event["line"], "call_id": event.get("call_id"),
@@ -2323,12 +2341,14 @@ def run_changes(args: argparse.Namespace) -> int:
                     "outcome": event.get("outcome"), "source_refs": event.get("source_refs", []),
                 })
                 if metadata:
-                    for field in ("sha", "subject", "refs", "changed_files", "changed_files_status", "diff_stat", "diff_stat_status", "history_status"):
+                    for field in ("sha", "subject", "refs", "changed_files", "changed_files_status", "diff_stat", "diff_stat_status", "history_status", "coverage_warnings"):
                         link[field] = metadata[field]
                     if metadata["history_status"] != "verified":
-                        session["gaps"].append(f"commit {observed_sha} could not be verified in recorded repository {root}")
+                        detail = "; ".join(metadata["coverage_warnings"]) or "commit object is not available locally"
+                        session["gaps"].append(f"commit {observed_sha} could not be verified in recorded repository {root}: {detail}")
                     elif metadata["changed_files_status"] != "verified" or metadata["diff_stat_status"] != "verified":
-                        session["gaps"].append(f"diff/stat details unavailable for commit {metadata['sha']} in {root}")
+                        detail = "; ".join(metadata["coverage_warnings"]) or "one or more local Git queries failed"
+                        session["gaps"].append(f"diff/stat details unavailable for commit {metadata['sha']} in {root}: {detail}")
                 if root and link["history_status"] == "verified" and event.get("outcome") == "success":
                     link["association"] = "direct"
         for root, matched in trailer_matches:
@@ -2338,17 +2358,19 @@ def run_changes(args: argparse.Namespace) -> int:
             link = links.setdefault(key, {"association": "direct", "repository_root": root,
                 "sha": matched["sha"], "evidence": [], "changed_files": [],
                 "changed_files_status": "unknown", "subject": None, "refs": None,
-                "diff_stat": None, "diff_stat_status": "unknown", "history_status": "unknown"})
+                "diff_stat": None, "diff_stat_status": "unknown", "history_status": "unknown", "coverage_warnings": []})
             link["association"] = "direct"
             link["evidence"].append({"kind": "commit-trailer", "trailer": matched["trailer"],
                                      "value": session_id, "trailer_line": matched["trailer_line"]})
             metadata = commit_metadata(root, matched["sha"])
-            for field in ("sha", "subject", "refs", "changed_files", "changed_files_status", "diff_stat", "diff_stat_status", "history_status"):
+            for field in ("sha", "subject", "refs", "changed_files", "changed_files_status", "diff_stat", "diff_stat_status", "history_status", "coverage_warnings"):
                 link[field] = metadata[field]
             if metadata["history_status"] != "verified":
-                session["gaps"].append(f"trailer-linked commit {matched['sha']} could not be inspected in {root}")
+                detail = "; ".join(metadata["coverage_warnings"]) or "commit object is not available locally"
+                session["gaps"].append(f"trailer-linked commit {matched['sha']} could not be inspected in {root}: {detail}")
             elif metadata["changed_files_status"] != "verified" or metadata["diff_stat_status"] != "verified":
-                session["gaps"].append(f"diff/stat details unavailable for trailer-linked commit {metadata['sha']} in {root}")
+                detail = "; ".join(metadata["coverage_warnings"]) or "one or more local Git queries failed"
+                session["gaps"].append(f"diff/stat details unavailable for trailer-linked commit {metadata['sha']} in {root}: {detail}")
 
         if args.commit:
             roots = sorted({item.get("repository_root") for item in session.get("evidence", [])
@@ -2369,16 +2391,18 @@ def run_changes(args: argparse.Namespace) -> int:
                 link = links.setdefault(key, {"association": "user-selected", "repository_root": target_root,
                     "sha": canonical_sha, "evidence": [], "changed_files": [],
                     "changed_files_status": "unknown", "subject": None, "refs": None,
-                    "diff_stat": None, "diff_stat_status": "unknown", "history_status": "unknown"})
+                    "diff_stat": None, "diff_stat_status": "unknown", "history_status": "unknown", "coverage_warnings": []})
                 link["association"] = "user-selected"
                 link["evidence"].append({"kind": "explicit-user-selection", "sha": sha.lower(),
                                          "repo": selected_root or "single-recorded-repository"})
-                for field in ("sha", "subject", "refs", "changed_files", "changed_files_status", "diff_stat", "diff_stat_status", "history_status"):
+                for field in ("sha", "subject", "refs", "changed_files", "changed_files_status", "diff_stat", "diff_stat_status", "history_status", "coverage_warnings"):
                     link[field] = metadata[field]
                 if metadata["history_status"] != "verified":
-                    session["gaps"].append(f"user-selected commit {sha} could not be verified in {target_root}")
+                    detail = "; ".join(metadata["coverage_warnings"]) or "commit object is not available locally"
+                    session["gaps"].append(f"user-selected commit {sha} could not be verified in {target_root}: {detail}")
                 elif metadata["changed_files_status"] != "verified" or metadata["diff_stat_status"] != "verified":
-                    session["gaps"].append(f"diff/stat details unavailable for user-selected commit {metadata['sha']} in {target_root}")
+                    detail = "; ".join(metadata["coverage_warnings"]) or "one or more local Git queries failed"
+                    session["gaps"].append(f"diff/stat details unavailable for user-selected commit {metadata['sha']} in {target_root}: {detail}")
         session["links"] = sorted(links.values(), key=lambda item: (item.get("repository_root") or "", item.get("sha") or ""))
         if not session["links"]:
             if not session.get("gaps"):

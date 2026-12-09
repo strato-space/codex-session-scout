@@ -202,7 +202,9 @@ evidence. Repository lookup is per command invocation, including recorded Git
 a fallback. Trailer scanning is limited to 5,000 local commits per identified
 repository. No time, prose, subject, or current-repository inference is used; no
 logged command runs, repo mutates, or data uploads. The view gives diff-stat, not
-a full patch. Missing or ambiguous evidence remains unknown with a gap.
+a full patch. Git inspections disable lazy promisor fetches and all Git
+transports; missing objects remain unknown with an incomplete-coverage gap.
+Missing or ambiguous evidence remains unknown with a gap.
 
 Use `overview` when the user wants the first/final pair for a main session and
 its direct or nested subagents in one result:

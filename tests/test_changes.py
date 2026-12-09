@@ -207,6 +207,46 @@ class SessionChangesTests(unittest.TestCase):
             self.assertNotEqual(link["history_status"], "verified")
             self.assertTrue(any("could not be verified" in gap for gap in session["gaps"]))
 
+    def test_promisor_missing_blob_stays_unknown_without_remote_fetch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = create_repo(directory, "source")
+            commit_sha = commit_file(source, "large.txt", "promised blob contents\n", "partial clone commit")
+            blob_sha = git(source, "rev-parse", f"{commit_sha}:large.txt")
+            remote = Path(directory) / "remote.git"
+            partial = Path(directory) / "partial"
+            subprocess.run(["git", "clone", "--bare", str(source), str(remote)],
+                           check=True, capture_output=True, text=True)
+            git(remote, "config", "uploadpack.allowFilter", "true")
+            remote_url = remote.as_uri()
+            subprocess.run([
+                "git", "-c", "protocol.file.allow=always", "clone", "--filter=blob:none",
+                "--no-checkout", remote_url, str(partial),
+            ], check=True, capture_output=True, text=True)
+            self.assertEqual(git(partial, "config", "--get", "remote.origin.promisor"), "true")
+
+            def object_inventory():
+                result = subprocess.run(
+                    ["git", "-C", str(partial), "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"],
+                    capture_output=True, text=True, env=scout._readonly_git_environment(), check=True,
+                )
+                return set(result.stdout.splitlines())
+
+            self.assertNotIn(blob_sha, object_inventory())
+            session_path = Path(directory) / "promisor.jsonl"
+            session_path = self.write_session(session_path, "promisor", [
+                command_result("show-commit", f"git show {commit_sha}", cwd=partial,
+                               status="success", exit_code=0),
+            ], cwd=source)
+            code, out, err = self.invoke({"promisor": session_path}, "promisor", "--format", "json")
+            self.assertEqual((code, err), (0, ""))
+            session = json.loads(out)["sessions"][0]
+            link = session["links"][0]
+            self.assertEqual(link["history_status"], "verified")
+            self.assertEqual(link["diff_stat_status"], "unknown")
+            self.assertTrue(any("diff/stat details unavailable" in gap for gap in session["gaps"]))
+            self.assertTrue(link["coverage_warnings"])
+            self.assertNotIn(blob_sha, object_inventory())
+
     def test_unlinked_session_and_user_selected_commit(self):
         with tempfile.TemporaryDirectory() as directory:
             root = create_repo(directory)

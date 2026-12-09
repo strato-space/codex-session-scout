@@ -290,6 +290,9 @@ with `--repo`; they inspect at most the newest 5,000 local commits. Missing
 cwd/repository/history/linkage remains unknown with a coverage gap. This command
 reads only local session files and Git history, does not execute logged commands,
 mutate repositories, or upload data. It reports diff-stat, not a full patch.
+Git inspection subprocesses disable optional locks and lazy promisor fetches,
+and disallow all transports; missing promisor objects therefore remain unknown
+with an incomplete-coverage warning instead of causing a remote fetch.
 
 With multiple explicitly supplied session IDs, the default is compact titled
 sections in argument order; duplicate IDs are retained. Each section includes
