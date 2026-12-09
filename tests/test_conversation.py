@@ -378,8 +378,34 @@ class ConversationTests(unittest.TestCase):
             self.assertEqual(len(traces), 2)
             self.assertTrue(all(item['call_output_pairing'] == 'unpaired' for item in traces))
             self.assertTrue(next(item for item in traces if item['call_id'] == 'dup')['conflict'])
-            self.assertTrue(any('missing IDs' in warning for warning in report['warnings']))
+            self.assertTrue(any('missing or whitespace-padded IDs' in warning for warning in report['warnings']))
             self.assertTrue(any('duplicate or conflicting IDs' in warning for warning in report['warnings']))
+
+    def test_v2_cross_boundary_call_ids_are_not_whitespace_normalized(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = meta('main', agent_path='/root'); root['payload']['multi_agent_version'] = 'v2'
+            (Path(directory) / 'main.jsonl').write_text(json.dumps(root) + '\n')
+            events = [
+                record('response_item', {'type': 'function_call', 'turn_id': 'parent-turn',
+                    'call_id': ' call-1 ', 'name': 'exec_command', 'arguments': 'parent'}, '2026-01-01T00:00:01Z'),
+                task_started('child-turn', 'root-turn', '/root'),
+                agent_message('assignment', '/root', '/root/child', 'child-turn', 'Message Type: NEW_TASK'),
+                record('response_item', {'type': 'function_call_output', 'turn_id': 'child-turn',
+                    'call_id': 'call-1', 'output': 'child output'}, '2026-01-01T00:00:04Z'),
+            ]
+            for ordinal, event in enumerate(events, 2): event['ordinal'] = ordinal
+            child = meta('child', 'main', '/root/child'); child['payload']['multi_agent_version'] = 'v2'
+            child['payload'].update({'history_mode': 'paginated', 'parent_thread_id': 'main',
+                                     'subagent_history_start_ordinal': 3})
+            (Path(directory) / 'child.jsonl').write_text(''.join(json.dumps(value) + '\n' for value in [child, *events]))
+            report = self.collect(directory)
+            traces = [item for item in report['messages'] if item['record_kind'] == 'tool_trace']
+            self.assertEqual(len(traces), 1)
+            self.assertEqual(traces[0]['call_id'], 'call-1')
+            self.assertEqual(traces[0]['origin'], 'child_local')
+            self.assertEqual(traces[0]['call_output_pairing'], 'unpaired')
+            self.assertFalse(any(ref['origin'] == 'parent_pre_boundary' for ref in traces[0]['source_refs']))
+            self.assertTrue(any('whitespace-padded IDs' in warning for warning in report['warnings']))
 
     def test_v2_tool_events_are_omitted_when_history_boundary_is_missing_or_invalid(self):
         for boundary_mode in ('missing', 'invalid'):

@@ -329,7 +329,7 @@ is not treated as child work; an exact unique `call_id` may connect one
 pre-boundary parent call to its matching child output, and that source is
 explicitly labeled `parent/pre-boundary` in provenance and text output.
 Unmatched inherited calls are omitted. Missing/invalid boundaries suppress
-tool-event payloads; missing or duplicate IDs remain unpaired, and malformed
+tool-event payloads; missing, whitespace-padded, or duplicate IDs remain unpaired, and malformed
 or partial logs are reported as coverage gaps. These observations describe
 locally persisted events only; Scout does not decrypt, infer missing events, or
 claim complete tool history.

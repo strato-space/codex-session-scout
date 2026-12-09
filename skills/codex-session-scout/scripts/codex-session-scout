@@ -1553,7 +1553,9 @@ def _conversation_tool_call_id(item: dict | None) -> str | None:
     if not isinstance(item, dict):
         return None
     value = item.get("id") if item.get("type") == "CommandExecution" else item.get("call_id")
-    return value.strip() if isinstance(value, str) and value.strip() else None
+    # IDs are opaque protocol tokens. Do not normalize whitespace: a padded
+    # value must never compare equal to a different exact logged identifier.
+    return value if isinstance(value, str) and value and value == value.strip() else None
 
 
 def read_conversation_events(path: Path) -> tuple[list[tuple[int, dict]], int, str | None]:
@@ -2487,7 +2489,7 @@ def collect_conversation(
                 trace.pop("_turn_ids", None); trace.pop("origins", None)
                 per_file_records[session["id"]].append(trace)
             if any(not _conversation_tool_call_id(_conversation_tool_item(event)) for _, event in events if _conversation_tool_item(event)):
-                add_warning(f"V2 tool observations in subagent {session['id']} with missing IDs remain unpaired.", category="attribution_gap")
+                add_warning(f"V2 tool observations in subagent {session['id']} with missing or whitespace-padded IDs remain unpaired.", category="attribution_gap")
             if (any(count > 1 for counts in kind_counts.values() for count in counts.values())
                     or any(count > 1 for count in pre_counts.values())):
                 add_warning(f"V2 tool observations in subagent {session['id']} contain duplicate or conflicting IDs; affected observations remain unpaired.", category="attribution_gap")
