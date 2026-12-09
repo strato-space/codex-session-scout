@@ -4089,7 +4089,7 @@ def redact_log_detail(value: object, max_length: int = 700) -> str:
     # Environment-variable credentials commonly use provider prefixes, e.g.
     # OPENAI_API_KEY and AWS_SECRET_ACCESS_KEY, rather than a standalone key name.
     text = re.sub(
-        r"(?i)(\b[A-Z][A-Z0-9_]*(?:KEY|TOKEN|PASSWORD|SECRET|CREDENTIALS?)\b\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)",
+        r'(?i)("?\b[A-Z][A-Z0-9_]*(?:KEY|TOKEN|PASSWORD|SECRET|CREDENTIALS?)\b"?\s*[:=]\s*)(?:"[^\"]*"|\'[^\']*\'|[^\s,;}]+)',
         r"\1[REDACTED]",
         text,
     )
