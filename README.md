@@ -177,13 +177,15 @@ Known filter limitation: filtering happens before session IDs are marked as seen
 
 ## User-message transcript
 
-Use `transcript` to inspect user-authored messages in chronological order without
-printing tool output or intermediate assistant commentary:
+Use `transcript` to inspect user-authored messages and separately recorded local
+Git / hosted repository activity:
 
 ```bash
 ./codex-session-scout transcript SESSION_ID
 ./codex-session-scout transcript SESSION_ID --message MESSAGE_ID --message OTHER_ID --format json
 ./codex-session-scout transcript SESSION_ID --format compact
+./codex-session-scout transcript SESSION_ID --git-commands all --repository-activity none
+./codex-session-scout transcript SESSION_ID --comment-text full
 ./codex-session-scout transcript SESSION_ID OTHER_SESSION_ID
 ```
 
@@ -194,12 +196,14 @@ fulfilled the request or that a reported action ran. Use `fetch` to inspect
 recorded events and tool results when execution matters, and interpret that
 evidence separately.
 
-The default JSONL output includes the message ID, source line, timestamp, turn ID,
-text, and association status; `--message` selects exact IDs and includes the
-available final answer text. IDs use the original user item ID when available;
-`line:N` is a stable fallback while the session file is append-only. IDs are
-scoped to the session. A message with attachments may have empty text: the tool
-does not extract images or other non-text content.
+Compact is the default output for one or more session IDs; `--compact` is an
+equivalent shortcut. Explicit `--format json` and `--format jsonl` keep their
+machine-readable transcript records unchanged. Those formats include the message
+ID, source line, timestamp, turn ID, text, and association status; `--message`
+selects exact IDs and includes the available final answer text. IDs use the
+original user item ID when available; `line:N` is a stable append-only fallback.
+IDs are scoped to the session. A message with attachments may have empty text:
+images and other non-text content are not extracted.
 
 `matched` means exactly one user message and one final in a recorded turn, not
 proof that the answer fulfilled the request. `ambiguous_shared_turn` means
@@ -211,11 +215,48 @@ user-role messages are excluded when they lack user provenance. Malformed lines
 are counted on stderr. No data is sent over the network. The reader supports
 JSONL, gzip, and zstd using the same local sources as `fetch`.
 
-Use `--format compact` to render chronological `---USER` / `---AGENT` blocks
-without JSON metadata or tool output. It retains full extracted text without
-display truncation, labels ambiguous answers as candidates, and keeps missing or
-interrupted status in the agent marker. Non-text content such as images is not
-extracted. JSON and JSONL formats keep their existing behavior.
+Compact renders chronological `---USER` / `---AGENT` blocks, then optional
+`---GIT-COMMANDS` and `---REPOSITORY-ACTIVITY` blocks. The event families stay
+separate from dialogue and from each other; read-only Scout does not mutate a
+repository or send data over the network. GitHub activity comes only from
+recorded GitHub connector calls or explicit supported `gh issue` / `gh pr` /
+`gh api` commands in the selected session. Tool-call text alone is an attempt,
+not confirmation that a remote object changed. The `requested-by` actor remains
+unknown unless the log records it; a hosted author is shown only when explicit
+author metadata is present.
+
+`--git-commands {none,summary,all}` defaults to `summary`, which shows known
+state-changing Git verbs; `all` also shows recognized read-only Git commands.
+Each event retains the session cwd, exact invocation cwd, command-level cwd when
+unambiguously evidenced, Git `-C` / `--git-dir` / `--work-tree` overrides, and a
+locally resolved repository root when available. Invocation cwd is never filled
+from session cwd. A simple leading `cd DIR && git ...` or `pushd DIR && git ...`
+is shown as command cwd; complex shell expressions remain unparsed. Unresolvable
+paths remain `unknown` with a coverage warning.
+
+`--repository-activity {none,summary,all}` also defaults to `summary` and shows
+recorded state-changing issue / pull-request lifecycle and comment calls. `all`
+adds recognized reads. Each record keeps its source line/event/call/turn, remote
+owner/repository/object identity, operation, URL, recorded author when available,
+attempt, and result/confirmation evidence. Commit metadata is not rendered as a
+hosted comment. Partial or absent evidence remains unknown; identity is never
+filled from prose, time proximity, the current repository, or an unverified
+command. Unsupported shell syntax and GitHub API calls are left unclassified.
+
+`--comment-text {none,summary,full}` defaults to `summary`: comment bodies are
+shown as bounded previews, hidden, or shown in full only when requested. All
+modes redact credential-like values, including explicit `full`. Issue/PR title
+and body fields are shown only when present in recorded call arguments/results;
+bodies are bounded and redacted. In compact output, successful `exit_code=0`
+and `Success` / `completed` statuses are omitted. Nonzero codes and recorded
+non-success statuses are preserved separately. If a recorded status conflicts
+with an exit code, both values (including a conflicting zero code) are retained
+with `result_conflict=true`; evidence is never normalized.
+
+Compact dialogue retains complete extracted text without display truncation and
+labels ambiguous answers as candidates; missing/interrupted status stays in the
+agent marker. JSON and JSONL formats keep their existing behavior and do not add
+the compact activity sections.
 
 With multiple explicitly supplied session IDs, the default is compact titled
 sections in argument order; duplicate IDs are retained. Each section includes

@@ -34,6 +34,31 @@ def final(turn, text):
             'internal_chat_message_metadata_passthrough': {'turn_id': turn}}}
 
 
+def tool_call(name, call_id, arguments, turn='turn-activity'):
+    return {'type': 'response_item', 'payload': {
+        'type': 'function_call', 'name': name, 'call_id': call_id,
+        'arguments': json.dumps(arguments),
+        'internal_chat_message_metadata_passthrough': {'turn_id': turn},
+    }}
+
+
+def tool_output(call_id, output, turn='turn-activity'):
+    return {'type': 'response_item', 'payload': {
+        'type': 'function_call_output', 'call_id': call_id, 'output': output,
+        'internal_chat_message_metadata_passthrough': {'turn_id': turn},
+    }}
+
+
+def command_result(call_id, *, cwd=None, status=None, exit_code=None, command=None, turn='turn-activity'):
+    item = {'type': 'CommandExecution', 'id': call_id}
+    for key, value in {'cwd': cwd, 'status': status, 'exit_code': exit_code, 'command': command}.items():
+        if value is not None:
+            item[key] = value
+    return {'type': 'response_item', 'payload': {
+        **item, 'internal_chat_message_metadata_passthrough': {'turn_id': turn},
+    }}
+
+
 class TranscriptTests(unittest.TestCase):
     def run_events(self, events, suffix='.jsonl'):
         with tempfile.TemporaryDirectory() as d:
@@ -147,6 +172,14 @@ class TranscriptTests(unittest.TestCase):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     args = scout.build_parser().parse_args(['transcript', 'session'])
+                    self.assertEqual(args.func(args), 0)
+                self.assertIn('---USER [u; matched]', out.getvalue())
+                self.assertIn('---AGENT\nThe complete response.', out.getvalue())
+                self.assertNotIn('tool secret', out.getvalue())
+
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    args = scout.build_parser().parse_args(['transcript', 'session', '--format', 'jsonl'])
                     self.assertEqual(args.func(args), 0)
                 legacy = json.loads(out.getvalue())
                 self.assertNotIn('final_answers', legacy)
@@ -477,12 +510,285 @@ class TranscriptTests(unittest.TestCase):
     def test_transcript_help_describes_batch_sections_and_results(self):
         help_text = ' '.join(scout.build_parser()._subparsers._group_actions[0].choices['transcript'].format_help().split())
         for expected in ('ordered compact sections', 'exit nonzero', 'full session ID',
+                         'defaults to compact', '--compact', '--git-commands',
+                         '--repository-activity', '--comment-text',
                          'codex://threads/<session-', 'Desktop link', 'per ID',
                          'local paths may be scanned to resolve them',
                          'Rootness/independence is a caller precondition',
                          'does not automatically enumerate IDs or traverse/merge a session tree',
                          'Batch IDs containing non-printable characters are rejected with a usage error'):
             self.assertIn(expected, help_text)
+
+    def test_compact_defaults_to_activity_blocks_and_preserves_machine_formats(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root_a = Path(directory) / 'repo-a'
+            root_b = Path(directory) / 'repo-b'
+            root_a.mkdir(); root_b.mkdir()
+            subprocess.run(['git', 'init', '-q', str(root_a)], check=True)
+            subprocess.run(['git', 'init', '-q', str(root_b)], check=True)
+            path = Path(directory) / 'session.jsonl'
+            events = [
+                {'type': 'session_meta', 'payload': {'id': 'session', 'cwd': str(root_a)}},
+                user('request', 'turn-activity', 'please inspect'), final('turn-activity', 'done'),
+                tool_call('exec_command', 'call-read', {'cmd': f'git -C {root_b} status --short', 'cwd': str(root_a)}),
+                command_result('call-read', cwd=f'file://{root_a}', status='completed', exit_code=0),
+                tool_call('exec_command', 'call-write', {'cmd': f'git -C {root_b} commit --allow-empty -m synthetic', 'cwd': str(root_a)}),
+                command_result('call-write', cwd=f'file://{root_a}', status='completed', exit_code=0),
+            ]
+            path.write_text(''.join(json.dumps(value) + '\n' for value in events))
+            with mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    args = scout.build_parser().parse_args(['transcript', 'session'])
+                    self.assertEqual(args.func(args), 0)
+                compact = out.getvalue()
+                self.assertIn('---USER [request; matched]', compact)
+                self.assertIn('---AGENT\ndone', compact)
+                self.assertIn('---GIT-COMMANDS', compact)
+                self.assertIn('repo-root=' + str(root_b.resolve()), compact)
+                self.assertIn('session-cwd=' + str(root_a.resolve()), compact)
+                self.assertIn('invocation-cwd=' + str(root_a.resolve()), compact)
+                self.assertIn('git -C ' + str(root_b) + ' commit', compact)
+                self.assertNotIn('exit_code=0', compact)
+                self.assertEqual(compact.count('git -C '), 1)
+
+                all_output = io.StringIO()
+                with contextlib.redirect_stdout(all_output):
+                    args = scout.build_parser().parse_args(['transcript', 'session', '--git-commands', 'all'])
+                    self.assertEqual(args.func(args), 0)
+                self.assertIn('git -C ' + str(root_b) + ' status', all_output.getvalue())
+
+                none_output = io.StringIO()
+                with contextlib.redirect_stdout(none_output):
+                    args = scout.build_parser().parse_args(['transcript', 'session', '--git-commands', 'none'])
+                    self.assertEqual(args.func(args), 0)
+                self.assertNotIn('---GIT-COMMANDS', none_output.getvalue())
+
+                json_output = io.StringIO()
+                with contextlib.redirect_stdout(json_output):
+                    args = scout.build_parser().parse_args(['transcript', 'session', '--format', 'json'])
+                    self.assertEqual(args.func(args), 0)
+                self.assertIsInstance(json.loads(json_output.getvalue()), list)
+                self.assertNotIn('---GIT-COMMANDS', json_output.getvalue())
+
+                compact_alias = io.StringIO()
+                with contextlib.redirect_stdout(compact_alias):
+                    args = scout.build_parser().parse_args(['transcript', 'session', '--compact'])
+                    self.assertEqual(args.func(args), 0)
+                self.assertIn('---GIT-COMMANDS', compact_alias.getvalue())
+
+    def test_git_context_overrides_command_cwd_and_unknown_cwd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worktree = Path(directory) / 'worktree'
+            worktree.mkdir()
+            subprocess.run(['git', 'init', '-q', str(worktree)], check=True)
+            path = Path(directory) / 'session.jsonl'
+            events = [
+                {'type': 'session_meta', 'payload': {'id': 'session', 'cwd': '/session/root'}},
+                tool_call('exec_command', 'call-cd', {'cmd': f'cd {worktree} && git status', 'cwd': '/invocation/root'}),
+                tool_call('exec_command', 'call-override', {'cmd': f'git --git-dir {worktree}/.git --work-tree {worktree} status', 'cwd': '/other/root'}),
+                tool_call('exec_command', 'call-unknown', {'cmd': 'git status'}),
+                tool_call('exec_command', 'call-complex', {'cmd': 'cd /tmp; git status', 'cwd': '/invocation/root'}),
+            ]
+            path.write_text(''.join(json.dumps(value) + '\n' for value in events))
+            with mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                output, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(err):
+                    args = scout.build_parser().parse_args(['transcript', 'session', '--git-commands', 'all'])
+                    self.assertEqual(args.func(args), 0)
+                rendered = output.getvalue()
+                self.assertIn('command-cwd=' + str(worktree.resolve()), rendered)
+                self.assertIn('git-dir=' + str((worktree / '.git').resolve()), rendered)
+                self.assertIn('work-tree=' + str(worktree.resolve()), rendered)
+                self.assertIn('call-unknown', rendered)
+                self.assertIn('invocation-cwd=unknown', rendered)
+                self.assertNotIn('call-complex', rendered)
+                self.assertIn('target repository remains unknown', rendered)
+                self.assertEqual(err.getvalue(), '')
+
+    def test_hosted_repository_activity_separates_objects_comments_and_outcomes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'session.jsonl'
+            events = [
+                {'type': 'session_meta', 'payload': {'id': 'session', 'cwd': '/session/root'}},
+                user('request', 'turn-activity', 'Please update repository'), final('turn-activity', 'Recorded.'),
+                tool_call('mcp__codex_apps__github_create_issue', 'issue-create', {
+                    'owner': 'example', 'repo': 'project', 'title': 'Synthetic issue',
+                    'body': 'issue body with token=issue-secret-value',
+                }),
+                tool_output('issue-create', json.dumps({'status': 'completed', 'url': 'https://github.com/example/project/issues/17',
+                                                        'number': 17, 'author': {'login': 'maintainer'}})),
+                tool_call('mcp__codex_apps__github_update_issue', 'issue-close', {
+                    'owner': 'example', 'repo': 'project', 'issue_number': 17, 'state': 'closed',
+                }),
+                tool_call('mcp__codex_apps__github_create_pull_request', 'pr-create', {
+                    'owner': 'example', 'repo': 'project', 'title': 'Synthetic PR', 'head': 'feature', 'base': 'main',
+                }),
+                tool_call('mcp__codex_apps__github_add_comment_to_issue', 'issue-comment', {
+                    'owner': 'example', 'repo': 'project', 'issue_number': 17,
+                    'body': 'First comment. token=comment-secret-value and https://alice:pw@example.com/path Second sentence.',
+                }),
+                tool_call('mcp__codex_apps__github_fetch_issue', 'issue-read', {
+                    'owner': 'example', 'repo': 'project', 'issue_number': 17,
+                }),
+            ]
+            path.write_text(''.join(json.dumps(value) + '\n' for value in events))
+            with mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    args = scout.build_parser().parse_args(['transcript', 'session'])
+                    self.assertEqual(args.func(args), 0)
+                summary = output.getvalue()
+                self.assertIn('---REPOSITORY-ACTIVITY', summary)
+                self.assertIn('artifact=issue; operation=create', summary)
+                self.assertIn('artifact=issue; operation=close', summary)
+                self.assertIn('artifact=pull_request; operation=create', summary)
+                self.assertIn('object_id=17', summary)
+                self.assertIn('recorded-status=unknown', summary)
+                self.assertIn('author=maintainer', summary)
+                self.assertIn('comment: First comment.', summary)
+                self.assertIn('Second sentence.', summary)
+                self.assertNotIn('comment-secret-value', summary)
+                self.assertNotIn('issue-secret-value', summary)
+                self.assertNotIn('alice:pw', summary)
+                self.assertNotIn('issue-read', summary)  # reads are opt-in
+                self.assertIn('requested-by=unknown', summary)
+
+                hidden_comments = io.StringIO()
+                with contextlib.redirect_stdout(hidden_comments):
+                    args = scout.build_parser().parse_args(['transcript', 'session', '--comment-text', 'none'])
+                    self.assertEqual(args.func(args), 0)
+                self.assertNotIn('comment: First', hidden_comments.getvalue())
+
+                full_comments = io.StringIO()
+                with contextlib.redirect_stdout(full_comments):
+                    args = scout.build_parser().parse_args(['transcript', 'session', '--comment-text', 'full'])
+                    self.assertEqual(args.func(args), 0)
+                self.assertIn('Second sentence.', full_comments.getvalue())
+                self.assertNotIn('comment-secret-value', full_comments.getvalue())
+
+                all_activity = io.StringIO()
+                with contextlib.redirect_stdout(all_activity):
+                    args = scout.build_parser().parse_args(['transcript', 'session', '--repository-activity', 'all'])
+                    self.assertEqual(args.func(args), 0)
+                self.assertIn('issue-read', all_activity.getvalue())
+
+                no_activity = io.StringIO()
+                with contextlib.redirect_stdout(no_activity):
+                    args = scout.build_parser().parse_args(['transcript', 'session', '--repository-activity', 'none'])
+                    self.assertEqual(args.func(args), 0)
+                self.assertNotIn('---REPOSITORY-ACTIVITY', no_activity.getvalue())
+
+    def test_command_exit_status_failures_unknown_and_conflicts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / 'repo'
+            repo.mkdir()
+            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            path = Path(directory) / 'session.jsonl'
+            events = [
+                {'type': 'session_meta', 'payload': {'id': 'session', 'cwd': str(repo)}},
+                tool_call('exec_command', 'status-only-failure', {'cmd': 'git commit --allow-empty', 'cwd': str(repo)}),
+                command_result('status-only-failure', cwd=str(repo), status='failed'),
+                tool_call('exec_command', 'conflicting', {'cmd': 'git push', 'cwd': str(repo)}),
+                command_result('conflicting', cwd=str(repo), status='completed', exit_code=9),
+                tool_call('exec_command', 'zero-success', {'cmd': 'git add file', 'cwd': str(repo)}),
+                command_result('zero-success', cwd=str(repo), status='Success', exit_code=0),
+                tool_call('exec_command', 'zero-conflict', {'cmd': 'git push', 'cwd': str(repo)}),
+                command_result('zero-conflict', cwd=str(repo), status='failed', exit_code=0),
+                tool_call('exec_command', 'unknown', {'cmd': 'git merge feature', 'cwd': str(repo)}),
+            ]
+            path.write_text(''.join(json.dumps(value) + '\n' for value in events))
+            with mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    args = scout.build_parser().parse_args(['transcript', 'session'])
+                    self.assertEqual(args.func(args), 0)
+                rendered = output.getvalue()
+                self.assertIn('status=failed', rendered)
+                self.assertIn('status=completed; exit_code=9; result_conflict=true', rendered)
+                self.assertIn('status=failed; exit_code=0; result_conflict=true', rendered)
+                zero_success = next(line for line in rendered.splitlines() if 'call_id=zero-success' in line)
+                self.assertNotIn('exit_code=0', zero_success)
+                self.assertNotIn('status=Success', rendered)
+                self.assertIn('call_id=unknown', rendered)
+                self.assertNotIn('status=unknown', rendered)
+
+    def test_activity_output_redacts_credentials_and_preserves_event_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'session.jsonl'
+            events = [
+                {'type': 'session_meta', 'payload': {'id': 'session'}},
+                tool_call('exec_command', 'git-first', {'cmd': 'git push https://alice:secret@example.com/repo token=my-token-value'}),
+                tool_call('mcp__codex_apps__github_add_comment_to_issue', 'comment-second', {
+                    'owner': 'example', 'repo': 'project', 'issue_number': 1,
+                    'body': 'Bearer secret-token-value',
+                }),
+            ]
+            path.write_text(''.join(json.dumps(value) + '\n' for value in events))
+            with mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    args = scout.build_parser().parse_args(['transcript', 'session', '--git-commands', 'all'])
+                    self.assertEqual(args.func(args), 0)
+                rendered = output.getvalue()
+                self.assertLess(rendered.index('---GIT-COMMANDS'), rendered.index('---REPOSITORY-ACTIVITY'))
+                for secret in ('alice:secret', 'my-token-value', 'secret-token-value'):
+                    self.assertNotIn(secret, rendered)
+
+    def test_github_cli_issue_pr_and_commit_comment_events_are_explicit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'session.jsonl'
+            events = [
+                {'type': 'session_meta', 'payload': {'id': 'session', 'cwd': '/must/not/be/used'}},
+                command_result('issue-create', status='completed', exit_code=0,
+                               command='gh issue create --repo example/project --title "New issue" --body "issue body"'),
+                command_result('issue-close', status='failed', exit_code=1,
+                               command='gh issue close 17 --repo example/project'),
+                command_result('pr-comment', status='completed', exit_code=0,
+                               command='gh pr comment 23 --repo example/project --body "PR comment"'),
+                command_result('commit-comment', status='completed', exit_code=0,
+                               command='gh api repos/example/project/commits/abc123/comments --method POST -f body="commit comment"'),
+                command_result('api-comment', status='completed', exit_code=0,
+                               command='gh api repos/example/project/issues/17/comments -f body="issue API comment"'),
+                command_result('issue-result', status='completed', exit_code=0,
+                               command='gh issue create --repo example/project --title "Confirmed"',
+                               cwd='/unrelated', turn='turn-result'),
+            ]
+            # The command execution result field is the command source in this
+            # fixture; the captured output contains only a stable created URL.
+            events[1]['payload']['aggregated_output'] = 'https://github.com/example/project/issues/17\n'
+            path.write_text(''.join(json.dumps(value) + '\n' for value in events))
+            with mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    args = scout.build_parser().parse_args(['transcript', 'session', '--repository-activity', 'all'])
+                    self.assertEqual(args.func(args), 0)
+                rendered = output.getvalue()
+                self.assertIn('artifact=issue; operation=create', rendered)
+                self.assertIn('artifact=issue; operation=close', rendered)
+                self.assertIn('artifact=pull_request_comment; operation=comment', rendered)
+                self.assertIn('artifact=commit_comment; operation=comment', rendered)
+                self.assertIn('artifact=issue_or_pull_request_comment; operation=comment', rendered)
+                self.assertIn('repository=project', rendered)
+                self.assertIn('url=https://github.com/example/project/issues/17', rendered)
+                self.assertIn('status=failed', rendered)
+                self.assertIn('exit_code=1', rendered)
+                # The session cwd is recorded separately, never used as target repo.
+                self.assertIn('session-cwd=/must/not/be/used', rendered)
+                self.assertIn('repo-root=unknown', rendered)
+                self.assertIn('owner=example; repository=project', rendered)
+
+    def test_transcript_activity_modes_validate_and_compact_alias_conflicts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'session.jsonl'
+            path.write_text(json.dumps(user('u', 't', 'hello')) + '\n')
+            with mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    args = scout.build_parser().parse_args(['transcript', 'session', '--format', 'json', '--compact'])
+                    self.assertEqual(args.func(args), 2)
+                self.assertEqual(out.getvalue(), '')
+                self.assertIn('--compact cannot be combined', err.getvalue())
 
 
 class SessionOverviewTests(unittest.TestCase):
