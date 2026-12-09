@@ -3,6 +3,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -18,7 +19,10 @@ LOADER.exec_module(scout)
 
 
 def git(root, *args):
-    return subprocess.run(["git", "-C", str(root), *args], check=True,
+    env = os.environ.copy()
+    env["GIT_AUTHOR_DATE"] = "2001-01-01T00:00:00+00:00"
+    env["GIT_COMMITTER_DATE"] = "2001-01-01T00:00:00+00:00"
+    return subprocess.run(["git", "-C", str(root), *args], check=True, env=env,
                           capture_output=True, text=True).stdout.strip()
 
 
