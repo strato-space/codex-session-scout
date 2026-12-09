@@ -1937,6 +1937,488 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
     return git_events, hosted_events, warnings
 
 
+_COMMIT_SHA_RE = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])")
+_SESSION_TRAILER_NAMES = {"codex-session", "codex-session-id", "session-id", "checkpoint-session"}
+_GIT_COMMIT_REF_COMMANDS = {
+    "show", "log", "diff", "rev-parse", "rev-list", "cat-file", "merge-base",
+    "merge", "rebase", "cherry-pick", "revert", "reset", "checkout",
+}
+_GIT_COMMIT_OUTPUT_COMMANDS = _GIT_COMMIT_REF_COMMANDS | {"commit"}
+
+
+def _git_subcommand_index(argv: list[str]) -> int | None:
+    """Find Git's operation after supported global options, without executing it."""
+    if not argv or Path(argv[0]).name != "git":
+        return None
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        if arg in {"-C", "--git-dir", "--work-tree", "-c"}:
+            index += 2
+        elif arg.startswith(("-C", "--git-dir=", "--work-tree=")) or arg in {
+            "--no-pager", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
+        }:
+            index += 1
+        elif arg.startswith("-"):
+            index += 1
+        else:
+            return index
+    return None
+
+
+def _recorded_commit_shas(argv: list[str], output_values: list[object]) -> list[tuple[str, str]]:
+    """Extract exact-looking SHA evidence only from Git operands or recognizable output lines."""
+    found = []
+    command_index = _git_subcommand_index(argv)
+    verb = argv[command_index] if command_index is not None else None
+    if command_index is not None and verb in _GIT_COMMIT_REF_COMMANDS:
+        operands = argv[command_index + 1:]
+        if "--" in operands:
+            operands = operands[:operands.index("--")]
+        for token in operands:
+            if _COMMIT_SHA_RE.fullmatch(token):
+                found.append((token.lower(), "recorded-command-argument"))
+    if verb not in _GIT_COMMIT_OUTPUT_COMMANDS:
+        return list(dict.fromkeys(found))
+    output_mode = None
+    if verb in {"rev-parse", "rev-list"}:
+        output_mode = "bare-sha"
+    elif verb == "commit":
+        output_mode = "commit-summary"
+    elif verb in {"show", "log"}:
+        operands = argv[command_index + 1:] if command_index is not None else []
+        show_file = verb == "show" and any(
+            ":" in argument for argument in operands
+            if not argument.startswith("-")
+        )
+        if not show_file:
+            custom_format = any(argument.startswith(("--format", "--pretty")) or argument == "--oneline"
+                                for argument in operands)
+            if any(argument in {"--oneline", "--format=oneline", "--pretty=oneline"} for argument in operands):
+                output_mode = "oneline"
+            elif custom_format and any(argument in {"--format=%H", "--pretty=%H", "--format=format:%H", "--pretty=format:%H"}
+                                       for argument in operands):
+                output_mode = "bare-sha"
+            elif not custom_format:
+                output_mode = "commit-header"
+    if output_mode is None:
+        return list(dict.fromkeys(found))
+    for raw in output_values:
+        if isinstance(raw, dict):
+            raw = raw.get("aggregated_output")
+        if not isinstance(raw, str):
+            continue
+        for line in raw.splitlines():
+            match = None
+            if output_mode == "commit-header":
+                match = re.fullmatch(r"commit\s+([0-9a-fA-F]{7,40})(?:\s+.*)?", line)
+            elif output_mode == "bare-sha":
+                match = re.fullmatch(r"\s*([0-9a-fA-F]{7,40})\s*", line)
+            elif output_mode == "oneline":
+                match = re.fullmatch(r"\s*([0-9a-fA-F]{7,40})(?:\s+.*)?", line)
+            elif output_mode == "commit-summary":
+                match = re.search(r"\[[^\]\r\n]*\s([0-9a-fA-F]{7,40})\]\s+", line)
+            if match:
+                found.append((match.group(1).lower(), "recorded-command-output"))
+    return list(dict.fromkeys(found))
+
+
+def _session_git_evidence(path: Path, session_id: str) -> tuple[str | None, list[dict], list[str]]:
+    """Project per-command Git evidence; session cwd is recorded, never used as fallback."""
+    session_cwd = None
+    groups = {}
+    warnings = []
+    try:
+        with open_transcript_text(path) as stream:
+            for line_number, line in enumerate(stream, 1):
+                try:
+                    event = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                payload = event.get("payload") or {}
+                if event.get("type") == "session_meta" and session_cwd is None:
+                    session_cwd = _local_path(find_path_hint(payload))
+                parsed = _tool_item_and_kind(event)
+                if not parsed:
+                    continue
+                item, kind = parsed
+                call_id = _call_identity(item, kind)
+                key = call_id or f"unpaired:{line_number}"
+                trace = groups.setdefault(key, {
+                    "call_id": call_id, "inputs": [], "outputs": [], "executions": [],
+                    "refs": [], "turns": [],
+                })
+                turn_id = conversation_turn_id(item) or conversation_turn_id(payload)
+                if turn_id and turn_id not in trace["turns"]:
+                    trace["turns"].append(turn_id)
+                trace["refs"].append({
+                    "session_id": session_id, "line": line_number,
+                    "event_id": str(item.get("id") or f"line:{line_number}"),
+                    "call_id": call_id, "kind": kind, "turn_id": turn_id or None,
+                })
+                if kind == "function_call":
+                    obs = {"tool": item.get("name"), "args": _tool_arguments(item.get("arguments"))}
+                    if obs not in trace["inputs"]:
+                        trace["inputs"].append(obs)
+                elif kind == "function_call_output":
+                    trace["outputs"].append(item.get("output"))
+                else:
+                    trace["executions"].append({
+                        field: item.get(field) for field in (
+                            "command", "cwd", "working_directory", "status", "exit_code", "aggregated_output",
+                        )
+                    })
+    except (OSError, EOFError, subprocess.SubprocessError) as exc:
+        return session_cwd, [], [f"Session evidence unavailable: {redact_log_detail(exc, 200)}"]
+
+    evidence = []
+    root_cache = {}
+    for trace in groups.values():
+        call_id = trace["call_id"] or f"line:{trace['refs'][0]['line']}"
+        cross_turn = len(trace["turns"]) > 1
+        conflicting_results = len(trace["executions"]) > 1
+        if cross_turn:
+            warnings.append(f"Call {call_id} spans turns; result evidence is not paired.")
+        if conflicting_results:
+            warnings.append(f"Call {call_id} has multiple recorded command results; outcome is conflicted.")
+        if len(trace["inputs"]) > 1:
+            warnings.append(f"Call {call_id} has conflicting command inputs; it was not classified.")
+            continue
+        input_record = trace["inputs"][0] if trace["inputs"] else {}
+        args = input_record.get("args") if isinstance(input_record.get("args"), dict) else {}
+        tool = input_record.get("tool")
+        execution = trace["executions"][0] if not cross_turn and len(trace["executions"]) == 1 else None
+        command = execution.get("command") if execution else None
+        command = command or _tool_input_command(input_record.get("args"), tool)
+        invocation_cwd = None
+        if execution:
+            invocation_cwd = execution.get("cwd") or execution.get("working_directory")
+        if not invocation_cwd:
+            invocation_cwd = next((args.get(key) for key in ("working_directory", "cwd", "workdir")
+                                   if isinstance(args.get(key), str)), None)
+        invocation_cwd = _local_path(invocation_cwd)
+        raw_command, argv, command_cwd = _shell_invocation(command)
+        git = _git_details(argv, invocation_cwd, command_cwd, root_cache) if argv else None
+        if not git:
+            continue
+        if not git.get("repo_root"):
+            git["repo_root"] = _fallback_repository_root(git)
+        outputs = [] if cross_turn else trace["outputs"] + ([execution] if execution else [])
+        exit_code = execution.get("exit_code") if execution else None
+        status = execution.get("status") if execution else None
+        status_value = status.casefold() if isinstance(status, str) else ""
+        status_success = status_value in {"success", "succeeded", "completed", "complete"}
+        status_failure = bool(re.search(r"fail|error|exception|cancel|timeout", status_value))
+        code_conflict = isinstance(exit_code, int) and not isinstance(exit_code, bool) and (
+            (exit_code == 0 and status_failure) or (exit_code != 0 and status_success)
+        )
+        result_conflict = cross_turn or conflicting_results or code_conflict
+        successful = not result_conflict and (
+            (isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code == 0)
+            or status_value in {"success", "succeeded"}
+        )
+        failed = not result_conflict and (
+            (isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0)
+            or status_failure
+        )
+        outcome = "conflict" if result_conflict else ("success" if successful else ("failure" if failed else "unknown"))
+        observed = _recorded_commit_shas(argv, outputs)
+        if observed and not git.get("repo_root"):
+            warnings.append(f"Git evidence at line {min(ref['line'] for ref in trace['refs'])} has commit ID(s) but no resolved invocation repository.")
+        if not git.get("repo_root"):
+            warnings.append(f"Git evidence at line {min(ref['line'] for ref in trace['refs'])} has unknown repository; session cwd was not substituted.")
+        evidence.append({
+            "call_id": trace["call_id"], "line": min(ref["line"] for ref in trace["refs"]),
+            "source_refs": trace["refs"], "command": redact_log_detail(raw_command),
+            "invocation_cwd": git.get("invocation_cwd"), "command_cwd": git.get("command_cwd"),
+            "explicit_git_c": git.get("explicit_git_c"), "explicit_git_dir": git.get("explicit_git_dir"),
+            "explicit_work_tree": git.get("explicit_work_tree"), "repository_root": git.get("repo_root"),
+            "verb": git.get("verb"), "outcome": outcome, "observed_shas": observed,
+        })
+    return session_cwd, evidence, warnings
+
+
+def _run_git_readonly(root: str, *arguments: str, timeout: int = 10) -> tuple[int, str, str]:
+    """Run an explicit local read-only Git query with inherited Git redirection removed."""
+    env = os.environ.copy()
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES", "GIT_PREFIX"):
+        env.pop(key, None)
+    try:
+        completed = subprocess.run(
+            ["git", "-C", root, *arguments], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout, check=False, env=env,
+        )
+        return completed.returncode, completed.stdout, completed.stderr
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, "", str(exc)
+
+
+def _fallback_repository_root(git: dict) -> str | None:
+    """Resolve explicit git-dir-only context, including a bare repository, without cwd inference."""
+    git_dir = git.get("explicit_git_dir")
+    if not git_dir:
+        return None
+    path = Path(git_dir)
+    try:
+        path = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if path.name == ".git":
+        return str(path.parent)
+    env = os.environ.copy()
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES", "GIT_PREFIX"):
+        env.pop(key, None)
+    try:
+        completed = subprocess.run(
+            ["git", "--git-dir", str(path), "rev-parse", "--is-bare-repository"],
+            capture_output=True, text=True, timeout=5, check=False, env=env,
+        )
+        if completed.returncode == 0 and completed.stdout.strip() == "true":
+            return str(path)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _commit_metadata(root: str, sha: str) -> dict:
+    """Resolve commit identity and diff/stat details from one exact local repository."""
+    result = {"repository_root": root, "sha": sha, "subject": None, "refs": None,
+              "changed_files": [], "changed_files_status": "unknown", "diff_stat": None,
+              "diff_stat_status": "unknown", "history_status": "unknown"}
+    code, resolved, _ = _run_git_readonly(root, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
+    if code != 0 or not re.fullmatch(r"[0-9a-fA-F]{40}", resolved.strip()):
+        result["history_status"] = "not-found-or-unavailable"
+        return result
+    full_sha = resolved.strip().lower()
+    result["sha"] = full_sha
+    code, detail, _ = _run_git_readonly(root, "show", "-s", "--format=%H%x1f%s%x1f%D", full_sha)
+    if code != 0:
+        result["history_status"] = "metadata-unavailable"
+        return result
+    pieces = detail.rstrip("\n").split("\x1f", 2)
+    result["subject"] = pieces[1] if len(pieces) > 1 else None
+    result["refs"] = pieces[2] or None if len(pieces) > 2 else None
+    if not result["refs"]:
+        branch_code, branch_text, _ = _run_git_readonly(root, "branch", "--all", "--contains", full_sha)
+        tag_code, tag_text, _ = _run_git_readonly(root, "tag", "--contains", full_sha)
+        refs = []
+        if branch_code == 0:
+            refs.extend(line.strip().lstrip("* ").strip() for line in branch_text.splitlines() if line.strip())
+        if tag_code == 0:
+            refs.extend(tag.strip() for tag in tag_text.splitlines() if tag.strip())
+        result["refs"] = ", ".join(dict.fromkeys(refs)) or None
+    code, files, _ = _run_git_readonly(root, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", full_sha)
+    if code == 0:
+        result["changed_files"] = [redact_log_detail(name, 1000) for name in files.split("\x00") if name]
+        result["changed_files_status"] = "verified"
+    code, stat_text, _ = _run_git_readonly(root, "show", "--no-ext-diff", "--no-textconv", "--stat", "--format=oneline", full_sha)
+    if code == 0:
+        result["diff_stat"] = "\n".join(redact_log_detail(line, 1000) for line in stat_text.splitlines())[:12000]
+        result["diff_stat_status"] = "verified"
+    result["history_status"] = "verified"
+    return result
+
+
+def _commit_trailer_links(root: str, session_ids: set[str], limit: int = 5000) -> tuple[list[dict], str | None]:
+    """Find only exact session IDs in recognized trailers of local commit messages."""
+    code, output, error = _run_git_readonly(
+        root, "log", "--all", f"--max-count={limit + 1}", "--format=%H%x1f%B%x1e", timeout=20,
+    )
+    if code != 0:
+        return [], redact_log_detail(error or f"git log exited {code}", 300)
+    matches = []
+    records = [record for record in output.split("\x1e") if record.strip()]
+    truncated = len(records) > limit
+    for record in records[:limit]:
+        sha, separator, message = record.lstrip("\n").partition("\x1f")
+        if not separator or not re.fullmatch(r"[0-9a-fA-F]{40}", sha.strip()):
+            continue
+        paragraphs = re.split(r"\n\s*\n", message.strip())
+        trailer_block = paragraphs[-1] if len(paragraphs) > 1 else ""
+        for line in trailer_block.splitlines():
+            match = re.fullmatch(r"([A-Za-z][A-Za-z0-9-]*):\s*(\S+)\s*", line)
+            if match and match.group(1).casefold() in _SESSION_TRAILER_NAMES and match.group(2) in session_ids:
+                matches.append({"session_id": match.group(2), "sha": sha.lower(),
+                                "trailer": match.group(1), "trailer_line": line.strip()})
+    warning = f"trailer history scan capped at {limit} commits; older matching trailers may not appear" if truncated else None
+    return matches, warning
+
+
+def run_changes(args: argparse.Namespace) -> int:
+    session_ids = args.session_id
+    for sha in args.commit:
+        if not re.fullmatch(r"(?i)[0-9a-f]{7,40}", sha):
+            print(f"changes: invalid commit ID {sha!r}; expected 7-40 hexadecimal characters", file=sys.stderr)
+            return 2
+    selected_root = None
+    if args.repo:
+        selected_path = _local_path(args.repo)
+        if not selected_path:
+            print("changes: --repo must name a concrete local path", file=sys.stderr)
+            return 2
+        code, root_output, error = _run_git_readonly(selected_path, "rev-parse", "--show-toplevel")
+        if code != 0:
+            print(f"changes: --repo is not a readable Git worktree: {redact_log_detail(error or selected_path, 300)}", file=sys.stderr)
+            return 2
+        selected_root = _local_path(root_output.strip())
+
+    sessions = []
+    root_sessions = {}
+    errors = 0
+    for session_id in session_ids:
+        path = find_session_by_id(args.source, session_id)
+        if not path:
+            sessions.append({"session_id": session_id, "session_cwd": None, "links": [],
+                             "gaps": ["session not found in selected local sources"]})
+            errors += 1
+            continue
+        session_cwd, evidence, warnings = _session_git_evidence(path, session_id)
+        roots = sorted({item["repository_root"] for item in evidence if item.get("repository_root")})
+        if selected_root:
+            root_sessions.setdefault(selected_root, set()).add(session_id)
+        for root in roots:
+            root_sessions.setdefault(root, set()).add(session_id)
+        sessions.append({"session_id": session_id, "path": str(path), "session_cwd": session_cwd,
+                         "evidence": evidence, "links": [], "gaps": warnings})
+
+    trailer_matches = []
+    metadata_cache = {}
+
+    def commit_metadata(root: str, sha: str) -> dict:
+        cache_key = (root, sha)
+        if cache_key not in metadata_cache:
+            metadata_cache[cache_key] = _commit_metadata(root, sha)
+        return metadata_cache[cache_key]
+
+    for root, ids in root_sessions.items():
+        found, failure = _commit_trailer_links(root, ids)
+        trailer_matches.extend((root, item) for item in found)
+        if failure:
+            for session in sessions:
+                if session["session_id"] in ids:
+                    session["gaps"].append(f"local commit history coverage gap in {root}: {failure}")
+
+    for session in sessions:
+        session_id = session["session_id"]
+        links = {}
+        for event in session.get("evidence", []):
+            root = event.get("repository_root")
+            for observed_sha, source in event.get("observed_shas", []):
+                metadata = commit_metadata(root, observed_sha) if root else None
+                canonical_sha = metadata["sha"] if metadata and metadata["history_status"] == "verified" else observed_sha
+                key = (root, canonical_sha)
+                link = links.setdefault(key, {
+                    "association": "candidate", "repository_root": root, "sha": canonical_sha,
+                    "evidence": [], "changed_files": [], "changed_files_status": "unknown",
+                    "subject": None, "refs": None, "diff_stat": None,
+                    "diff_stat_status": "unknown", "history_status": "unknown",
+                })
+                link["evidence"].append({
+                    "kind": source, "line": event["line"], "call_id": event.get("call_id"),
+                    "command": event.get("command"), "invocation_cwd": event.get("invocation_cwd"),
+                    "command_cwd": event.get("command_cwd"), "explicit_git_c": event.get("explicit_git_c"),
+                    "explicit_git_dir": event.get("explicit_git_dir"), "explicit_work_tree": event.get("explicit_work_tree"),
+                    "outcome": event.get("outcome"), "source_refs": event.get("source_refs", []),
+                })
+                if metadata:
+                    for field in ("sha", "subject", "refs", "changed_files", "changed_files_status", "diff_stat", "diff_stat_status", "history_status"):
+                        link[field] = metadata[field]
+                    if metadata["history_status"] != "verified":
+                        session["gaps"].append(f"commit {observed_sha} could not be verified in recorded repository {root}")
+                    elif metadata["changed_files_status"] != "verified" or metadata["diff_stat_status"] != "verified":
+                        session["gaps"].append(f"diff/stat details unavailable for commit {metadata['sha']} in {root}")
+                if root and link["history_status"] == "verified" and event.get("outcome") == "success":
+                    link["association"] = "direct"
+        for root, matched in trailer_matches:
+            if matched["session_id"] != session_id:
+                continue
+            key = (root, matched["sha"])
+            link = links.setdefault(key, {"association": "direct", "repository_root": root,
+                "sha": matched["sha"], "evidence": [], "changed_files": [],
+                "changed_files_status": "unknown", "subject": None, "refs": None,
+                "diff_stat": None, "diff_stat_status": "unknown", "history_status": "unknown"})
+            link["association"] = "direct"
+            link["evidence"].append({"kind": "commit-trailer", "trailer": matched["trailer"],
+                                     "value": session_id, "trailer_line": matched["trailer_line"]})
+            metadata = commit_metadata(root, matched["sha"])
+            for field in ("sha", "subject", "refs", "changed_files", "changed_files_status", "diff_stat", "diff_stat_status", "history_status"):
+                link[field] = metadata[field]
+            if metadata["history_status"] != "verified":
+                session["gaps"].append(f"trailer-linked commit {matched['sha']} could not be inspected in {root}")
+            elif metadata["changed_files_status"] != "verified" or metadata["diff_stat_status"] != "verified":
+                session["gaps"].append(f"diff/stat details unavailable for trailer-linked commit {metadata['sha']} in {root}")
+
+        if args.commit:
+            roots = sorted({item.get("repository_root") for item in session.get("evidence", [])
+                            if item.get("repository_root")})
+            target_root = selected_root
+            if target_root is None and len(roots) == 1:
+                target_root = roots[0]
+            elif target_root is None and len(roots) > 1:
+                session["gaps"].append("user-selected commit is ambiguous across multiple recorded repositories; pass --repo")
+            elif target_root is None:
+                session["gaps"].append("user-selected commit cannot be resolved without a recorded repository or --repo")
+            for sha in args.commit:
+                if not target_root:
+                    continue
+                metadata = commit_metadata(target_root, sha)
+                canonical_sha = metadata["sha"] if metadata["history_status"] == "verified" else sha.lower()
+                key = (target_root, canonical_sha)
+                link = links.setdefault(key, {"association": "user-selected", "repository_root": target_root,
+                    "sha": canonical_sha, "evidence": [], "changed_files": [],
+                    "changed_files_status": "unknown", "subject": None, "refs": None,
+                    "diff_stat": None, "diff_stat_status": "unknown", "history_status": "unknown"})
+                link["association"] = "user-selected"
+                link["evidence"].append({"kind": "explicit-user-selection", "sha": sha.lower(),
+                                         "repo": selected_root or "single-recorded-repository"})
+                for field in ("sha", "subject", "refs", "changed_files", "changed_files_status", "diff_stat", "diff_stat_status", "history_status"):
+                    link[field] = metadata[field]
+                if metadata["history_status"] != "verified":
+                    session["gaps"].append(f"user-selected commit {sha} could not be verified in {target_root}")
+                elif metadata["changed_files_status"] != "verified" or metadata["diff_stat_status"] != "verified":
+                    session["gaps"].append(f"diff/stat details unavailable for user-selected commit {metadata['sha']} in {target_root}")
+        session["links"] = sorted(links.values(), key=lambda item: (item.get("repository_root") or "", item.get("sha") or ""))
+        if not session["links"]:
+            if not session.get("gaps"):
+                session["gaps"].append("no exact commit ID or recognized session trailer was observed")
+            session["association"] = "unlinked"
+        else:
+            session["association"] = "linked"
+
+    report = {"sessions": sessions, "scope": "read-only local Git history; no association by time, prose, or session cwd"}
+    if args.format == "json":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        for session in sessions:
+            print(f"SESSION {redact_log_detail(session['session_id'], 120)} [{session.get('association', 'unlinked')}]")
+            if session.get("session_cwd"):
+                print(f"  session-cwd (informational; not used for repo resolution): {redact_log_detail(session['session_cwd'], 500)}")
+            for event in session.get("evidence", []):
+                print(f"  Git evidence line={event['line']} repo={redact_log_detail(event.get('repository_root') or 'unknown', 500)} outcome={event['outcome']} cwd={redact_log_detail(event.get('invocation_cwd') or 'unknown', 500)} command={event['command']}")
+            for link in session.get("links", []):
+                print(f"  {link['association'].upper()} {link['sha']} repo={redact_log_detail(link.get('repository_root') or 'unknown', 500)}")
+                print(f"    subject={redact_log_detail(link.get('subject') or 'unknown', 500)} refs={redact_log_detail(link.get('refs') or 'unknown', 300)} history={link.get('history_status')}")
+                for evidence_item in link.get("evidence", []):
+                    if evidence_item.get("kind") == "commit-trailer":
+                        detail = evidence_item.get("trailer_line")
+                        print(f"    link-evidence=commit-trailer detail={redact_log_detail(detail, 500)}")
+                    elif evidence_item.get("kind") == "explicit-user-selection":
+                        print(f"    link-evidence=user-selected sha={evidence_item.get('sha')}")
+                    else:
+                        detail = evidence_item.get("command") or evidence_item.get("kind")
+                        print(f"    link-evidence={evidence_item.get('kind')} line={evidence_item.get('line', 'unknown')} detail={redact_log_detail(detail, 500)}")
+                print("    files=" + (", ".join(link.get("changed_files", [])) or "unknown"))
+                if link.get("diff_stat"):
+                    print("    diff-stat:\n" + "\n".join("      " + line for line in link["diff_stat"].splitlines()))
+            for gap in session.get("gaps", []):
+                print(f"  GAP {redact_log_detail(gap, 500)}")
+            if not session.get("evidence") and not session.get("links"):
+                print("  No exact commit linkage evidence recorded.")
+    return 1 if errors else 0
+
+
 def compact_transcript(records: list[dict], *, git_events: list[dict] | None = None,
                        hosted_events: list[dict] | None = None,
                        comment_text: str = "summary", warnings: list[str] | None = None) -> str:
@@ -5081,6 +5563,19 @@ def build_parser() -> argparse.ArgumentParser:
     transcript_parser.add_argument("--comment-text", choices=("none", "summary", "full"), default="summary",
                                    help="Hosted (and future Beads) comment body: none, redacted bounded preview (default), or full redacted text.")
     transcript_parser.set_defaults(func=run_transcript)
+
+    changes_parser = subparsers.add_parser(
+        "changes",
+        help="Link explicitly selected local sessions to evidenced local commits and diff stats.",
+        description="Read-only local session-to-commit view. Links require exact commit IDs, recognized session trailers, or explicit --commit selection; repositories are resolved per recorded Git command.",
+    )
+    changes_parser.add_argument("session_id", nargs="+", help="One or more explicitly selected session IDs.")
+    changes_parser.add_argument("--source", choices=SOURCE_CHOICES, default="all")
+    changes_parser.add_argument("--commit", action="append", default=[], metavar="SHA",
+                                help="Add a user-selected commit link; repeatable. Only exact hexadecimal IDs are accepted.")
+    changes_parser.add_argument("--repo", help="Explicit local Git repository for user-selected commits; never inferred from session cwd.")
+    changes_parser.add_argument("--format", choices=("text", "json"), default="text")
+    changes_parser.set_defaults(func=run_changes)
 
     conversation_parser = subparsers.add_parser(
         "conversation",

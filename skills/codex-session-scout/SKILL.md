@@ -179,6 +179,31 @@ uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcri
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID OTHER_SESSION_ID
 ```
 
+## Link sessions to local commits
+
+Use the read-only `changes` view for exact session/commit evidence:
+
+```bash
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout changes SESSION_ID
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout changes SESSION_ID OTHER_SESSION_ID --format json
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout changes SESSION_ID --commit FULL_OR_ABBREVIATED_SHA --repo /path/to/repo
+```
+
+`direct` links require a recognized exact session trailer in local commit history
+or an exact commit ID in a successful recorded Git operation and local history;
+this means explicit reference, not authorship or causation. `candidate` labels an
+exact observed ID whose outcome failed, conflicted, is unknown, or whose
+repository/history evidence is incomplete. `--commit` creates a `user-selected`
+link; when recorded repository
+evidence is ambiguous, pass `--repo`. The view reports repo root, commit SHA and
+subject, local ref decorations, changed files, diff-stat, and source event/trailer
+evidence. Repository lookup is per command invocation, including recorded Git
+`-C`, `--git-dir`, and `--work-tree`; session cwd is informational only and never
+a fallback. Trailer scanning is limited to 5,000 local commits per identified
+repository. No time, prose, subject, or current-repository inference is used; no
+logged command runs, repo mutates, or data uploads. The view gives diff-stat, not
+a full patch. Missing or ambiguous evidence remains unknown with a gap.
+
 Use `overview` when the user wants the first/final pair for a main session and
 its direct or nested subagents in one result:
 

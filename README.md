@@ -259,6 +259,38 @@ labels ambiguous answers as candidates; missing/interrupted status stays in the
 agent marker. JSON and JSONL formats keep their existing behavior and do not add
 the compact activity sections.
 
+## Link sessions to local commits
+
+Use `changes` to inspect only explicitly selected session IDs and their exact
+local commit evidence:
+
+```bash
+./codex-session-scout changes SESSION_ID
+./codex-session-scout changes SESSION_ID OTHER_SESSION_ID --format json
+./codex-session-scout changes SESSION_ID --commit FULL_OR_ABBREVIATED_SHA --repo /path/to/repo
+```
+
+Each linked commit reports its resolved repository root, exact SHA, subject,
+local branch/ref decorations when available, changed files, diff-stat, and the
+session event/trailer evidence. `direct` means an exact recognized session
+trailer or a verified exact commit ID in a successful recorded Git operation;
+it records a reference, not authorship or causation. `candidate` is an exact ID
+observed in an attempted operation whose outcome failed, conflicted, is unknown,
+or whose repository/local history is incomplete. Candidates are not confirmed
+links. `--commit` explicitly selects a user association and is labeled
+`user-selected`; if more than one recorded repository could contain it, pass
+`--repo` to disambiguate. No candidate is generated from time, subject, prose,
+or the current repository.
+
+Repository resolution uses each Git command's invocation cwd and recorded
+`-C`, `--git-dir`, and `--work-tree` overrides. Session cwd is shown only as
+context and never used as a repository fallback. Trailer scans run only in
+repositories identified by recorded Git invocations or explicitly selected
+with `--repo`; they inspect at most the newest 5,000 local commits. Missing
+cwd/repository/history/linkage remains unknown with a coverage gap. This command
+reads only local session files and Git history, does not execute logged commands,
+mutate repositories, or upload data. It reports diff-stat, not a full patch.
+
 With multiple explicitly supplied session IDs, the default is compact titled
 sections in argument order; duplicate IDs are retained. Each section includes
 the full copyable session ID, a `codex://threads/<session-id>` Desktop link, and
