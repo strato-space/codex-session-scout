@@ -4111,19 +4111,31 @@ def redact_log_detail(value: object, max_length: int = 700) -> str:
     """Bound and redact local diagnostic text before displaying it."""
     text = str(value or "").replace("\x00", " ").replace("\n", " ").replace("\r", " ")
     text = re.sub(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", " ", text)
-    text = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [REDACTED]", text)
-    # Environment-variable credentials commonly use provider prefixes, e.g.
-    # OPENAI_API_KEY and AWS_SECRET_ACCESS_KEY, rather than a standalone key name.
-    text = re.sub(
-        r'(?i)("?\b[A-Z][A-Z0-9_]*(?:KEY|TOKEN|PASSWORD|SECRET|CREDENTIALS?)\b"?\s*[:=]\s*)(?:"[^\"]*"|\'[^\']*\'|[^\s,;}]+)',
-        r"\1[REDACTED]",
-        text,
+    # Stop at JSON/string delimiters so adjacent fields are not consumed.
+    text = re.sub(r"(?i)\bBearer\s+([^\s,}\"']+)", "Bearer [REDACTED]", text)
+    # Support provider-prefixed environment variables plus common standalone
+    # credential keys, both bare assignments and quoted JSON-style keys.
+    credential_name = (
+        r'(?:[A-Z][A-Z0-9_]*(?:KEY(?:_ID)?|TOKEN|PASSWORD|SECRET|CREDENTIALS?)'
+        r'|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret'
+        r'|private[_-]?key|password|passwd|secret|token|authorization)'
     )
-    text = re.sub(
-        r"(?i)(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret|token|authorization)\b\s*[=:]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)",
-        r"\1[REDACTED]",
-        text,
+    assignment_pattern = re.compile(
+        rf'(?i)(?P<prefix>"?{credential_name}"?\s*[:=]\s*)'
+        r'(?:(?P<double_quote>")(?P<double_value>(?:\\.|[^"\\])*)(?P=double_quote)'
+        r"|'(?P<single_value>(?:\\.|[^'\\])*)'|(?P<bare_value>[^\s,;}]+))"
     )
+
+    def redact_assignment(match: re.Match) -> str:
+        if match.group("double_quote"):
+            value = '"[REDACTED]"'
+        elif match.group("single_value") is not None:
+            value = "'[REDACTED]'"
+        else:
+            value = "[REDACTED]"
+        return match.group("prefix") + value
+
+    text = assignment_pattern.sub(redact_assignment, text)
     text = re.sub(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@", r"\1[REDACTED]@", text)
     user_credential = r'(?:"[^"\s]*:[^"\s]*"|\'[^\'\s]*:[^\'\s]*\'|[^\s,;]+:[^\s,;]+)'
     text = re.sub(r"(?i)(--user|-u)(=)" + user_credential, r"\1=[REDACTED]", text)

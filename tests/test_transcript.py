@@ -718,10 +718,10 @@ class TranscriptTests(unittest.TestCase):
             path = Path(directory) / 'session.jsonl'
             events = [
                 {'type': 'session_meta', 'payload': {'id': 'session'}},
-                tool_call('exec_command', 'git-first', {'cmd': 'git push https://alice:secret@example.com/repo token=my-token-value --user=alice:cmd-equals-secret -u=bob:cmd-equals-secret AWS_SECRET_ACCESS_KEY=aws-command-secret OPENAI_API_KEY=openai-command-secret {"AWS_SECRET_ACCESS_KEY":"AKIAIOSFODNN7EXAMPLE","OPENAI_API_KEY":"nonprefixed-secret"}'}),
+                tool_call('exec_command', 'git-first', {'cmd': 'git push https://alice:secret@example.com/repo token=my-token-value --user=alice:cmd-equals-secret -u=bob:cmd-equals-secret AWS_SECRET_ACCESS_KEY=aws-command-secret OPENAI_API_KEY=openai-command-secret {"token":"command-token-secret","api_key":"command-api-key-secret","AWS_SECRET_ACCESS_KEY":"AKIAIOSFODNN7EXAMPLE","OPENAI_API_KEY":"nonprefixed-secret","AWS_ACCESS_KEY_ID":"AKIAIOSFODNN7EXAMPLE","ordinary":"keep this text"}'}),
                 tool_call('mcp__codex_apps__github_add_comment_to_issue', 'comment-second', {
                     'owner': 'example', 'repo': 'project', 'issue_number': 1,
-                    'body': 'Bearer secret-token-value --user=alice:comment-equals-secret -u=bob:comment-equals-secret AWS_SECRET_ACCESS_KEY=aws-comment-secret OPENAI_API_KEY=openai-comment-secret {"AWS_SECRET_ACCESS_KEY":"AKIAIOSFODNN7EXAMPLE","OPENAI_API_KEY":"nonprefixed-secret"}',
+                    'body': 'Bearer secret-token-value --user=alice:comment-equals-secret -u=bob:comment-equals-secret AWS_SECRET_ACCESS_KEY=aws-comment-secret OPENAI_API_KEY=openai-comment-secret {"token":"comment-token-secret","api_key":"comment-api-key-secret","AWS_SECRET_ACCESS_KEY":"AKIAIOSFODNN7EXAMPLE","OPENAI_API_KEY":"nonprefixed-secret","AWS_ACCESS_KEY_ID":"AKIAIOSFODNN7EXAMPLE","authorization":"Bearer abc","ordinary":"keep this text"}',
                 }),
             ]
             path.write_text(''.join(json.dumps(value) + '\n' for value in events))
@@ -737,8 +737,10 @@ class TranscriptTests(unittest.TestCase):
                 for secret in ('alice:secret', 'my-token-value', 'secret-token-value', 'aws-command-secret',
                                'openai-command-secret', 'aws-comment-secret', 'openai-comment-secret',
                                'AKIAIOSFODNN7EXAMPLE', 'nonprefixed-secret', 'cmd-equals-secret',
-                               'comment-equals-secret'):
+                               'comment-equals-secret', 'command-token-secret', 'command-api-key-secret',
+                               'comment-token-secret', 'comment-api-key-secret', 'Bearer abc'):
                     self.assertNotIn(secret, rendered)
+                self.assertIn('"ordinary":"keep this text"', rendered)
 
     def test_activity_reused_call_id_across_turns_does_not_pair_results(self):
         with tempfile.TemporaryDirectory() as directory:
