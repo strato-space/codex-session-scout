@@ -221,9 +221,10 @@ separate from dialogue and from each other; read-only Scout does not mutate a
 repository or send data over the network. GitHub activity comes only from
 recorded GitHub connector calls or explicit supported `gh issue` / `gh pr` /
 `gh api` commands in the selected session. Tool-call text alone is an attempt,
-not confirmation that a remote object changed. The `requested-by` actor remains
-unknown unless the log records it; a hosted author is shown only when explicit
-author metadata is present.
+not confirmation that a remote object changed. Actor fields distinguish the
+explicitly recorded requesting speaker, executing tool, and recorded Git/commit
+author; each remains unknown unless the log supplies it. Reused call IDs spanning
+turns are not paired and produce unknown/conflict result evidence with a warning.
 
 `--git-commands {none,summary,all}` defaults to `summary`, which shows known
 state-changing Git verbs; `all` also shows recognized read-only Git commands.

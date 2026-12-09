@@ -350,6 +350,9 @@ for hosted issue, pull-request, and comment events from recorded GitHub
 connector calls or supported `gh` CLI commands; `all` also includes recognized
 reads. `--comment-text {none,summary,full}` hides, previews, or explicitly shows
 comment text; credential-like values remain redacted in every mode.
+Git actors are distinct: `requested-by` is the recorded requesting speaker,
+`executor` is the recorded tool, and `recorded-git-author` appears only when
+author metadata is present in recorded output; missing actors display `unknown`.
 
 Each Git event separates session cwd, exact tool invocation cwd, command-level
 cwd when directly evidenced, Git `-C` / `--git-dir` / `--work-tree` overrides,
@@ -361,7 +364,9 @@ recorded command or connector arguments/results contain it; Scout does not infer
 the target from the current repository, prose, or time proximity. A recorded call
 is an attempt, not proof of a remote effect. Output includes source line/event/
 call/turn references, result status or unknown, and coverage warnings for missing
-local Git targets. No logged command is executed and no data is uploaded.
+local Git targets. Reused call IDs across turns are not paired and keep their
+result/confirmation unknown or conflicted. No logged command is executed and no
+data is uploaded.
 
 Compact preserves all extracted dialogue text without display truncation and
 labels ambiguous, interrupted, missing, or unlinked answers instead of

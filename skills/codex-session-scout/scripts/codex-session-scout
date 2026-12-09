@@ -1670,6 +1670,28 @@ def _explicit_result_status(values: list[object]) -> str | None:
     return statuses[0] if len(set(statuses)) == 1 and statuses else ("conflict" if len(set(statuses)) > 1 else None)
 
 
+def _recorded_git_author(values: list[object]) -> str | None:
+    """Return a Git/commit author only when it is explicitly present in an output."""
+    for value in values:
+        parsed = value
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except (TypeError, ValueError):
+                continue
+        if not isinstance(parsed, dict):
+            continue
+        commit = parsed.get("commit") if isinstance(parsed.get("commit"), dict) else parsed
+        author = commit.get("author") if isinstance(commit, dict) else None
+        if isinstance(author, dict):
+            name = author.get("name") or author.get("login")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+        elif isinstance(author, str) and author.strip():
+            return author.strip()
+    return None
+
+
 def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
                          include_all_hosted: bool = False) -> tuple[list[dict], list[dict], list[str]]:
     """Project only explicitly recorded root-session Git and GitHub tool events."""
@@ -1694,6 +1716,7 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
                     "call_id": call_id, "input_observations": [],
                     "function_outputs": [], "command_executions": [], "source_refs": [],
                     "function_statuses": [], "timestamps": [], "turn_ids": [], "lines": [],
+                    "requested_by": None,
                 })
                 payload = event.get("payload") or {}
                 turn_id = conversation_turn_id(item) or conversation_turn_id(payload)
@@ -1714,6 +1737,9 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
                     observation = {"tool_name": item.get("name"), "arguments": _tool_arguments(item.get("arguments"))}
                     if observation not in trace["input_observations"]:
                         trace["input_observations"].append(observation)
+                    speaker = item.get("speaker") or item.get("role") or payload.get("speaker") or payload.get("role")
+                    if isinstance(speaker, str) and speaker.strip():
+                        trace["requested_by"] = speaker.strip()
                     if isinstance(item.get("status"), str) and item.get("status"):
                         trace["function_statuses"].append(item["status"])
                 elif source_kind == "function_call_output":
@@ -1731,6 +1757,11 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
     git_events, hosted_events = [], []
     git_root_cache = {}
     for trace in groups.values():
+        cross_turn_reuse = len(trace["turn_ids"]) > 1
+        if cross_turn_reuse:
+            warnings.append(
+                f"Call {trace['call_id'] or 'line:'+str(min(trace['lines']))} spans multiple turns; inputs/results were not paired and confirmation is unknown."
+            )
         if len(trace["input_observations"]) > 1:
             warnings.append(f"Call {trace['call_id'] or 'line:'+str(min(trace['lines']))} has conflicting recorded inputs; activity was not classified.")
             continue
@@ -1739,7 +1770,7 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
         tool_name = input_observation.get("tool_name")
         command = None
         invocation_cwd = None
-        execution = trace["command_executions"][0] if len(trace["command_executions"]) == 1 else None
+        execution = trace["command_executions"][0] if not cross_turn_reuse and len(trace["command_executions"]) == 1 else None
         if execution:
             command = execution.get("command")
             invocation_cwd = execution.get("cwd") or execution.get("working_directory")
@@ -1752,23 +1783,23 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
         raw_command, argv, raw_command_cwd = _shell_invocation(command)
         git = _git_details(argv, invocation_cwd, raw_command_cwd, git_root_cache) if argv else None
         hosted_cli = _github_cli_activity(argv) if argv else None
-        results = trace["function_outputs"] + trace["command_executions"]
-        serialized_outputs = [json.dumps(value, sort_keys=True, ensure_ascii=False, default=str) for value in trace["function_outputs"]]
+        results = [] if cross_turn_reuse else trace["function_outputs"] + trace["command_executions"]
+        serialized_outputs = [] if cross_turn_reuse else [json.dumps(value, sort_keys=True, ensure_ascii=False, default=str) for value in trace["function_outputs"]]
         output_conflict = len(set(serialized_outputs)) > 1
         explicit_status = _explicit_result_status(results)
-        exit_codes = [item.get("exit_code") for item in trace["command_executions"]
+        exit_codes = [] if cross_turn_reuse else [item.get("exit_code") for item in trace["command_executions"]
                       if isinstance(item.get("exit_code"), int) and not isinstance(item.get("exit_code"), bool)]
-        statuses = trace["function_statuses"] + [item.get("status") for item in trace["command_executions"]
+        statuses = [] if cross_turn_reuse else trace["function_statuses"] + [item.get("status") for item in trace["command_executions"]
                                                    if isinstance(item.get("status"), str) and item.get("status")]
         unique_codes = list(dict.fromkeys(exit_codes))
         unique_statuses = list(dict.fromkeys(statuses))
         code = unique_codes[0] if len(unique_codes) == 1 else None
-        status = unique_statuses[0] if len(unique_statuses) == 1 else ("conflict" if len(unique_statuses) > 1 else explicit_status)
+        status = "conflict" if cross_turn_reuse else (unique_statuses[0] if len(unique_statuses) == 1 else ("conflict" if len(unique_statuses) > 1 else explicit_status))
         status_folded = status.casefold() if isinstance(status, str) else ""
         status_failed = bool(re.search(r"fail|error|exception|timeout|timed.?out|cancel", status_folded))
         status_success = status_folded in {"success", "succeeded", "completed", "complete"}
         result_conflict = bool(
-            len(unique_codes) > 1 or len(unique_statuses) > 1 or output_conflict
+            cross_turn_reuse or len(unique_codes) > 1 or len(unique_statuses) > 1 or output_conflict
             or (code is not None and ((code == 0 and status_failed) or (code != 0 and status_success)))
         )
         if git:
@@ -1784,7 +1815,8 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
                 "repo_root": git["repo_root"], "verb": git["verb"], "summary": git["summary"],
                 "exit_code": code, "status": status, "result_conflict": result_conflict,
                 "recorded_exit_codes": unique_codes, "recorded_statuses": unique_statuses,
-                "attempt": "recorded", "executor": tool_name or "CommandExecution",
+                "attempt": "recorded", "requested_by": trace["requested_by"] or "unknown",
+                "executor": tool_name or "unknown", "recorded_author": _recorded_git_author(results),
             })
             if not git["invocation_cwd"] and not git["repo_root"]:
                 warnings.append(f"Git call {trace['call_id'] or 'line:'+str(min(trace['lines']))} has no recorded invocation cwd; target repository remains unknown.")
@@ -1813,9 +1845,9 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
             artifact_body = raw_body if raw_body is not None and not is_comment else None
             author = None
             result_url = result_id = result_title = result_body = None
-            recorded_outputs = ([] if output_conflict else trace["function_outputs"]) + [
+            recorded_outputs = ([] if output_conflict or cross_turn_reuse else trace["function_outputs"]) + [
                 item.get("aggregated_output") for item in trace["command_executions"]
-                if item.get("aggregated_output") is not None
+                if not cross_turn_reuse and item.get("aggregated_output") is not None
             ]
             for value in recorded_outputs:
                 parsed = value
@@ -1866,7 +1898,7 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
                 "url": args.get("url") or (hosted_cli.get("url") if hosted_cli else None) or result_url,
                 "title": args.get("title") or (hosted_cli.get("title") if hosted_cli else None) or result_title,
                 "artifact_body": artifact_body or (hosted_cli.get("body") if hosted_cli and operation != "comment" else None) or result_body,
-                "author": author, "requested_by": None,
+                "author": author, "requested_by": trace["requested_by"] or "unknown",
                 "executor": tool_name or ("GitHub CLI (gh)" if hosted_cli else "unknown"),
                 "attempt": "recorded",
                 "result_status": ("unknown" if not status or (status_success and not result_conflict) else status),
@@ -1874,7 +1906,7 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
                 "recorded_exit_codes": unique_codes, "recorded_statuses": unique_statuses,
                 "comment_body": comment_body or (hosted_cli.get("body") if hosted_cli and operation == "comment" else None),
                 "exit_code": code,
-                "confirmation": "recorded-url" if ((hosted_cli.get("url") if hosted_cli else None) or result_url) else "unknown",
+                "confirmation": "unknown" if cross_turn_reuse else ("recorded-url" if ((hosted_cli.get("url") if hosted_cli else None) or result_url) else "unknown"),
             })
     return git_events, hosted_events, warnings
 
@@ -1949,6 +1981,8 @@ def compact_transcript(records: list[dict], *, git_events: list[dict] | None = N
             for key, label in (("explicit_git_c", "git-C"), ("explicit_git_dir", "git-dir"), ("explicit_work_tree", "work-tree")):
                 if item.get(key):
                     fields.append(f"{label}={redact_log_detail(item[key], 500)}")
+            fields.append(f"requested-by={redact_log_detail(item.get('requested_by') or 'unknown', 120)}")
+            fields.append(f"recorded-git-author={redact_log_detail(item.get('recorded_author') or 'unknown', 120)}")
             rendered.append(f"- [{'; '.join(fields)}] executor={redact_log_detail(item.get('executor') or 'unknown', 120)}")
             rendered.append(f"  {redact_log_detail(item['command'])}")
         blocks.append("\n".join(rendered))
@@ -1980,7 +2014,7 @@ def compact_transcript(records: list[dict], *, git_events: list[dict] | None = N
                     fields.append(f"{key}={redact_log_detail(item[key], 500)}")
             if item.get("result_conflict"):
                 fields.append("result_conflict=true")
-            rendered.append(f"- [{'; '.join(fields)}] requested-by=unknown executor={redact_log_detail(item.get('executor') or 'unknown', 120)}")
+            rendered.append(f"- [{'; '.join(fields)}] requested-by={redact_log_detail(item.get('requested_by') or 'unknown', 120)} executor={redact_log_detail(item.get('executor') or 'unknown', 120)}")
             if item.get("title"):
                 rendered.append(f"  title: {redact_log_detail(item['title'], 300)}")
             if item.get("artifact_body"):
@@ -4052,6 +4086,13 @@ def redact_log_detail(value: object, max_length: int = 700) -> str:
     text = str(value or "").replace("\x00", " ").replace("\n", " ").replace("\r", " ")
     text = re.sub(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", " ", text)
     text = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [REDACTED]", text)
+    # Environment-variable credentials commonly use provider prefixes, e.g.
+    # OPENAI_API_KEY and AWS_SECRET_ACCESS_KEY, rather than a standalone key name.
+    text = re.sub(
+        r"(?i)(\b[A-Z][A-Z0-9_]*(?:KEY|TOKEN|PASSWORD|SECRET|CREDENTIALS?)\b\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)",
+        r"\1[REDACTED]",
+        text,
+    )
     text = re.sub(
         r"(?i)(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret|token|authorization)\b\s*[=:]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)",
         r"\1[REDACTED]",

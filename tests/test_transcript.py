@@ -718,11 +718,39 @@ class TranscriptTests(unittest.TestCase):
             path = Path(directory) / 'session.jsonl'
             events = [
                 {'type': 'session_meta', 'payload': {'id': 'session'}},
-                tool_call('exec_command', 'git-first', {'cmd': 'git push https://alice:secret@example.com/repo token=my-token-value'}),
+                tool_call('exec_command', 'git-first', {'cmd': 'git push https://alice:secret@example.com/repo token=my-token-value AWS_SECRET_ACCESS_KEY=aws-command-secret OPENAI_API_KEY=openai-command-secret'}),
                 tool_call('mcp__codex_apps__github_add_comment_to_issue', 'comment-second', {
                     'owner': 'example', 'repo': 'project', 'issue_number': 1,
-                    'body': 'Bearer secret-token-value',
+                    'body': 'Bearer secret-token-value AWS_SECRET_ACCESS_KEY=aws-comment-secret OPENAI_API_KEY=openai-comment-secret',
                 }),
+            ]
+            path.write_text(''.join(json.dumps(value) + '\n' for value in events))
+            with mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    args = scout.build_parser().parse_args(['transcript', 'session', '--git-commands', 'all', '--comment-text', 'full'])
+                    self.assertEqual(args.func(args), 0)
+                rendered = output.getvalue()
+                self.assertLess(rendered.index('---GIT-COMMANDS'), rendered.index('---REPOSITORY-ACTIVITY'))
+                for secret in ('alice:secret', 'my-token-value', 'secret-token-value', 'aws-command-secret',
+                               'openai-command-secret', 'aws-comment-secret', 'openai-comment-secret'):
+                    self.assertNotIn(secret, rendered)
+
+    def test_activity_reused_call_id_across_turns_does_not_pair_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / 'repo'
+            repo.mkdir()
+            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            path = Path(directory) / 'session.jsonl'
+            events = [
+                {'type': 'session_meta', 'payload': {'id': 'session', 'cwd': str(repo)}},
+                tool_call('exec_command', 'reused-git-id', {'cmd': 'git push', 'cwd': str(repo)}, turn='turn-input'),
+                command_result('reused-git-id', cwd=str(repo), status='completed', exit_code=0,
+                               turn='turn-result'),
+                tool_call('mcp__codex_apps__github_create_issue', 'reused-gh-id', {
+                    'owner': 'example', 'repo': 'project', 'title': 'Attempt only',
+                }, turn='turn-gh-input'),
+                tool_output('reused-gh-id', {'html_url': 'https://github.com/example/project/issues/42'}, turn='turn-gh-output'),
             ]
             path.write_text(''.join(json.dumps(value) + '\n' for value in events))
             with mock.patch.object(scout, 'find_session_by_id', return_value=path):
@@ -731,9 +759,38 @@ class TranscriptTests(unittest.TestCase):
                     args = scout.build_parser().parse_args(['transcript', 'session', '--git-commands', 'all'])
                     self.assertEqual(args.func(args), 0)
                 rendered = output.getvalue()
-                self.assertLess(rendered.index('---GIT-COMMANDS'), rendered.index('---REPOSITORY-ACTIVITY'))
-                for secret in ('alice:secret', 'my-token-value', 'secret-token-value'):
-                    self.assertNotIn(secret, rendered)
+                git_record = next(line for line in rendered.splitlines() if 'call_id=reused-git-id' in line)
+                gh_record = next(line for line in rendered.splitlines() if 'call_id=reused-gh-id' in line)
+                self.assertIn('status=conflict', git_record)
+                self.assertIn('result_conflict=true', git_record)
+                self.assertNotIn('exit_code=0', git_record)
+                self.assertIn('confirmation=unknown', gh_record)
+                self.assertNotIn('https://github.com/example/project/issues/42', rendered)
+                self.assertIn('spans multiple turns', rendered)
+
+    def test_git_activity_renders_distinct_recorded_actor_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / 'repo'
+            repo.mkdir()
+            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            path = Path(directory) / 'session.jsonl'
+            call = tool_call('exec_command', 'actors', {'cmd': 'git show --stat', 'cwd': str(repo)})
+            call['payload']['speaker'] = 'explicit-requester'
+            events = [
+                {'type': 'session_meta', 'payload': {'id': 'session', 'cwd': str(repo)}},
+                call,
+                tool_output('actors', {'commit': {'author': {'name': 'Recorded Commit Author'}}}),
+            ]
+            path.write_text(''.join(json.dumps(value) + '\n' for value in events))
+            with mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    args = scout.build_parser().parse_args(['transcript', 'session', '--git-commands', 'all'])
+                    self.assertEqual(args.func(args), 0)
+                rendered = output.getvalue()
+                self.assertIn('requested-by=explicit-requester', rendered)
+                self.assertIn('executor=exec_command', rendered)
+                self.assertIn('recorded-git-author=Recorded Commit Author', rendered)
 
     def test_github_cli_issue_pr_and_commit_comment_events_are_explicit(self):
         with tempfile.TemporaryDirectory() as directory:
