@@ -561,6 +561,7 @@ def session_text_matches(
     path: Path,
     fulltext_query: str | None,
     fulltext_regexes: list[re.Pattern[str]],
+    deadline: float | None = None,
 ) -> bool:
     if not fulltext_query and not fulltext_regexes:
         return True
@@ -572,6 +573,8 @@ def session_text_matches(
     try:
         with open_session_text(path) as f:
             for line in f:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise FullTextTimeout
                 if not query_hit and query_norm and query_norm in line.casefold():
                     query_hit = True
                 if not regex_hit and any(pattern.search(line) for pattern in fulltext_regexes):
@@ -583,10 +586,15 @@ def session_text_matches(
     return False
 
 
+class FullTextTimeout(Exception):
+    """The bounded all-source full-text search exceeded its deadline."""
+
+
 def rg_file_matches(
     source_roots: list[tuple[str, Path]],
     fulltext_query: str | None,
     fulltext_regexes: list[re.Pattern[str]],
+    timeout_seconds: float | None = None,
 ) -> set[Path] | None:
     if not fulltext_query and not fulltext_regexes:
         return None
@@ -607,6 +615,7 @@ def rg_file_matches(
         return set()
 
     common_args = ["--hidden", "--no-ignore", "--no-config", "--search-zip"]
+    rg_started = time.monotonic()
 
     def run_rg(args: list[str]) -> set[Path] | None:
         try:
@@ -616,7 +625,11 @@ def rg_file_matches(
                 stderr=subprocess.DEVNULL,
                 text=True,
                 check=False,
+                timeout=(max(0.001, timeout_seconds - (time.monotonic() - rg_started))
+                         if timeout_seconds is not None else None),
             )
+        except subprocess.TimeoutExpired as exc:
+            raise FullTextTimeout from exc
         except OSError:
             return None
         # rg exit code: 0 match, 1 no match, 2 error
@@ -713,10 +726,17 @@ def collect_sessions(
     running_window_seconds: int,
     status_filter: set[str] | None = None,
     active_within_seconds: int | None = None,
+    fulltext_timeout: int | None = None,
+    on_match=None,
 ) -> list[dict]:
     source_roots = build_source_roots(source)
     index_entries = load_session_index_entries(source_roots)
-    rg_matches = rg_file_matches(source_roots, fulltext_query, fulltext_regexes)
+    bounded_all_search = source == "all" and bool(fulltext_query or fulltext_regexes)
+    deadline = time.monotonic() + fulltext_timeout if bounded_all_search and fulltext_timeout is not None else None
+    # Keep ripgrep's candidate narrowing, but exact-check the candidates in
+    # stable newest-first file-mtime order so callers can emit matches early.
+    remaining = max(0.001, deadline - time.monotonic()) if deadline is not None else None
+    rg_matches = rg_file_matches(source_roots, fulltext_query, fulltext_regexes, remaining)
     indexed_candidate_ids: set[str] | None = None
     if (query or regexes) and not any((cwd_query, cwd_regexes, repo_query, repo_regexes, fulltext_query, fulltext_regexes)):
         matched_ids = {
@@ -733,9 +753,17 @@ def collect_sessions(
     if rg_matches is not None and (fulltext_query or fulltext_regexes):
         session_paths = iter_fulltext_candidate_paths(source_roots, rg_matches)
         conservative_full_scan = session_paths is None
+    if bounded_all_search:
+        if session_paths is None:
+            session_paths = list(iter_session_paths(source_roots))
+        session_paths.sort(key=lambda item: (-item[1].stat().st_mtime, str(item[1])))
+        if deadline is not None and time.monotonic() >= deadline:
+            raise FullTextTimeout
     for source_name, path in (
         session_paths if session_paths is not None else iter_session_paths(source_roots)
     ):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise FullTextTimeout
         session_id_from_name = extract_id_from_filename(path.name)
         try:
             path_stat = path.stat()
@@ -766,7 +794,7 @@ def collect_sessions(
                         continue
                 else:
                     continue
-            elif not session_text_matches(path, fulltext_query, fulltext_regexes):
+            elif not session_text_matches(path, fulltext_query, fulltext_regexes, deadline):
                 continue
         _, record["completed"] = tail_session_event(path)
         record["status"] = session_status(record, now, running_window_seconds)
@@ -776,6 +804,8 @@ def collect_sessions(
         record["age"] = format_age(record["started_at"], now)
         record["live_age"] = format_age(record["last_activity_at"], now)
         records.append(record)
+        if on_match is not None:
+            on_match(record)
         if record["id"]:
             seen_ids.add(record["id"])
 
@@ -4020,6 +4050,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Case-insensitive regex match against the full session event stream. Repeatable.",
     )
     list_parser.add_argument(
+        "--fulltext-timeout",
+        type=int,
+        default=180,
+        metavar="SECONDS",
+        help="Timeout for --source all full-text searches. Default: 180 seconds.",
+    )
+    list_parser.add_argument(
         "--status",
         action="append",
         choices=STATUS_CHOICES,
@@ -4234,6 +4271,9 @@ def run_list(args: argparse.Namespace) -> int:
     if args.max_title < 0:
         print("--max-title must be zero or greater.", file=sys.stderr)
         return 2
+    if args.fulltext_timeout <= 0:
+        print("--fulltext-timeout must be greater than zero.", file=sys.stderr)
+        return 2
 
     regexes = []
     for raw in args.regex:
@@ -4266,22 +4306,68 @@ def run_list(args: argparse.Namespace) -> int:
 
     now = datetime.now(timezone.utc)
     status_filter = set(args.status) if args.status else None
-    records = collect_sessions(
-        source=args.source,
-        include_untitled=args.include_untitled,
-        query=args.query,
-        regexes=regexes,
-        cwd_query=args.cwd,
-        cwd_regexes=cwd_regexes,
-        repo_query=args.repo,
-        repo_regexes=repo_regexes,
-        fulltext_query=args.fulltext,
-        fulltext_regexes=fulltext_regexes,
-        now=now,
-        running_window_seconds=args.running_window,
-        status_filter=status_filter,
-        active_within_seconds=args.active_within,
-    )
+    stream_all_fulltext = args.source == "all" and bool(args.fulltext or args.fulltext_regex)
+    emitted = 0
+    if stream_all_fulltext and args.format == "json":
+        print("[", flush=True)
+
+    def emit_match(record: dict) -> None:
+        nonlocal emitted
+        if emitted >= args.limit:
+            return
+        if args.format == "json":
+            if emitted:
+                print(",", flush=True)
+            print(json.dumps(record_json(record), ensure_ascii=False, indent=2), end="", flush=True)
+        elif args.format == "tsv":
+            columns = args.columns or VIEW_COLUMNS[args.view]
+            print("\t".join(render_column(record, column, args.max_title)), flush=True)
+        else:
+            columns = args.columns or VIEW_COLUMNS[args.view]
+            if emitted == 0 and not args.no_header:
+                print("  ".join(COLUMN_LABELS[column] for column in columns), flush=True)
+            print_table([record], columns, args.max_title, show_header=False)
+            sys.stdout.flush()
+        emitted += 1
+
+    try:
+        records = collect_sessions(
+            source=args.source,
+            include_untitled=args.include_untitled,
+            query=args.query,
+            regexes=regexes,
+            cwd_query=args.cwd,
+            cwd_regexes=cwd_regexes,
+            repo_query=args.repo,
+            repo_regexes=repo_regexes,
+            fulltext_query=args.fulltext,
+            fulltext_regexes=fulltext_regexes,
+            now=now,
+            running_window_seconds=args.running_window,
+            status_filter=status_filter,
+            active_within_seconds=args.active_within,
+            fulltext_timeout=args.fulltext_timeout,
+            on_match=emit_match if stream_all_fulltext else None,
+        )
+    except FullTextTimeout:
+        if stream_all_fulltext and args.format == "json":
+            print("\n]", flush=True)
+        print(
+            "Full-text search timed out after "
+            f"{args.fulltext_timeout}s. Narrow the search with --cwd, --active-within, "
+            "--source live, or a more distinctive phrase; already emitted matches are preserved.",
+            file=sys.stderr,
+        )
+        return 124
+    except KeyboardInterrupt:
+        if stream_all_fulltext and args.format == "json":
+            print("\n]", flush=True)
+        return 130
+
+    if stream_all_fulltext:
+        if args.format == "json":
+            print("\n]", flush=True)
+        return 0
 
     if args.status:
         allowed = set(args.status)

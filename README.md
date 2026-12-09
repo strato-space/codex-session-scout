@@ -122,6 +122,13 @@ Fresh-process timings do not claim cold physical-storage reads. See
 [`benchmarks/scout-9-benchmark-2026-11-30.md`](benchmarks/scout-9-benchmark-2026-11-30.md)
 for corpus, repetitions, dispersion, and limitations.
 
+For `--source all`, full-text candidates are checked newest-first by session
+file modification time, with path as a deterministic tie-breaker, and matches
+are emitted as they are found. These searches time out after 180 seconds by
+default; use `--fulltext-timeout SECONDS` to override. If a broad search times
+out, narrow it with `--cwd`, `--active-within`, `--source live`, or a more
+distinctive phrase. Use JSON format when consuming a partial result stream.
+
 Regex search inside session content:
 
 ```bash

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+import io
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -209,6 +210,87 @@ class FullTextSearchTests(unittest.TestCase):
         deleted = self.run_list("--source", "all", "--fulltext", "freshness replacement marker")
         self.assertEqual(deleted.returncode, 0, deleted.stderr)
         self.assertEqual(json.loads(deleted.stdout), [])
+
+    def test_all_source_fulltext_emits_newest_first_as_matches_are_found(self):
+        older_id = "12121212-1212-4212-8212-121212121212"
+        newer_id = "13131313-1313-4313-8313-131313131313"
+        older = self.write_session(self.archived, older_id, "ordered marker")
+        newer = self.write_session(self.live, newer_id, "ordered marker")
+        old_stamp = time.time() - 7200
+        new_stamp = time.time() - 3600
+        os.utime(older, (old_stamp, old_stamp))
+        os.utime(newer, (new_stamp, new_stamp))
+        seen = []
+        records = SCOUT.collect_sessions(
+            source="all", include_untitled=True, query=None, regexes=[], cwd_query=None,
+            cwd_regexes=[], repo_query=None, repo_regexes=[], fulltext_query="ordered marker",
+            fulltext_regexes=[], now=self.NOW, running_window_seconds=300,
+            fulltext_timeout=180, on_match=lambda row: seen.append(row["id"]),
+        )
+        self.assertEqual(seen, [newer_id, older_id])
+        self.assertEqual([row["id"] for row in records], seen)
+
+    def test_all_source_timeout_preserves_streamed_results_and_advises_narrowing(self):
+        parser = SCOUT.build_parser()
+        args = parser.parse_args(["list", "--source", "all", "--fulltext", "marker", "--format", "json"])
+        self.assertEqual(args.fulltext_timeout, 180)
+        record = {
+            "id": "14141414-1414-4414-8414-141414141414", "title": "match", "thread_name": "",
+            "preview": "", "cwd": "", "repo": "", "agent_type": "", "agent_nickname": "",
+            "status": "stale", "source": "live", "age": "", "live_age": "",
+            "started_at": self.NOW, "last_activity_at": self.NOW, "path": None, "recovery_kind": "",
+        }
+        def partial_then_timeout(*_args, on_match=None, **_kwargs):
+            on_match(record)
+            raise SCOUT.FullTextTimeout
+        args.func = SCOUT.run_list
+        with patch.object(SCOUT, "collect_sessions", side_effect=partial_then_timeout), \
+             patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+             patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            code = SCOUT.run_list(args)
+        self.assertEqual(code, 124)
+        self.assertEqual([row["id"] for row in json.loads(stdout.getvalue())], [record["id"]])
+        self.assertIn("--cwd", stderr.getvalue())
+        self.assertIn("--active-within", stderr.getvalue())
+        self.assertIn("--source live", stderr.getvalue())
+        self.assertIn("more distinctive phrase", stderr.getvalue())
+
+    def test_all_source_timeout_expires_during_candidate_iteration(self):
+        self.write_session(self.archived, "16161616-1616-4616-8616-161616161616", "unrelated")
+        with patch.object(SCOUT, "rg_file_matches", return_value=None), \
+             patch.object(SCOUT.time, "monotonic", side_effect=[0.0, 0.0, 2.0]):
+            with self.assertRaises(SCOUT.FullTextTimeout):
+                SCOUT.collect_sessions(
+                    source="all", include_untitled=True, query=None, regexes=[], cwd_query=None,
+                    cwd_regexes=[], repo_query=None, repo_regexes=[], fulltext_query="missing",
+                    fulltext_regexes=[], now=self.NOW, running_window_seconds=300,
+                    fulltext_timeout=1,
+                )
+
+    def test_interruption_closes_partial_json_without_losing_matches(self):
+        args = SCOUT.build_parser().parse_args(
+            ["list", "--source", "all", "--fulltext", "marker", "--format", "json"]
+        )
+        record = {
+            "id": "17171717-1717-4717-8717-171717171717", "title": "match", "thread_name": "",
+            "preview": "", "cwd": "", "repo": "", "agent_type": "", "agent_nickname": "",
+            "status": "stale", "source": "live", "age": "", "live_age": "",
+            "started_at": self.NOW, "last_activity_at": self.NOW, "path": None, "recovery_kind": "",
+        }
+        def partial_then_interrupt(*_args, on_match=None, **_kwargs):
+            on_match(record)
+            raise KeyboardInterrupt
+        with patch.object(SCOUT, "collect_sessions", side_effect=partial_then_interrupt), \
+             patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertEqual(SCOUT.run_list(args), 130)
+        self.assertEqual([row["id"] for row in json.loads(stdout.getvalue())], [record["id"]])
+
+    def test_live_fulltext_retains_existing_collection_path(self):
+        session_id = "15151515-1515-4515-8515-151515151515"
+        self.write_session(self.live, session_id, "live unchanged marker")
+        result = self.run_list("--source", "live", "--fulltext", "live unchanged marker")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([row["id"] for row in json.loads(result.stdout)], [session_id])
 
     @unittest.skipUnless(shutil.which("zstd"), "zstd required to validate compressed fallback")
     def test_fulltext_search_keeps_zstd_python_fallback(self):

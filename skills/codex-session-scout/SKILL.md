@@ -101,6 +101,12 @@ Fresh-process timings are not cold-storage measurements. See
 [`benchmarks/scout-9-benchmark-2026-11-30.md`](../../benchmarks/scout-9-benchmark-2026-11-30.md)
 for method and limits.
 
+For `--source all`, matches stream newest-first by session-file modification
+time (path breaks ties), with a 180-second default timeout. Override it with
+`--fulltext-timeout SECONDS`. On timeout, emitted JSON results remain available;
+narrow the search with `--cwd`, `--active-within`, `--source live`, or a more
+distinctive phrase.
+
 Use regex matching across raw session JSONL:
 
 ```bash
