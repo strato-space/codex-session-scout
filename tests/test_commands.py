@@ -1,5 +1,9 @@
 import json
+import argparse
+import contextlib
+import io
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -31,7 +35,10 @@ class CommandsTests(unittest.TestCase):
                     events.append({"type": "response_item", "timestamp": timestamp, "payload": {"type": "CommandExecution", "id": "c1", "status": status, "exit_code": 1 if status == "failed" else 0, "aggregated_output": output}})
                 path.write_text("\n".join(json.dumps(event) for event in events) + "\n")
                 return path
-            write(recent, SID, now, "nvm install 24.22.1 --token=secret", "failed", "token=secret failed")
+            write(recent, SID, now,
+                  "nvm install 24.22.1 OPENAI_API_KEY=sk-OPENAISECRET AWS_SECRET_ACCESS_KEY=awsSECRET --token=argSECRET --note=safe",
+                  "failed",
+                  '{"token":"jsonSECRET","normal":"hello","Authorization":"Bearer jsonBearerSECRET"} Authorization: Bearer headerSECRET')
             old_path = write(old, "abcdef02-1234-5678-90ab-abcdef012345", "2026-10-01T00:00:00+00:00", "npm ci", "completed")
             os.utime(old_path, (1, 1))
             write(other, "abcdef03-1234-5678-90ab-abcdef012345", now, "npm ci")
@@ -45,10 +52,27 @@ class CommandsTests(unittest.TestCase):
             self.assertTrue(event["install_heuristic"])
             self.assertIn("/tmp/work", event["cwd"])
             self.assertIn("[REDACTED]", event["command"])
-            self.assertNotIn("secret", result.stdout)
+            self.assertIn("--note=safe", event["command"])
+            self.assertIn("hello", event["result"])
+            for secret in ("OPENAISECRET", "awsSECRET", "argSECRET", "jsonSECRET", "jsonBearerSECRET", "headerSECRET"):
+                self.assertNotIn(secret, result.stdout)
             self.assertIn("call_id", event["source"])
             self.assertEqual(event["result_source"]["line"], 3)
             self.assertIn("partial V2", event["coverage_warning"])
+
+            filtered = subprocess.run([sys.executable, str(SCRIPT), "commands", "--contains", "NVM INSTALL 24.22.1",
+                                       "--codex-home", str(homes[0]), "--codex-home", str(homes[1]), "--format", "json"],
+                                      env=env, text=True, capture_output=True)
+            filtered_report = json.loads(filtered.stdout)
+            self.assertEqual(filtered.returncode, 0, filtered.stderr)
+            self.assertEqual([row["session_id"] for row in filtered_report["events"]], [SID])
+            installs = subprocess.run([sys.executable, str(SCRIPT), "commands", "--install-only", "--limit", "1",
+                                       "--codex-home", str(homes[0]), "--codex-home", str(homes[1]), "--format", "json"],
+                                      env=env, text=True, capture_output=True)
+            install_rows = json.loads(installs.stdout)["events"]
+            self.assertEqual(installs.returncode, 0, installs.stderr)
+            self.assertEqual(len(install_rows), 1)
+            self.assertTrue(install_rows[0]["install_heuristic"])
 
     def test_recent_zero_byte_index_fallback_candidate_is_not_dropped(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -63,6 +87,147 @@ class CommandsTests(unittest.TestCase):
             report = json.loads(result.stdout)
             self.assertEqual(report["events"], [])
             self.assertEqual(report["candidate_sessions"], 1)
+
+    def test_scan_error_is_explicit_partial_result_not_zero_matches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "codex"
+            directory = home / "sessions" / "2026" / "12" / "09"
+            directory.mkdir(parents=True)
+            (directory / "rollout-abcdef05-1234-5678-90ab-abcdef012345.jsonl.gz").write_bytes(b"not a gzip stream")
+            env = {**os.environ, "CODEX_HOME": str(home)}
+            result = subprocess.run([sys.executable, str(SCRIPT), "commands", "--format", "json"], env=env, text=True, capture_output=True)
+            report = json.loads(result.stdout)
+            self.assertEqual(result.returncode, 1)
+            self.assertTrue(report["partial"])
+            self.assertEqual(report["events"], [])
+            self.assertTrue(any(warning["kind"] == "read_error" for warning in report["warnings"]))
+
+    def test_malformed_profile_index_is_explicit_partial_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "codex"
+            directory = home / "sessions" / "2026" / "12" / "09"
+            directory.mkdir(parents=True)
+            (directory / "rollout-abcdef12-1234-5678-90ab-abcdef012345.jsonl").write_text("")
+            (home / "session_index.jsonl").write_text("{malformed index\n")
+            env = {**os.environ, "CODEX_HOME": str(home)}
+            result = subprocess.run([sys.executable, str(SCRIPT), "commands", "--format", "json"], env=env, text=True, capture_output=True)
+            report = json.loads(result.stdout)
+            self.assertEqual(result.returncode, 1)
+            self.assertTrue(report["partial"])
+            self.assertTrue(any(warning["kind"] == "malformed_index" for warning in report["warnings"]))
+
+    def test_explicit_profiles_keep_same_id_index_metadata_isolated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            homes = [Path(tmp) / "one", Path(tmp) / "two"]
+            sid = "abcdef06-1234-5678-90ab-abcdef012345"
+            now = datetime.now(timezone.utc).isoformat()
+            for home, title in zip(homes, ("Profile One", "Profile Two")):
+                directory = home / "sessions" / "2026" / "12" / "09"
+                directory.mkdir(parents=True)
+                events = [
+                    {"type": "session_meta", "payload": {"id": sid, "cwd": "/tmp/work", "timestamp": now, "agent_role": "main-agent"}},
+                    {"type": "response_item", "timestamp": now, "payload": {"type": "function_call", "name": "exec_command", "call_id": "same", "arguments": json.dumps({"cmd": "npm ci"})}},
+                ]
+                (directory / f"rollout-{sid}.jsonl").write_text("\n".join(json.dumps(event) for event in events) + "\n")
+                (home / "session_index.jsonl").write_text(json.dumps({"id": sid, "thread_name": title, "updated_at": now}) + "\n")
+            env = {**os.environ, "CODEX_HOME": str(homes[0])}
+            args = [sys.executable, str(SCRIPT), "commands", "--format", "json"]
+            for home in homes:
+                args.extend(("--codex-home", str(home)))
+            result = subprocess.run(args, env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = json.loads(result.stdout)["events"]
+            self.assertEqual({row["title"] for row in rows}, {"Profile One", "Profile Two"})
+            self.assertEqual({row["profile"] for row in rows}, {str(home) for home in homes})
+
+    def test_zero_byte_index_fallback_is_profile_local_for_same_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            homes = [Path(tmp) / "one", Path(tmp) / "two"]
+            sid = "abcdef07-1234-5678-90ab-abcdef012345"
+            now = datetime.now(timezone.utc)
+            for home, updated in zip(homes, (now.isoformat(), "2026-01-01T00:00:00+00:00")):
+                directory = home / "sessions" / "2026" / "12" / "09"
+                directory.mkdir(parents=True)
+                (directory / f"rollout-{sid}.jsonl").touch()
+                (home / "session_index.jsonl").write_text(json.dumps({"id": sid, "thread_name": str(home.name), "updated_at": updated}) + "\n")
+            args = [sys.executable, str(SCRIPT), "commands", "--format", "json"]
+            for home in homes:
+                args.extend(("--codex-home", str(home)))
+            result = subprocess.run(args, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["candidate_sessions"], 1)
+
+    def test_child_session_events_are_omitted_without_validated_ownership_projection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "codex"
+            directory = home / "sessions" / "2026" / "12" / "09"
+            directory.mkdir(parents=True)
+            now = datetime.now(timezone.utc).isoformat()
+            parent_id = "abcdef08-1234-5678-90ab-abcdef012345"
+            child_id = "abcdef09-1234-5678-90ab-abcdef012345"
+            parent = {"type": "session_meta", "payload": {"id": parent_id, "cwd": "/tmp/work", "timestamp": now}}
+            child = {"type": "session_meta", "payload": {"id": child_id, "cwd": "/tmp/work", "timestamp": now,
+                                                               "source": {"subagent": {"thread_spawn": {"parent_thread_id": parent_id, "agent_role": "explore"}}}}}
+            command = {"type": "response_item", "timestamp": now, "payload": {"type": "function_call", "name": "exec_command", "call_id": "child-call", "arguments": json.dumps({"cmd": "nvm install 24.22.1"})}}
+            (directory / f"rollout-{parent_id}.jsonl").write_text(json.dumps(parent) + "\n")
+            (directory / f"rollout-{child_id}.jsonl").write_text(json.dumps(child) + "\n" + json.dumps(command) + "\n")
+            env = {**os.environ, "CODEX_HOME": str(home)}
+            result = subprocess.run([sys.executable, str(SCRIPT), "commands", "--format", "json"], env=env, text=True, capture_output=True)
+            report = json.loads(result.stdout)
+            self.assertEqual(result.returncode, 1)
+            self.assertTrue(report["partial"])
+            self.assertEqual(report["events"], [])
+            self.assertTrue(any(warning["kind"] == "child_session_skipped" for warning in report["warnings"]))
+
+    def test_literal_prefilter_receives_only_recent_candidates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "codex"
+            directory = home / "sessions" / "2026" / "12" / "09"
+            directory.mkdir(parents=True)
+            now = datetime.now(timezone.utc).isoformat()
+            sid_recent = "abcdef10-1234-5678-90ab-abcdef012345"
+            sid_old = "abcdef11-1234-5678-90ab-abcdef012345"
+            event = {"type": "response_item", "timestamp": now, "payload": {"type": "function_call", "name": "exec_command", "call_id": "c", "arguments": json.dumps({"cmd": "nvm install 24.22.1"})}}
+            recent = directory / f"rollout-{sid_recent}.jsonl"
+            old = directory / f"rollout-{sid_old}.jsonl"
+            for path, sid, timestamp in ((recent, sid_recent, now), (old, sid_old, "2026-01-01T00:00:00+00:00")):
+                path.write_text(json.dumps({"type": "session_meta", "payload": {"id": sid, "cwd": "/tmp/work", "timestamp": timestamp}}) + "\n" + json.dumps(event) + "\n")
+            os.utime(old, (1, 1))
+            module = runpy.run_path(str(SCRIPT))
+            seen = []
+            def spy(paths, query):
+                seen.extend(path.resolve() for path in paths)
+                return {path.resolve() for path in paths}
+            module["run_commands"].__globals__["_literal_command_candidates"] = spy
+            args = argparse.Namespace(codex_home=[str(home)], source="all", all_history=False, lookback=21 * 86400,
+                                     contains="nvm install 24.22.1", install_only=False, limit=1, format="json")
+            with contextlib.redirect_stdout(io.StringIO()):
+                module["run_commands"](args)
+            self.assertEqual(seen, [recent.resolve()])
+
+    def test_duplicate_cross_turn_call_ids_keep_commands_unpaired(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "codex"
+            directory = home / "sessions" / "2026" / "12" / "09"
+            directory.mkdir(parents=True)
+            sid = "abcdef13-1234-5678-90ab-abcdef012345"
+            now = datetime.now(timezone.utc).isoformat()
+            events = [
+                {"type": "session_meta", "payload": {"id": sid, "cwd": "/tmp/work", "timestamp": now}},
+                {"type": "response_item", "timestamp": now, "payload": {"type": "function_call", "name": "exec_command", "call_id": "reused", "turn_id": "turn-a", "arguments": json.dumps({"cmd": "npm ci"})}},
+                {"type": "response_item", "timestamp": now, "payload": {"type": "function_call", "name": "exec_command", "call_id": "reused", "turn_id": "turn-b", "arguments": json.dumps({"cmd": "nvm install 24.22.1"})}},
+                {"type": "response_item", "timestamp": now, "payload": {"type": "CommandExecution", "id": "reused", "turn_id": "turn-b", "status": "completed", "exit_code": 0, "aggregated_output": "success"}},
+            ]
+            (directory / f"rollout-{sid}.jsonl").write_text("\n".join(json.dumps(event) for event in events) + "\n")
+            env = {**os.environ, "CODEX_HOME": str(home)}
+            result = subprocess.run([sys.executable, str(SCRIPT), "commands", "--format", "json"], env=env, text=True, capture_output=True)
+            report = json.loads(result.stdout)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual({row["command"] for row in report["events"]}, {"npm ci", "nvm install 24.22.1"})
+            self.assertTrue(all(row["outcome"] == "unknown" and row["result"] is None for row in report["events"]))
+            self.assertTrue(all(row["result_source"] is None for row in report["events"]))
+            self.assertTrue(any(warning["kind"] == "conflicting_call_id" for warning in report["warnings"]))
 
 
 if __name__ == "__main__":

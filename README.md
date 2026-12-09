@@ -369,6 +369,8 @@ an intentional broad scan:
 
 ```bash
 codex-session-scout commands --format json
+codex-session-scout commands --contains 'nvm install 24.22.1' --format json
+codex-session-scout commands --install-only --limit 1
 codex-session-scout commands --lookback 60d --codex-home ~/.codex --codex-home ~/.codex2
 codex-session-scout commands --all-history --limit 50 --format json
 ```
@@ -377,11 +379,15 @@ Results preserve session/profile, timestamp, cwd, tool, command, status/result,
 and source file/line/call ID. Package-install classification is heuristic only;
 a command attempt is not evidence that installation succeeded. Missing or
 ambiguous results are `unknown`. Credential-like values are redacted. This is
-local/read-only and never executes recorded commands. Child commands are not
-attributed without validated ownership evidence; this version explicitly
-limits coverage to parent-session events rather than guessing from text or
-timing. Recent candidates are filtered using file activity and zero-byte
-session index timestamps before event scanning.
+local/read-only and never executes recorded commands. Child/subagent sessions
+are conservatively omitted unless validated ownership projection is
+available; partial/unreadable logs produce explicit warnings and a partial
+exit signal instead of looking like zero matches. Profile indexes are isolated
+by selected CODEX_HOME. Recent candidates are filtered using file activity and
+profile-local zero-byte session index timestamps before event scanning.
+Use `--contains TEXT` for a literal command filter, or `--install-only` to
+limit output to heuristic install candidates; `--limit 1` can stop after the
+first ordered match.
 
 Use `overview` to show the initial request/task, the final answer when the
 session is recorded as completed, and the derived status for a session plus all

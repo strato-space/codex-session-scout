@@ -54,6 +54,8 @@ all history with `--all-history`:
 
 ```bash
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands --contains 'nvm install 24.22.1'
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands --install-only --limit 1
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands --lookback 60d --codex-home ~/.codex --codex-home ~/.codex2 --format json
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands --all-history --limit 50
 ```
@@ -63,10 +65,16 @@ session, event timestamp, session cwd, tool, source file/line/call ID. Credentia
 like values are redacted. Install labels are command-pattern heuristics only:
 they do not imply successful installation. Results are `success`, `failure`,
 or `unknown` based on recorded result evidence. The command is local/read-only
-and never runs logged commands. Child-event coverage is explicitly partial:
-commands are not assigned to a child unless validated ownership evidence is
-available; no text, time, or proximity inference is used. Use `commands` rather
-than changing the full-text behavior of `list`.
+and never runs logged commands. Child/subagent sessions are conservatively
+omitted unless a validated ownership projection is integrated; each omitted
+child candidate creates an explicit warning. Partial, malformed, or unreadable
+session/index data also produces warnings and a nonzero partial-result exit
+signal. Profile indexes are isolated by selected CODEX_HOME, including
+zero-byte timestamp fallback. No text, time, or proximity inference is used.
+Use `commands` rather than changing the full-text behavior of `list`.
+Use `--contains TEXT` for a literal command query or `--install-only` for
+heuristic package-install candidates; `--limit 1` returns the first matching
+event in deterministic recent-session order.
 
 The pinned operational table is `Live, Age, Status, Agent, Session, CWD, Title`; `Age` is time since the session was created and `Live` is time since the last log activity. Always keep `Session` as the full UUID because it is copied into `codex resume <session-id>`; do not abbreviate it in summaries.
 
