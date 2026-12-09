@@ -72,6 +72,30 @@ class CommandsTests(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["command"], 'echo "hello"')
 
+    def test_contains_falls_back_to_exact_scan_when_ripgrep_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "default-codex-home"
+            directory = home / "sessions" / "2026" / "12" / "09"
+            directory.mkdir(parents=True)
+            sid = "abcdef16-1234-5678-90ab-abcdef012345"
+            timestamp = datetime.now(timezone.utc).isoformat()
+            events = [
+                {"type": "session_meta", "payload": {"id": sid, "cwd": "/tmp/work", "timestamp": timestamp}},
+                {"type": "response_item", "timestamp": timestamp, "payload": {"type": "function_call", "name": "exec_command", "call_id": "fallback", "arguments": json.dumps({"cmd": "nvm install 24.22.1"})}},
+            ]
+            (directory / f"rollout-{sid}.jsonl").write_text("\n".join(json.dumps(event) for event in events) + "\n")
+            module = runpy.run_path(str(SCRIPT))
+            module["run_commands"].__globals__["_literal_command_candidates"] = lambda paths, query: None
+            args = argparse.Namespace(codex_home=[str(home)], source="all", all_history=False, lookback=21 * 86400,
+                                     contains="nvm install 24.22.1", install_only=False, limit=1, format="json")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                exit_code = module["run_commands"](args)
+            report = json.loads(output.getvalue())
+            self.assertEqual(exit_code, 1)
+            self.assertEqual(report["events"][0]["command"], "nvm install 24.22.1")
+            self.assertTrue(any(warning["kind"] == "query_prefilter_unavailable" for warning in report["warnings"]))
+
     def test_recent_events_profiles_redaction_results_and_old_filter(self):
         with tempfile.TemporaryDirectory() as tmp:
             homes = [Path(tmp) / "one", Path(tmp) / "two"]

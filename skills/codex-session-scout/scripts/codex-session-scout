@@ -3832,6 +3832,7 @@ def run_commands(args: argparse.Namespace) -> int:
             if stat.st_size == 0:
                 continue
             query_candidates.append((activity, profile, path, sid))
+        rg_unavailable = False
         for start in range(0, len(query_candidates), _COMMAND_QUERY_BATCH_SIZE):
             batch = query_candidates[start:start + _COMMAND_QUERY_BATCH_SIZE]
             batch_paths = [candidate[2] for candidate in batch]
@@ -3840,12 +3841,15 @@ def run_commands(args: argparse.Namespace) -> int:
                 # raw-text search can miss quotes/backslashes after escaping.
                 # Safely scan this bounded batch with the exact Python parser.
                 rg_matches = {path.resolve() for path in batch_paths}
+            elif rg_unavailable:
+                rg_matches = {path.resolve() for path in batch_paths}
             else:
                 rg_matches = _literal_command_candidates(batch_paths, args.contains)
             if rg_matches is None:
                 warnings.append({"kind": "query_prefilter_unavailable",
-                                 "message": "Literal command prefilter failed; this and subsequent batches are unavailable."})
-                break
+                                 "message": "Literal command prefilter failed; using exact Python scanning for this and later bounded batches."})
+                rg_unavailable = True
+                rg_matches = {path.resolve() for path in batch_paths}
             for _, profile, path, sid in batch:
                 if path.resolve() not in rg_matches:
                     continue
