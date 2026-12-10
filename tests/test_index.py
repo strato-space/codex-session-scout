@@ -108,6 +108,25 @@ class LocalIndexTests(unittest.TestCase):
             self.assertEqual(self.invoke("search", "x" * 2001), 2)
             self.assertIn("2000-character", err.getvalue())
 
+    def test_column_points_to_token_not_substring(self):
+        self.write_session("catalog cat")
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.invoke("search", "cat", "--source", "sessions")
+            result = json.loads(stream.getvalue())[0]
+        self.assertEqual(result["column"], result["text"].rindex("cat") + 1)
+
+    def test_overlapping_chunks_deduplicate_before_result_limit(self):
+        self.write_session("x" * 10990 + " overlapneedle" + " y" * 20)
+        with self.session.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"type":"event_msg", "payload":{"message":"overlapneedle second result"}}) + "\n")
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.invoke("search", "overlapneedle", "--source", "sessions", "--limit", "2")
+            results = json.loads(stream.getvalue())
+        self.assertEqual(len(results), 2)
+        self.assertEqual({row["line"] for row in results}, {2, 3})
+
     def test_rebuild_coverage_error_rolls_back_old_index(self):
         self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
         original_read_bytes = Path.read_bytes
@@ -125,14 +144,28 @@ class LocalIndexTests(unittest.TestCase):
         db = SCOUT.sqlite3.connect(self.db)
         db.execute("CREATE VIRTUAL TABLE docs USING fts5(profile,kind,source_id,source_path,session_id,repo_root,line,body)")
         db.execute("CREATE TABLE sources(profile TEXT,kind TEXT,source_id TEXT,source_path TEXT,digest TEXT, PRIMARY KEY(profile,kind,source_id,source_path))")
-        raw = self.session.read_bytes()
-        import hashlib
-        db.execute("INSERT INTO sources VALUES(?,?,?,?,?)", ("default","session","live",str(self.session),hashlib.sha256(raw).hexdigest()))
+        db.execute("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?)", ("default","session","live",str(self.session),"sanitized-session-1","",2,'{"message":"legacy default session"}'))
+        db.execute("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?)", ("other","session","live",str(self.session),"sanitized-session-1","",2,'{"message":"legacy other profile"}'))
+        db.execute("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?)", ("default","code",str(self.repo),str(self.repo / "notes.md"),"",str(self.repo),1,"legacy code retained"))
+        db.execute("INSERT INTO sources VALUES(?,?,?,?,?)", ("default","session","live",str(self.session),"same-digest"))
+        db.execute("INSERT INTO sources VALUES(?,?,?,?,?)", ("other","session","live",str(self.session),"same-digest"))
+        db.execute("INSERT INTO sources VALUES(?,?,?,?,?)", ("default","code",str(self.repo),str(self.repo / "notes.md"),"same-digest"))
         db.commit(); db.close()
+        # Scoped update migrates and refreshes only the selected source/profile;
+        # the remaining legacy rows survive until their own explicit update.
         self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
         with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
-            self.invoke("search", "unique session needle phrase", "--source", "sessions")
-            self.assertTrue(json.loads(stream.getvalue()))
+            self.invoke("search", "other profile", "--profile", "other", "--source", "sessions")
+            self.assertEqual(len(json.loads(stream.getvalue())), 1)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.invoke("search", "legacy code retained", "--source", "code")
+            self.assertEqual(len(json.loads(stream.getvalue())), 1)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.assertEqual(self.invoke("index", "update", "--profile", "other", "--source", "sessions"), 0)
+            self.assertIn("Indexed 1; unchanged 0", stream.getvalue())
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.assertEqual(self.invoke("index", "update", "--source", "code", "--repo", str(self.repo)), 0)
+            self.assertIn("Indexed 1; unchanged 0", stream.getvalue())
 
     def test_unreadable_source_reports_partial_and_preserves_old_index(self):
         self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
@@ -172,6 +205,18 @@ class LocalIndexTests(unittest.TestCase):
                 pass
         with patch.object(SCOUT.sqlite3, "connect", return_value=NoFts()):
             with self.assertRaisesRegex(RuntimeError, "FTS5 is unavailable"):
+                SCOUT._open_index(self.db)
+
+    def test_non_fts_sqlite_error_preserves_actionable_diagnostic(self):
+        class LockedIndex:
+            def execute(self, query):
+                if query == "PRAGMA journal_mode=DELETE":
+                    raise SCOUT.sqlite3.OperationalError("database is locked")
+                return []
+            def close(self):
+                pass
+        with patch.object(SCOUT.sqlite3, "connect", return_value=LockedIndex()):
+            with self.assertRaisesRegex(RuntimeError, "database is locked"):
                 SCOUT._open_index(self.db)
 
 

@@ -116,7 +116,8 @@ explicitly selected with `--repo`. Session/repository sources remain read-only,
 the index stays local, and `index clear` removes its database and sidecars. Use
 `--profile` and `--index-file` to isolate or relocate local storage. Results
 include source path/line and session/repository references when recorded. If
-FTS5 is unavailable, scan-based search remains supported.
+FTS5 is unavailable, scan-based search remains supported. Indexed queries are
+limited to 2,000 characters; longer queries return an explicit error.
 
 For `--source all`, matches stream newest-first by session-file modification
 time (path breaks ties), with a 180-second default timeout. Override it with

@@ -356,24 +356,37 @@ def _open_index(path: Path, *, readonly: bool = False):
     if readonly:
         if not path.is_file():
             raise RuntimeError(f"Index does not exist: {path}; run 'index update' first")
-        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        except sqlite3.OperationalError as exc:
+            raise RuntimeError(f"Unable to open local search index {path}: {exc}") from exc
     else:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        db = sqlite3.connect(path)
+        try:
+            db = sqlite3.connect(path)
+        except sqlite3.OperationalError as exc:
+            raise RuntimeError(f"Unable to open local search index {path}: {exc}") from exc
         try:
             db.execute("PRAGMA journal_mode=DELETE")
             db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(profile,kind,source_id,source_path,session_id,repo_root,line,column_offset,body)")
             db.execute("CREATE TABLE IF NOT EXISTS sources(profile TEXT,kind TEXT,source_id TEXT,source_path TEXT,digest TEXT, PRIMARY KEY(profile,kind,source_id,source_path))")
             columns = {row[1] for row in db.execute("PRAGMA table_info(docs)")}
             if "column_offset" not in columns:
+                # Preserve all profiles and kinds while upgrading the row shape.
+                # Legacy rows are retained for search, but digests are invalidated
+                # so the next scoped update refreshes formerly truncated content.
+                db.execute("CREATE VIRTUAL TABLE docs_migrated USING fts5(profile,kind,source_id,source_path,session_id,repo_root,line,column_offset,body)")
+                db.execute("INSERT INTO docs_migrated SELECT profile,kind,source_id,source_path,session_id,repo_root,line,1,body FROM docs")
                 db.execute("DROP TABLE docs")
-                db.execute("CREATE VIRTUAL TABLE docs USING fts5(profile,kind,source_id,source_path,session_id,repo_root,line,column_offset,body)")
+                db.execute("ALTER TABLE docs_migrated RENAME TO docs")
                 db.execute("DELETE FROM sources")
             db.commit()
             os.chmod(path, 0o600)
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
             db.close()
-            raise RuntimeError("SQLite FTS5 is unavailable; existing scan-based list --fulltext remains available")
+            if "no such module: fts5" in str(exc).lower():
+                raise RuntimeError("SQLite FTS5 is unavailable; existing scan-based list --fulltext remains available") from exc
+            raise RuntimeError(f"Unable to initialize local search index {path}: {exc}") from exc
     return db
 
 
@@ -534,17 +547,33 @@ def run_search(args) -> int:
     try:
         terms = [part for part in re.findall(r"[\w.-]+", args.query) if part]
         if not terms: print("Query must contain searchable words",file=sys.stderr); return 2
+        if args.limit == 0:
+            print("[]")
+            return 0
         match = '"' + args.query.replace('"','""') + '"' if args.mode=="exact" else " AND ".join('"'+w.replace('"','""')+'"' for w in terms)
         sql = "SELECT kind,source_path,session_id,repo_root,line,column_offset,body FROM docs WHERE docs MATCH ? AND profile=?"
         params = [match,args.profile]
         if args.source!="all": sql += " AND kind=?"; params.append(args.source[:-1] if args.source=="sessions" else args.source)
         if args.repo: sql += " AND repo_root LIKE ?"; params.append("%"+args.repo+"%")
-        rows=db.execute(sql+" ORDER BY rank LIMIT ?",(*params,args.limit)).fetchall()
-        first_term = terms[0].casefold()
+        rows=db.execute(sql+" ORDER BY rank",params).fetchall()
         results = []
+        seen_lines = set()
         for k,p,s,r,n,c,b in rows:
-            match_at = b.casefold().find(first_term)
-            results.append({"kind":k,"path":p,"session_id":s or None,"repo_root":r or None,"line":n,"column":c + max(0, match_at),"text":b[:500]})
+            identity = (p,n)
+            if identity in seen_lines:
+                continue
+            seen_lines.add(identity)
+            offsets = []
+            for term in terms:
+                found = re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", b, re.IGNORECASE)
+                if found:
+                    offsets.append(found.start())
+            result = {"kind":k,"path":p,"session_id":s or None,"repo_root":r or None,"line":n,"text":b[:500]}
+            if offsets:
+                result["column"] = c + min(offsets)
+            results.append(result)
+            if args.limit > 0 and len(results) >= args.limit:
+                break
         print(json.dumps(results,indent=2))
         return 0
     except sqlite3.OperationalError as exc:

@@ -142,6 +142,8 @@ codex-session-scout index clear
 
 Use `--profile NAME` on update/rebuild/search to isolate indexes. Search results
 include source path and line plus session ID/repository root when available.
+Indexed queries are limited to 2,000 characters; longer queries return a clear
+error rather than silently missing matches across chunk boundaries.
 Updates hash selected files to detect same-size/same-mtime edits and prune missing
 or no-longer-tracked files in the selected scope. If SQLite lacks FTS5, indexed
 commands fail clearly and scan-based search remains available. See
