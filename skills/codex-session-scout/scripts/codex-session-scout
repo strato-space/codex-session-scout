@@ -539,6 +539,9 @@ def run_index(args) -> int:
 
 
 def run_search(args) -> int:
+    if args.limit < 0:
+        print("--limit must be zero or greater.",file=sys.stderr)
+        return 2
     if len(args.query) > 2000:
         print("Query is longer than the 2000-character index search limit",file=sys.stderr)
         return 2

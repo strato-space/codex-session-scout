@@ -165,6 +165,11 @@ class LocalIndexTests(unittest.TestCase):
         self.assertEqual(fake.cursor.rows_read, 128)
         self.assertLess(fake.cursor.rows_read, len(fake.cursor.rows))
 
+    def test_negative_search_limit_is_rejected(self):
+        with patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            self.assertEqual(self.invoke("search", "commonword", "--limit", "-1"), 2)
+        self.assertIn("--limit must be zero or greater", err.getvalue())
+
     def test_rebuild_coverage_error_rolls_back_old_index(self):
         self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
         original_read_bytes = Path.read_bytes
