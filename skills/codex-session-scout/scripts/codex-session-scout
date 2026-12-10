@@ -555,23 +555,29 @@ def run_search(args) -> int:
         params = [match,args.profile]
         if args.source!="all": sql += " AND kind=?"; params.append(args.source[:-1] if args.source=="sessions" else args.source)
         if args.repo: sql += " AND repo_root LIKE ?"; params.append("%"+args.repo+"%")
-        rows=db.execute(sql+" ORDER BY rank",params).fetchall()
+        cursor = db.execute(sql+" ORDER BY rank",params)
         results = []
         seen_lines = set()
-        for k,p,s,r,n,c,b in rows:
-            identity = (p,n)
-            if identity in seen_lines:
-                continue
-            seen_lines.add(identity)
-            offsets = []
-            for term in terms:
-                found = re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", b, re.IGNORECASE)
-                if found:
-                    offsets.append(found.start())
-            result = {"kind":k,"path":p,"session_id":s or None,"repo_root":r or None,"line":n,"text":b[:500]}
-            if offsets:
-                result["column"] = c + min(offsets)
-            results.append(result)
+        while True:
+            batch = cursor.fetchmany(128)
+            if not batch:
+                break
+            for k,p,s,r,n,c,b in batch:
+                identity = (p,n)
+                if identity in seen_lines:
+                    continue
+                seen_lines.add(identity)
+                result = {"kind":k,"path":p,"session_id":s or None,"repo_root":r or None,"line":n,"text":b[:500]}
+                # Only a single-token query has an unambiguous offset from a
+                # token-boundary search; phrase/keyword positions can differ
+                # from the earliest occurrence of any query term.
+                if len(terms) == 1:
+                    found = re.search(r"(?<!\w)" + re.escape(terms[0]) + r"(?!\w)", b, re.IGNORECASE)
+                    if found:
+                        result["column"] = c + found.start()
+                results.append(result)
+                if args.limit > 0 and len(results) >= args.limit:
+                    break
             if args.limit > 0 and len(results) >= args.limit:
                 break
         print(json.dumps(results,indent=2))

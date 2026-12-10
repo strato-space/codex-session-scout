@@ -116,6 +116,15 @@ class LocalIndexTests(unittest.TestCase):
             result = json.loads(stream.getvalue())[0]
         self.assertEqual(result["column"], result["text"].rindex("cat") + 1)
 
+    def test_exact_phrase_omits_unproven_column(self):
+        self.write_session("foo no bar foo bar")
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.invoke("search", "foo bar", "--source", "sessions")
+            results = json.loads(stream.getvalue())
+        self.assertEqual(len(results), 1)
+        self.assertNotIn("column", results[0])
+
     def test_overlapping_chunks_deduplicate_before_result_limit(self):
         self.write_session("x" * 10990 + " overlapneedle" + " y" * 20)
         with self.session.open("a", encoding="utf-8") as stream:
@@ -126,6 +135,35 @@ class LocalIndexTests(unittest.TestCase):
             results = json.loads(stream.getvalue())
         self.assertEqual(len(results), 2)
         self.assertEqual({row["line"] for row in results}, {2, 3})
+
+    def test_common_query_consumes_bounded_batches_until_limit(self):
+        class Cursor:
+            def __init__(self):
+                self.rows = [("session", "/same", "", "", 1, 1, "commonword") for _ in range(100)]
+                self.rows.extend([("session", "/other", "", "", 2, 1, "commonword")])
+                self.rows.extend([("session", f"/tail-{i}", "", "", i + 3, 1, "commonword") for i in range(500)])
+                self.position = 0
+                self.batch_sizes = []
+                self.rows_read = 0
+            def fetchmany(self, size):
+                self.batch_sizes.append(size)
+                batch = self.rows[self.position:self.position + size]
+                self.position += len(batch)
+                self.rows_read += len(batch)
+                return batch
+        class FakeDb:
+            def __init__(self): self.cursor = Cursor()
+            def execute(self, query, params): return self.cursor
+            def close(self): pass
+        fake = FakeDb()
+        parsed = SCOUT.build_parser().parse_args(["search", "commonword", "--limit", "2", "--index-file", str(self.db)])
+        with patch.object(SCOUT, "_open_index", return_value=fake), patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.assertEqual(parsed.func(parsed), 0)
+            results = json.loads(stream.getvalue())
+        self.assertEqual([row["path"] for row in results], ["/same", "/other"])
+        self.assertEqual(fake.cursor.batch_sizes, [128])
+        self.assertEqual(fake.cursor.rows_read, 128)
+        self.assertLess(fake.cursor.rows_read, len(fake.cursor.rows))
 
     def test_rebuild_coverage_error_rolls_back_old_index(self):
         self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
