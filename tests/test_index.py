@@ -85,8 +85,73 @@ class LocalIndexTests(unittest.TestCase):
             self.invoke("search", "needle", "--source", "code")
             self.assertEqual(json.loads(stream.getvalue()), [])
         self.assertEqual(self.invoke("index", "rebuild", "--source", "sessions"), 0)
+        for suffix in ("-wal", "-shm", "-journal"):
+            Path(str(self.db) + suffix).write_text("sanitized sidecar", encoding="utf-8")
         self.assertEqual(self.invoke("index", "clear"), 0)
         self.assertFalse(self.db.exists())
+        self.assertFalse(any(Path(str(self.db) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")))
+
+    def test_long_lines_are_chunked_with_column_references(self):
+        # Exercise a token and a phrase crossing the 12k storage boundary.
+        self.write_session("x" * 11995 + " boundarytoken boundaryphrase" + " y" * 20)
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.invoke("search", "boundarytoken", "--source", "sessions")
+            records = json.loads(stream.getvalue())
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["line"], 2)
+        self.assertGreater(records[0]["column"], 12000)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.assertEqual(self.invoke("search", '"boundarytoken boundaryphrase"', "--source", "sessions"), 0)
+            self.assertTrue(json.loads(stream.getvalue()))
+        with patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            self.assertEqual(self.invoke("search", "x" * 2001), 2)
+            self.assertIn("2000-character", err.getvalue())
+
+    def test_rebuild_coverage_error_rolls_back_old_index(self):
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        original_read_bytes = Path.read_bytes
+        def guarded_read(path):
+            if path == self.session:
+                raise PermissionError("injected")
+            return original_read_bytes(path)
+        with patch.object(Path, "read_bytes", guarded_read), patch("sys.stderr", new_callable=__import__("io").StringIO):
+            self.assertEqual(self.invoke("index", "rebuild", "--source", "sessions"), 2)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.invoke("search", "unique session needle phrase", "--source", "sessions")
+            self.assertTrue(json.loads(stream.getvalue()))
+
+    def test_schema_migration_invalidates_digests_and_reindexes(self):
+        db = SCOUT.sqlite3.connect(self.db)
+        db.execute("CREATE VIRTUAL TABLE docs USING fts5(profile,kind,source_id,source_path,session_id,repo_root,line,body)")
+        db.execute("CREATE TABLE sources(profile TEXT,kind TEXT,source_id TEXT,source_path TEXT,digest TEXT, PRIMARY KEY(profile,kind,source_id,source_path))")
+        raw = self.session.read_bytes()
+        import hashlib
+        db.execute("INSERT INTO sources VALUES(?,?,?,?,?)", ("default","session","live",str(self.session),hashlib.sha256(raw).hexdigest()))
+        db.commit(); db.close()
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.invoke("search", "unique session needle phrase", "--source", "sessions")
+            self.assertTrue(json.loads(stream.getvalue()))
+
+    def test_unreadable_source_reports_partial_and_preserves_old_index(self):
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        self.write_session("new unreadable marker")
+        original_read_bytes = Path.read_bytes
+        def guarded_read(path):
+            if path == self.session:
+                raise PermissionError("sanitized permission denial")
+            return original_read_bytes(path)
+        with patch.object(Path, "read_bytes", guarded_read), patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 2)
+            self.assertIn("Partial index coverage", err.getvalue())
+            self.assertIn(str(self.session), err.getvalue())
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.invoke("search", "unique session needle phrase", "--source", "sessions")
+            self.assertEqual(len(json.loads(stream.getvalue())), 1)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.invoke("search", "new unreadable marker", "--source", "sessions")
+            self.assertEqual(json.loads(stream.getvalue()), [])
 
     def test_profiles_are_isolated_and_source_files_remain_readonly(self):
         before = self.session.read_bytes()
@@ -102,6 +167,7 @@ class LocalIndexTests(unittest.TestCase):
             def execute(self, query):
                 if "fts5" in query:
                     raise SCOUT.sqlite3.OperationalError("no such module: fts5")
+                return []
             def close(self):
                 pass
         with patch.object(SCOUT.sqlite3, "connect", return_value=NoFts()):
