@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -22,7 +23,9 @@ class EntireAuditTests(unittest.TestCase):
         sessions = self.home / "sessions" / "2026" / "12" / "01"
         sessions.mkdir(parents=True)
         (sessions / f"rollout-{LOCAL}.jsonl").write_text(json.dumps({"type": "session_meta", "payload": {"id": LOCAL, "cwd": str(self.repo)}}) + "\n{}\n")
-        (sessions / f"rollout-{PARTIAL}.jsonl").write_text(json.dumps({"type": "session_meta", "payload": {"id": PARTIAL, "cwd": str(self.repo)}}) + "\n{broken\n")
+        (sessions / f"rollout-{PARTIAL}.jsonl").write_text(json.dumps({"type": "session_meta", "payload": {"id": PARTIAL, "cwd": str(self.repo)}}) + '\n{"type":"response","text":"BODY_SENTINEL"}\n{broken')
+        missing_cwd = self.root / "deleted-repo"
+        (sessions / "rollout-55555555-5555-4555-8555-555555555555.jsonl").write_text(json.dumps({"type": "session_meta", "payload": {"id": "55555555-5555-4555-8555-555555555555", "cwd": str(missing_cwd)}}) + "\n")
         other = self.root / "other"
         other.mkdir()
         subprocess.run(["git", "init", "-q", str(other)], check=True)
@@ -65,7 +68,9 @@ esac
         self.assertEqual(cats["imported"], [LOCAL])
         self.assertEqual(cats["missing"], [REMOTE])
         self.assertEqual(report["sources"]["local_session_ids"], 2)
-        self.assertEqual(report["sources"]["partial_or_unattributed_files"], 1)
+        self.assertEqual(report["sources"]["partial_or_unattributed_files"], 2)
+        self.assertEqual(cats["unknown"], [PARTIAL, "55555555-5555-4555-8555-555555555555"])
+        self.assertNotIn("BODY_SENTINEL", result.stdout)
         self.assertFalse(report["exhaustive"])
         calls = (self.root / "entire-calls.log").read_text().splitlines()
         roots = {line.split("|", 1)[0] for line in calls}
@@ -78,7 +83,7 @@ esac
     def test_missing_entire_reports_unknown_without_ids_leaked_in_text(self):
         result, report = self.run_audit()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(report["categories"]["unknown"], [LOCAL, PARTIAL])
+        self.assertEqual(report["categories"]["unknown"], [LOCAL, PARTIAL, "55555555-5555-4555-8555-555555555555"])
         self.assertIn("unknown", report["sources"]["entire_inventory"])
 
     def test_unrecognized_inventory_schema_is_not_treated_as_empty_inventory(self):
@@ -92,7 +97,24 @@ esac
 '''
         _, report = self.run_audit(script)
         self.assertIn("unknown", report["sources"]["entire_inventory"])
-        self.assertEqual(report["categories"]["unknown"], [LOCAL, PARTIAL])
+        self.assertEqual(report["categories"]["unknown"], [LOCAL, PARTIAL, "55555555-5555-4555-8555-555555555555"])
+
+    def test_malformed_inventory_containers_or_entries_do_not_produce_known_empty(self):
+        malformed = ('{"items":"oops"}', '{"sessions":[{"unexpected":"shape"}]}')
+        for inventory in malformed:
+            with self.subTest(inventory=inventory):
+                script = f'''case "$*" in
+  "--version") echo "Entire CLI 0.13.5" ;;
+  "checkpoint list --help") echo "--json --no-pager" ;;
+  "import codex --help") echo "--dry-run --session --path" ;;
+  "checkpoint list --json --no-pager") printf '%s\\n' {shlex.quote(inventory)} ;;
+  *) exit 9 ;;
+esac
+'''
+                _, report = self.run_audit(script)
+                self.assertIn("unknown", report["sources"]["entire_inventory"])
+                self.assertEqual(report["categories"]["unlinked"], [])
+                self.assertEqual(report["categories"]["unknown"], [LOCAL, PARTIAL, "55555555-5555-4555-8555-555555555555"])
 
     def test_unsupported_version_reports_unknown(self):
         script = '''case "$*" in
@@ -102,7 +124,25 @@ esac
 '''
         _, report = self.run_audit(script)
         self.assertIn("unknown", report["sources"]["entire_inventory"])
-        self.assertEqual(report["categories"]["unknown"], [LOCAL, PARTIAL])
+        self.assertEqual(report["categories"]["unknown"], [LOCAL, PARTIAL, "55555555-5555-4555-8555-555555555555"])
+
+    def test_empty_or_failed_preview_does_not_claim_availability(self):
+        for preview_case in ("empty", "failed"):
+            with self.subTest(preview_case=preview_case):
+                preview_response = "exit 1" if preview_case == "failed" else "exit 0"
+                script = f'''case "$*" in
+  "--version") echo "Entire CLI 0.13.5" ;;
+  "checkpoint list --help") echo "--json --no-pager" ;;
+  "import codex --help") echo "--dry-run --session --path" ;;
+  "checkpoint list --json --no-pager") echo '[{{"session_id":"{LOCAL}"}}]' ;;
+  *"--dry-run"*) {preview_response} ;;
+  *) exit 9 ;;
+esac
+'''
+                _, report = self.run_audit(script)
+                self.assertIn("unknown", report["sources"]["import_preview"])
+                self.assertEqual(report["sources"]["import_preview_summaries_recognized"], 0)
+                self.assertEqual(report["categories"]["unknown"], [LOCAL, PARTIAL, "55555555-5555-4555-8555-555555555555"])
 
 
 if __name__ == "__main__":

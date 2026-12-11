@@ -64,8 +64,12 @@ attaches, resumes, pushes, checks out, or switches branches.
 preview is human-oriented and limited to recent sessions. Only Entire CLI
 0.13.5 is currently recognized. Unrecognized CLI versions/output, partial or
 unattributable local logs, age limits, and gaps are reported as unknown rather
-than evidence of exhaustive coverage. The audit reports IDs and aggregate
-source counts, not transcript content, and does not persist raw CLI output.
+than evidence of exhaustive coverage. Local scanning reads only the first
+first session metadata record of plain JSONL and checks its final byte; it does
+not parse or output transcript event bodies. Compressed logs are unattributed
+without being read, and other partial-record conditions remain unknown. The
+audit reports IDs and aggregate source counts and does not persist raw CLI
+output.
 
 Show the operational view for sessions with live activity in the last 24 hours:
 

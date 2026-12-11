@@ -52,9 +52,13 @@ Git's local object store, but does not switch branches or modify the worktree.
 The audit never imports, attaches, resumes, pushes, checks out, or switches
 branches. Codex import is experimental and may change; its current preview is
 human-oriented and limited to recent sessions. Only Entire CLI 0.13.5 is
-currently recognized. Unrecognized versions/output, partial or unattributable
-local logs, age limits, and gaps remain `unknown`; this report is not exhaustive,
-does not read or print transcript bodies, and does not persist raw CLI output.
+currently recognized. Local scanning reads only the first session metadata
+record of plain JSONL and checks its final byte; it does not parse or output
+transcript event bodies. Compressed logs are unattributed without being read,
+and other partial-record conditions remain unknown. Unrecognized
+versions/output, partial or unattributable local logs, age limits, and gaps
+remain `unknown`; this report is not exhaustive and does not persist raw CLI
+output.
 
 Run the bundled tool directly:
 

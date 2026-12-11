@@ -5854,27 +5854,75 @@ def _entire_run(argv: list[str], timeout: int = 20, cwd: Path | None = None) -> 
 
 
 def _entire_session_ids(value) -> tuple[set[str], bool]:
-    """Extract session IDs only from recognized session inventory structures."""
-    ids: set[str] = set()
-    recognized = isinstance(value, list) and not value
+    """Extract IDs only when every inventory container and entry is recognized."""
     keys = ("session_id", "sessionId", "codex_session_id")
+    containers = ("sessions", "checkpoints", "items")
+
     def visit(item):
-        nonlocal recognized
         if isinstance(item, list):
+            found: set[str] = set()
             for child in item:
-                visit(child)
-        elif isinstance(item, dict):
-            for key in keys:
-                candidate = item.get(key)
-                if isinstance(candidate, str) and UUID_RE.fullmatch(candidate):
-                    ids.add(candidate.lower())
-                    recognized = True
-            for key in ("sessions", "checkpoints", "items"):
-                if key in item:
-                    recognized = True
-                    visit(item[key])
-    visit(value)
-    return ids, recognized
+                child_ids, valid = visit(child)
+                if not valid:
+                    return set(), False
+                found.update(child_ids)
+            return found, True
+        if isinstance(item, dict):
+            present_ids = [item[key] for key in keys if key in item]
+            present_containers = [item[key] for key in containers if key in item]
+            found: set[str] = set()
+            if present_ids:
+                if not all(isinstance(sid, str) and UUID_RE.fullmatch(sid) for sid in present_ids):
+                    return set(), False
+                found.update(sid.lower() for sid in present_ids)
+            if present_containers:
+                for child in present_containers:
+                    if not isinstance(child, list):
+                        return set(), False
+                    child_ids, valid = visit(child)
+                    if not valid:
+                        return set(), False
+                    found.update(child_ids)
+            if present_ids or present_containers:
+                return found, True
+        return set(), False
+
+    return visit(value)
+
+
+def _entire_read_session_header(path: Path) -> tuple[str, str]:
+    """Read only the first metadata record, never transcript event bodies."""
+    filename_id = extract_id_from_filename(path.name)
+    if path.name.endswith((".jsonl.gz", ".jsonl.zst")):
+        return filename_id, ""
+    try:
+        with path.open("rb", buffering=0) as stream:
+            obj = json.loads(stream.readline().decode("utf-8", errors="replace"))
+    except (OSError, EOFError, ValueError, TypeError):
+        return filename_id, ""
+    if not isinstance(obj, dict) or obj.get("type") != "session_meta":
+        return filename_id, ""
+    payload = obj.get("payload")
+    if not isinstance(payload, dict):
+        return filename_id, ""
+    sid = str(payload.get("id") or payload.get("session_id") or filename_id)
+    cwd = find_path_hint(payload)
+    return sid, cwd
+
+
+def _plain_jsonl_is_unterminated(path: Path) -> bool:
+    """Check only the last byte of plain JSONL; do not parse transcript contents."""
+    if path.suffix != ".jsonl":
+        return False
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            if stream.tell() == 0:
+                return True
+            stream.seek(-1, os.SEEK_END)
+            return stream.read(1) != b"\n"
+    except OSError:
+        return True
 
 
 def run_entire_audit(args: argparse.Namespace) -> int:
@@ -5889,47 +5937,42 @@ def run_entire_audit(args: argparse.Namespace) -> int:
     repo = Path(repo_result.stdout.strip()).resolve()
     codex_home = Path(args.codex_home).expanduser() if args.codex_home else Path(_DEFAULT_CODEX_HOME)
     local_ids: set[str] = set()
-    session_paths: dict[str, tuple[Path, Path]] = {}
+    uncertain_ids: set[str] = set()
+    session_paths: dict[str, Path] = {}
     partial_files = 0
     for root in (codex_home / "sessions", codex_home / "archived_sessions"):
         if not root.exists():
             continue
         try:
             paths = iter_session_paths([(root.name, root)])
-            for source_name, path in paths:
-                header = read_session_header(path, source_name)
-                sid = header.get("id", "")
-                session_cwd = header.get("cwd", "")
+            for _, path in paths:
+                sid, session_cwd = _entire_read_session_header(path)
                 if not sid or not UUID_RE.fullmatch(sid) or not session_cwd:
                     partial_files += 1
+                    if sid and UUID_RE.fullmatch(sid):
+                        uncertain_ids.add(sid.lower())
                     continue
                 try:
                     session_repo = subprocess.run(
                         ["git", "-C", session_cwd, "rev-parse", "--show-toplevel"],
                         capture_output=True, text=True, check=False,
                     )
-                    if session_repo.returncode or Path(session_repo.stdout.strip()).resolve() != repo:
+                    if session_repo.returncode:
+                        partial_files += 1
+                        uncertain_ids.add(sid.lower())
+                        continue
+                    if Path(session_repo.stdout.strip()).resolve() != repo:
                         continue
                 except (OSError, ValueError):
                     partial_files += 1
+                    uncertain_ids.add(sid.lower())
                     continue
                 sid = sid.lower()
                 local_ids.add(sid)
-                session_paths[sid] = (path, root)
-                file_partial = False
-                try:
-                    with open_session_text(path) as stream:
-                        for line in stream:
-                            if not line.strip():
-                                continue
-                            try:
-                                json.loads(line)
-                            except (ValueError, TypeError):
-                                file_partial = True
-                except (OSError, EOFError, subprocess.SubprocessError):
-                    file_partial = True
-                if file_partial:
+                session_paths[sid] = root
+                if _plain_jsonl_is_unterminated(path):
                     partial_files += 1
+                    uncertain_ids.add(sid)
         except OSError:
             partial_files += 1
 
@@ -5937,7 +5980,8 @@ def run_entire_audit(args: argparse.Namespace) -> int:
         "repo_selected": True, "exhaustive": False,
         "caveats": ["Entire inventory may perform remote discovery/hydration when configured.",
                     "Codex import preview is experimental, age-limited to the past month, and human-oriented.",
-                    "Only local transcript filenames and read-only Entire commands are inspected."],
+                    "Only the first session metadata record of plain JSONL is parsed; completeness checks inspect only the final byte.",
+                    "Compressed logs are unattributed without reading them; other partial-record conditions remain unknown."],
         "sources": {"local_session_ids": len(local_ids), "partial_or_unattributed_files": partial_files,
                     "entire_inventory": "unknown", "import_preview": "unknown",
                     "import_preview_sessions_checked": 0, "import_preview_summaries_recognized": 0},
@@ -5959,7 +6003,6 @@ def run_entire_audit(args: argparse.Namespace) -> int:
         if not recognized:
             raise ValueError("inventory schema unrecognized")
         report["sources"]["entire_inventory"] = len(entire_ids)
-        report["sources"]["import_preview"] = "available (version-specific summary parser)"
         report["categories"]["missing"] = sorted(entire_ids - local_ids)
         for sid in sorted(local_ids):
             if sid in entire_ids:
@@ -5968,7 +6011,7 @@ def run_entire_audit(args: argparse.Namespace) -> int:
                 report["categories"]["unlinked"].append(sid)
             try:
                 # Per-session dry-run is read-only. Never invoke the mutating import form.
-                source_path, source_root = session_paths[sid]
+                source_root = session_paths[sid]
                 report["sources"]["import_preview_sessions_checked"] += 1
                 preview = _entire_run(["entire", "import", "codex", "--dry-run", "--path", str(source_root), "--session", sid], timeout=30, cwd=repo)
                 summary = re.search(r"Would import (\d+) turn\(s\) from (\d+) session\(s\) \((\d+) already imported\)", preview.stdout)
@@ -5989,8 +6032,12 @@ def run_entire_audit(args: argparse.Namespace) -> int:
         report["sources"]["entire_inventory"] = "unknown/unavailable"
         report["sources"]["import_preview"] = "unknown/unavailable"
         report["categories"]["unknown"] = sorted(local_ids)
-    if partial_files:
-        report["categories"]["unknown"] = sorted(set(report["categories"]["unknown"]) | local_ids)
+    if report["sources"]["import_preview_summaries_recognized"]:
+        preview_state = "available" if report["sources"]["import_preview_summaries_recognized"] == report["sources"]["import_preview_sessions_checked"] else "partially available"
+        report["sources"]["import_preview"] = f"{preview_state} (version-specific summary parser)"
+    elif report["sources"]["import_preview"] != "unknown/unavailable":
+        report["sources"]["import_preview"] = "unknown/unavailable (no recognized preview summary)"
+    report["categories"]["unknown"] = sorted(set(report["categories"]["unknown"]) | uncertain_ids)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
