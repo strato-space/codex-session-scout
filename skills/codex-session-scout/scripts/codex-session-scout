@@ -5382,6 +5382,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    entire_parser = subparsers.add_parser(
+        "entire-audit", help="Audit local Codex session coverage against Entire (read-only).",
+        description="Compare local session IDs with Entire's read-only checkpoint inventory and experimental Codex import dry-run. Requires an explicit repository.",
+    )
+    entire_parser.add_argument("--repo", required=True, help="Explicit Git repository to audit.")
+    entire_parser.add_argument("--codex-home", help="Codex home containing sessions/ and archived_sessions/.")
+    entire_parser.set_defaults(func=run_entire_audit)
+
     list_parser = subparsers.add_parser(
         "list",
         help="List sessions with explicit filtering, sorting, and column selection.",
@@ -5838,6 +5846,153 @@ def run_follow(args: argparse.Namespace) -> int:
         since_start=args.since_start,
         poll_interval=args.poll_interval,
     )
+
+
+def _entire_run(argv: list[str], timeout: int = 20, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    """Run an explicitly read-only Entire command; callers must discard raw output."""
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, cwd=cwd)
+
+
+def _entire_session_ids(value) -> tuple[set[str], bool]:
+    """Extract session IDs only from recognized session inventory structures."""
+    ids: set[str] = set()
+    recognized = isinstance(value, list) and not value
+    keys = ("session_id", "sessionId", "codex_session_id")
+    def visit(item):
+        nonlocal recognized
+        if isinstance(item, list):
+            for child in item:
+                visit(child)
+        elif isinstance(item, dict):
+            for key in keys:
+                candidate = item.get(key)
+                if isinstance(candidate, str) and UUID_RE.fullmatch(candidate):
+                    ids.add(candidate.lower())
+                    recognized = True
+            for key in ("sessions", "checkpoints", "items"):
+                if key in item:
+                    recognized = True
+                    visit(item[key])
+    visit(value)
+    return ids, recognized
+
+
+def run_entire_audit(args: argparse.Namespace) -> int:
+    """Compare local session IDs with read-only Entire inventory and import preview."""
+    repo_result = subprocess.run(
+        ["git", "-C", str(args.repo), "rev-parse", "--show-toplevel"],
+        capture_output=True, text=True, check=False,
+    )
+    if repo_result.returncode:
+        print("entire-audit: --repo must identify a Git repository", file=sys.stderr)
+        return 2
+    repo = Path(repo_result.stdout.strip()).resolve()
+    codex_home = Path(args.codex_home).expanduser() if args.codex_home else Path(_DEFAULT_CODEX_HOME)
+    local_ids: set[str] = set()
+    session_paths: dict[str, tuple[Path, Path]] = {}
+    partial_files = 0
+    for root in (codex_home / "sessions", codex_home / "archived_sessions"):
+        if not root.exists():
+            continue
+        try:
+            paths = iter_session_paths([(root.name, root)])
+            for source_name, path in paths:
+                header = read_session_header(path, source_name)
+                sid = header.get("id", "")
+                session_cwd = header.get("cwd", "")
+                if not sid or not UUID_RE.fullmatch(sid) or not session_cwd:
+                    partial_files += 1
+                    continue
+                try:
+                    session_repo = subprocess.run(
+                        ["git", "-C", session_cwd, "rev-parse", "--show-toplevel"],
+                        capture_output=True, text=True, check=False,
+                    )
+                    if session_repo.returncode or Path(session_repo.stdout.strip()).resolve() != repo:
+                        continue
+                except (OSError, ValueError):
+                    partial_files += 1
+                    continue
+                sid = sid.lower()
+                local_ids.add(sid)
+                session_paths[sid] = (path, root)
+                file_partial = False
+                try:
+                    with open_session_text(path) as stream:
+                        for line in stream:
+                            if not line.strip():
+                                continue
+                            try:
+                                json.loads(line)
+                            except (ValueError, TypeError):
+                                file_partial = True
+                except (OSError, EOFError, subprocess.SubprocessError):
+                    file_partial = True
+                if file_partial:
+                    partial_files += 1
+        except OSError:
+            partial_files += 1
+
+    report = {
+        "repo_selected": True, "exhaustive": False,
+        "caveats": ["Entire inventory may perform remote discovery/hydration when configured.",
+                    "Codex import preview is experimental, age-limited to the past month, and human-oriented.",
+                    "Only local transcript filenames and read-only Entire commands are inspected."],
+        "sources": {"local_session_ids": len(local_ids), "partial_or_unattributed_files": partial_files,
+                    "entire_inventory": "unknown", "import_preview": "unknown",
+                    "import_preview_sessions_checked": 0, "import_preview_summaries_recognized": 0},
+        "categories": {"captured": [], "imported": [], "unlinked": [], "eligible": [], "missing": [], "unknown": []},
+    }
+    try:
+        ver = _entire_run(["entire", "--version"], cwd=repo)
+        if ver.returncode or not re.search(r"\b0\.13\.5\b", ver.stdout):
+            raise ValueError("unsupported Entire version")
+        inv_help = _entire_run(["entire", "checkpoint", "list", "--help"], cwd=repo)
+        imp_help = _entire_run(["entire", "import", "codex", "--help"], cwd=repo)
+        if "--json" not in inv_help.stdout or "--dry-run" not in imp_help.stdout or "--session" not in imp_help.stdout:
+            raise ValueError("required read-only capabilities unavailable")
+        inventory = _entire_run(["entire", "checkpoint", "list", "--json", "--no-pager"], cwd=repo)
+        if inventory.returncode:
+            raise ValueError("inventory unavailable")
+        parsed = json.loads(inventory.stdout)
+        entire_ids, recognized = _entire_session_ids(parsed)
+        if not recognized:
+            raise ValueError("inventory schema unrecognized")
+        report["sources"]["entire_inventory"] = len(entire_ids)
+        report["sources"]["import_preview"] = "available (version-specific summary parser)"
+        report["categories"]["missing"] = sorted(entire_ids - local_ids)
+        for sid in sorted(local_ids):
+            if sid in entire_ids:
+                report["categories"]["captured"].append(sid)
+            else:
+                report["categories"]["unlinked"].append(sid)
+            try:
+                # Per-session dry-run is read-only. Never invoke the mutating import form.
+                source_path, source_root = session_paths[sid]
+                report["sources"]["import_preview_sessions_checked"] += 1
+                preview = _entire_run(["entire", "import", "codex", "--dry-run", "--path", str(source_root), "--session", sid], timeout=30, cwd=repo)
+                summary = re.search(r"Would import (\d+) turn\(s\) from (\d+) session\(s\) \((\d+) already imported\)", preview.stdout)
+                if preview.returncode or not summary:
+                    report["categories"]["unknown"].append(sid)
+                else:
+                    report["sources"]["import_preview_summaries_recognized"] += 1
+                    turns, sessions, imported = map(int, summary.groups())
+                    if imported > 0:
+                        report["categories"]["imported"].append(sid)
+                    elif sessions > 0 and turns > 0:
+                        report["categories"]["eligible"].append(sid)
+                    else:
+                        report["categories"]["unknown"].append(sid)
+            except (OSError, subprocess.TimeoutExpired):
+                report["categories"]["unknown"].append(sid)
+    except (OSError, subprocess.TimeoutExpired, ValueError, json.JSONDecodeError):
+        report["sources"]["entire_inventory"] = "unknown/unavailable"
+        report["sources"]["import_preview"] = "unknown/unavailable"
+        report["categories"]["unknown"] = sorted(local_ids)
+    if partial_files:
+        report["categories"]["unknown"] = sorted(set(report["categories"]["unknown"]) | local_ids)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
 
 
 def exit_for_broken_stdout_pipe() -> int:

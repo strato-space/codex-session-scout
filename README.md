@@ -48,6 +48,25 @@ Live  Age  Status     Agent          Session                               CWD  
 
 ## Useful Commands
 
+Audit local session IDs against Entire's current-repository checkpoint inventory
+and Codex import preview (requires an explicit repository):
+
+```bash
+uv run ./codex-session-scout entire-audit --repo /path/to/repository
+```
+
+The audit requires an explicit repository and scopes local sessions using their
+recorded working directory. The checkpoint inventory may contact Entire for
+remote discovery and hydrate checkpoint objects into Git's local object store;
+it does not switch branches or modify the worktree. The audit never imports,
+attaches, resumes, pushes, checks out, or switches branches.
+`entire import codex --dry-run` is experimental and may change; its current
+preview is human-oriented and limited to recent sessions. Only Entire CLI
+0.13.5 is currently recognized. Unrecognized CLI versions/output, partial or
+unattributable local logs, age limits, and gaps are reported as unknown rather
+than evidence of exhaustive coverage. The audit reports IDs and aggregate
+source counts, not transcript content, and does not persist raw CLI output.
+
 Show the operational view for sessions with live activity in the last 24 hours:
 
 ```bash

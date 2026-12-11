@@ -38,6 +38,24 @@ require OMX.
 
 ## Commands
 
+Audit local session coverage against Entire for a deliberately selected repo:
+
+```bash
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout entire-audit --repo /path/to/repository
+```
+
+The audit uses only `entire checkpoint list --json` and
+`entire import codex --dry-run`, scoped to the selected repo; local sessions
+are attributed only by recorded working-directory metadata. Checkpoint listing
+may contact Entire for remote discovery and hydrate checkpoint objects into
+Git's local object store, but does not switch branches or modify the worktree.
+The audit never imports, attaches, resumes, pushes, checks out, or switches
+branches. Codex import is experimental and may change; its current preview is
+human-oriented and limited to recent sessions. Only Entire CLI 0.13.5 is
+currently recognized. Unrecognized versions/output, partial or unattributable
+local logs, age limits, and gaps remain `unknown`; this report is not exhaustive,
+does not read or print transcript bodies, and does not persist raw CLI output.
+
 Run the bundled tool directly:
 
 ```bash
