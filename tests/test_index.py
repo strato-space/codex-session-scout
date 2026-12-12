@@ -152,24 +152,32 @@ class LocalIndexTests(unittest.TestCase):
         self.assertIn("Unable to create local search index directory", err.getvalue())
         self.assertNotIn("Traceback", err.getvalue())
 
-    def test_cli_closes_index_when_permissions_cannot_be_set(self):
-        real_connect = SCOUT.sqlite3.connect
-        connections = []
-
-        def capture_connect(*args, **kwargs):
-            db = real_connect(*args, **kwargs)
-            connections.append(db)
-            return db
-
-        with patch.object(SCOUT.sqlite3, "connect", side_effect=capture_connect), \
+    def test_cli_removes_new_index_when_permissions_cannot_be_set(self):
+        with patch.object(SCOUT.sqlite3, "connect") as connect, \
              patch.object(SCOUT.os, "chmod", side_effect=PermissionError("injected chmod denial")), \
              patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
             self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 2)
-        self.assertIn("Unable to secure local search index", err.getvalue())
+            connect.assert_not_called()
+        self.assertIn("Unable to set restrictive permissions", err.getvalue())
         self.assertNotIn("Traceback", err.getvalue())
-        self.assertEqual(len(connections), 1)
-        with self.assertRaises(SCOUT.sqlite3.ProgrammingError):
-            connections[0].execute("SELECT 1")
+        self.assertFalse(self.db.exists())
+        for suffix in ("-wal", "-shm", "-journal"):
+            self.assertFalse(Path(str(self.db) + suffix).exists())
+
+    def test_cli_preserves_existing_index_when_permissions_cannot_be_set(self):
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        original = self.db.read_bytes()
+        with patch.object(SCOUT.sqlite3, "connect") as connect, \
+             patch.object(SCOUT.os, "chmod", side_effect=PermissionError("injected chmod denial")), \
+             patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 2)
+            connect.assert_not_called()
+        self.assertIn("Unable to set restrictive permissions", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertEqual(self.db.read_bytes(), original)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.invoke("search", "unique session needle phrase", "--source", "sessions")
+            self.assertEqual(len(json.loads(stream.getvalue())), 1)
 
     def test_long_lines_are_chunked_with_column_references(self):
         # Exercise a token and a phrase crossing the 12k storage boundary.

@@ -352,6 +352,44 @@ def _index_db_path(raw: str | None) -> Path:
     return Path(raw).expanduser() if raw else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "scout-search.sqlite3"
 
 
+def _secure_index_file(path: Path) -> bool:
+    """Set restrictive permissions before SQLite can write schema or index data."""
+    created = False
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    except FileExistsError:
+        if not path.is_file():
+            raise RuntimeError(f"Local search index path is not a regular file: {path}")
+    except OSError as exc:
+        raise RuntimeError(f"Unable to create local search index {path}: {exc}") from exc
+    else:
+        created = True
+        try:
+            os.close(fd)
+        except OSError as exc:
+            try:
+                path.unlink()
+            except OSError as cleanup_exc:
+                raise RuntimeError(f"Unable to close new local search index {path}: {exc}; cleanup also failed: {cleanup_exc}") from exc
+            raise RuntimeError(f"Unable to close new local search index {path}: {exc}") from exc
+
+    try:
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        cleanup_errors = []
+        if created:
+            for candidate in (path, Path(str(path) + "-wal"), Path(str(path) + "-shm"), Path(str(path) + "-journal")):
+                try:
+                    candidate.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup_exc:
+                    cleanup_errors.append(f"{candidate}: {cleanup_exc}")
+        cleanup_note = f"; cleanup failed for {', '.join(cleanup_errors)}" if cleanup_errors else ""
+        raise RuntimeError(f"Unable to set restrictive permissions on local search index {path}: {exc}{cleanup_note}") from exc
+    return created
+
+
 def _open_index(path: Path, *, readonly: bool = False):
     if readonly:
         if not path.is_file():
@@ -365,9 +403,15 @@ def _open_index(path: Path, *, readonly: bool = False):
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         except OSError as exc:
             raise RuntimeError(f"Unable to create local search index directory {path.parent}: {exc}") from exc
+        created = _secure_index_file(path)
         try:
             db = sqlite3.connect(path)
         except sqlite3.OperationalError as exc:
+            if created:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
             raise RuntimeError(f"Unable to open local search index {path}: {exc}") from exc
         try:
             db.execute("PRAGMA journal_mode=DELETE")
@@ -384,15 +428,11 @@ def _open_index(path: Path, *, readonly: bool = False):
                 db.execute("ALTER TABLE docs_migrated RENAME TO docs")
                 db.execute("DELETE FROM sources")
             db.commit()
-            os.chmod(path, 0o600)
         except sqlite3.OperationalError as exc:
             db.close()
             if "no such module: fts5" in str(exc).lower():
                 raise RuntimeError("SQLite FTS5 is unavailable; existing scan-based list --fulltext remains available") from exc
             raise RuntimeError(f"Unable to initialize local search index {path}: {exc}") from exc
-        except OSError as exc:
-            db.close()
-            raise RuntimeError(f"Unable to secure local search index {path} permissions: {exc}") from exc
     return db
 
 
