@@ -1,0 +1,4 @@
+interface:
+  display_name: "Recover Sessions After Restart"
+  short_description: "Safely relaunch eligible sessions after restart"
+  default_prompt: "Use $recover-sessions-after-restart to identify eligible roots with exact Scout evidence and safely relaunch them without duplicates."

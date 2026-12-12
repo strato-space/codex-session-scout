@@ -1,0 +1,391 @@
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+
+REPO = Path(__file__).resolve().parents[1]
+HELPER = REPO / "skills/recover-sessions-after-restart/scripts/launch_locked.py"
+
+FAKE_TMUX = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+state_file = Path(os.environ["FAKE_TMUX_STATE"])
+state = json.loads(state_file.read_text())
+args = sys.argv[1:]
+state["calls"].append(args)
+def save(): state_file.write_text(json.dumps(state))
+if args[0] == "has-session":
+    save()
+    if not state.get("orca", False): sys.exit(1)
+elif args[0] == "new-session":
+    save()
+    if state.get("orca", False): sys.exit(1)
+    state["control_window"] = {"name": args[args.index("-n") + 1], "command": args[-1]}
+    state["orca"] = True
+    save()
+    if state.get("race_create"): sys.exit(1)
+elif args[0] == "list-sessions":
+    save()
+    if state.get("fail_list_sessions"):
+        print("server temporarily unavailable", file=sys.stderr)
+        sys.exit(1)
+    names = list(state.get("sessions", []))
+    if state.get("orca") and "Orca" not in names: names.append("Orca")
+    for name in names: print(name)
+elif args[0] == "list-windows":
+    for window in state["windows"]: print(window["name"] + "\t" + window.get("id", ""))
+    save()
+elif args[0] == "new-window":
+    state["windows"].append({"name": args[args.index("-n") + 1], "id": "", "pane": "%1",
+                             "command": args[-1]})
+    state["entered"] = False
+    save()
+elif args[0] == "set-option":
+    save()
+    if state.get("fail_marker"): sys.exit(1)
+    target = args[args.index("-t") + 1].split(":", 1)[1]
+    next(w for w in state["windows"] if w["name"] == target)["id"] = args[-1]
+    save()
+elif args[0] == "display-message":
+    save()
+    if args[-1] == "#{pane_id}": print("%1")
+    elif args[-1] == "#{pane_pid}": print("100")
+    elif args[-1] == "#{pane_current_command}":
+        print(state.get("after_pane_command", state.get("runtime", "omx")) if state.get("entered") else state.get("idle_pane_command", "sh"))
+elif args[0] == "set-buffer":
+    save()
+    state["buffer"] = args[args.index("--") + 1]
+    state["runtime"] = state["buffer"].split()[0]
+    save()
+elif args[0] == "show-buffer":
+    save()
+    if state.get("fail_show"): sys.exit(1)
+    print(state.get("buffer", "") + ("wrong" if state.get("buffer_mismatch") else ""))
+elif args[0] == "send-keys":
+    save()
+    if args[-1] == "Enter": state["entered"] = True
+    save()
+elif args[0] == "paste-buffer":
+    save()
+    state["pasted"] = True
+    save()
+elif args[0] == "capture-pane":
+    save()
+    print(state.get("capture", "accepted"))
+else:
+    sys.exit(2)
+'''
+
+FAKE_PS = r'''#!/usr/bin/env python3
+import json, os, shlex
+from pathlib import Path
+state = json.loads(Path(os.environ["FAKE_TMUX_STATE"]).read_text())
+if "ps_output" in state:
+    print(state["ps_output"], end="")
+elif state.get("after_pane_command") in ("/bin/sh", "/bin/dash", "sh", "dash"):
+    print("100 1 /bin/sh")
+else:
+    argv = shlex.split(state["buffer"])
+    cli = str(Path(__file__).parent / argv[0])
+    print("100 1 /bin/sh")
+    print("101 100 node " + shlex.join([cli, *argv[1:]]))
+'''
+
+
+class LockedLauncherTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.codex_home = self.root / "codex"
+        self.codex_home.mkdir()
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        tmux = self.bin / "tmux"
+        tmux.write_text(FAKE_TMUX)
+        tmux.chmod(0o700)
+        fake_ps = self.bin / "ps"
+        fake_ps.write_text(FAKE_PS)
+        fake_ps.chmod(0o700)
+        for runtime in ("omx", "codex"):
+            executable = self.bin / runtime
+            executable.write_text("#!/bin/sh\nexit 0\n")
+            executable.chmod(0o700)
+        self.state = self.root / "tmux.json"
+        self.reset_state()
+        self.env = os.environ.copy()
+        self.env.update({"CODEX_HOME": str(self.codex_home), "FAKE_TMUX_STATE": str(self.state),
+                         "PATH": str(self.bin) + os.pathsep + self.env.get("PATH", "")})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def reset_state(self, **overrides):
+        state = {"orca": True, "windows": [], "calls": []}
+        state.update(overrides)
+        self.state.write_text(json.dumps(state))
+
+    def launch(self, sid, extra=(), path=None, label="A title; $(bad)", argv=None):
+        path = path or str(self.codex_home / "sessions" / f"{sid}.jsonl")
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).touch(exist_ok=True)
+        return subprocess.run([sys.executable, str(HELPER), "--session-id", sid,
+                               "--session-path", path, "--window-name", label,
+                               "--", *(argv or ["omx", "resume", sid])], env=self.env,
+                              text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def state_now(self):
+        return json.loads(self.state.read_text())
+
+    def test_concurrent_same_id_creates_one_window(self):
+        sid = "11111111-1111-4111-8111-111111111111"
+        barrier = threading.Barrier(2)
+        results = []
+        def run():
+            barrier.wait()
+            results.append(self.launch(sid))
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join()
+        self.assertEqual(len(self.state_now()["windows"]), 1)
+        self.assertEqual(sum(r.returncode == 0 for r in results), 1)
+        rejected = next(r for r in results if r.returncode != 0)
+        self.assertIn(json.loads(rejected.stdout or rejected.stderr)["status"], ("duplicate", "skip"))
+
+    def test_distinct_ids_create_independent_windows(self):
+        self.assertEqual(self.launch("22222222-2222-4222-8222-222222222222").returncode, 0)
+        self.assertEqual(self.launch("33333333-3333-4333-8333-333333333333").returncode, 0)
+        self.assertEqual(len(self.state_now()["windows"]), 2)
+
+    def test_absent_orca_is_created_and_creation_race_is_verified(self):
+        self.reset_state(orca=False)
+        result = self.launch("44444444-4444-4444-8444-444444444444")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = self.state_now()
+        self.assertTrue(state["orca"])
+        self.assertEqual(sum(call[0] == "new-session" for call in state["calls"]), 1)
+        self.assertEqual(state["control_window"], {"name": "scout-control", "command": "/bin/sh"})
+
+        self.reset_state(orca=False, race_create=True)
+        result = self.launch("55555555-5555-4555-8555-555555555555")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = self.state_now()
+        self.assertTrue(state["orca"])
+        self.assertEqual(len(state["windows"]), 1)
+
+    def test_existing_orca_is_not_disturbed(self):
+        self.reset_state(orca=True, session_data={"created_by_other": True})
+        result = self.launch("66666666-6666-4666-8666-666666666666")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = self.state_now()
+        self.assertEqual(state["session_data"], {"created_by_other": True})
+        self.assertFalse(any(call[0] == "new-session" for call in state["calls"]))
+        self.assertEqual(state["windows"][0]["command"], "/bin/sh")
+
+    def test_non_shell_pane_fails_before_buffer_or_send(self):
+        self.reset_state(idle_pane_command="bash")
+        result = self.launch("77777777-7777-4777-8777-777777777777")
+        self.assertEqual(result.returncode, 2)
+        calls = self.state_now()["calls"]
+        self.assertFalse(any(c[0] in ("set-buffer", "show-buffer", "send-keys", "paste-buffer") for c in calls))
+
+    def test_marker_and_hash_suffix_prevent_duplicate(self):
+        sid = "88888888-8888-4888-8888-888888888888"
+        digest = hashlib.sha256(sid.encode()).hexdigest()
+        self.reset_state(windows=[{"name": "existing", "id": sid}])
+        self.assertEqual(self.launch(sid).returncode, 3)
+        safe = re.sub(r"[^A-Za-z0-9_-]", "-", "A title; $(bad)").strip("-")[:35]
+        self.reset_state(windows=[{"name": safe + "-" + digest, "id": ""}])
+        self.assertEqual(self.launch(sid).returncode, 3)
+        self.assertEqual(len(self.state_now()["windows"]), 1)
+
+    def test_rollout_path_compression_variants_and_mismatch(self):
+        sid = "12345678-1234-1234-1234-123456789abc"
+        for suffix in (".jsonl", ".jsonl.gz", ".jsonl.zst"):
+            self.reset_state()
+            path = self.codex_home / "sessions" / f"rollout-2026-11-21T09-00-00-{sid}{suffix}"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            result = self.launch(sid, path=str(path))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.reset_state()
+        result = self.launch(sid, path=str(self.codex_home / "sessions" / f"rollout-{sid[:-1]}x.jsonl"))
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.state_now()["windows"], [])
+
+    def test_relative_and_outside_session_paths_fail_closed(self):
+        sid = "99999999-9999-4999-8999-999999999999"
+        outside = self.root / f"rollout-{sid}.jsonl"
+        outside.touch()
+        result = self.launch(sid, path=str(outside))
+        self.assertEqual(result.returncode, 2)
+        result = subprocess.run([sys.executable, str(HELPER), "--session-id", sid,
+                                 "--session-path", "relative/rollout-path-id.jsonl",
+                                 "--window-name", "title", "--", "omx", "resume", sid],
+                                env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.state_now()["windows"], [])
+
+    def test_directory_with_session_suffix_fails_closed(self):
+        sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        directory = self.codex_home / "sessions" / f"rollout-{sid}.jsonl"
+        directory.mkdir(parents=True)
+        result = self.launch(sid, path=str(directory))
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.state_now()["calls"], [])
+
+    def test_abbreviated_session_id_and_matching_path_fail_before_tmux(self):
+        abbreviated = "12345678"
+        path = self.codex_home / "sessions" / f"rollout-{abbreviated}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        result = self.launch(abbreviated, path=str(path))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("canonical full UUID", json.loads(result.stderr)["reason"])
+        self.assertEqual(self.state_now()["calls"], [])
+
+    def test_argv_is_safely_quoted(self):
+        sid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        resume_argv = ["omx", "-w", "/tmp/work tree;'quotes';$()", "resume", sid]
+        result = self.launch(sid, argv=resume_argv)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        command = next(c[-1] for c in self.state_now()["calls"] if c[0] == "set-buffer")
+        import shlex
+        self.assertEqual(shlex.split(command), resume_argv)
+        calls = self.state_now()["calls"]
+        self.assertIn(["send-keys", "-t", "%1", "C-u"], calls)
+        self.assertIn(["paste-buffer", "-t", "%1", "-b", next(c[2] for c in calls if c[0] == "set-buffer"), "-p", "-d"], calls)
+        self.assertIn(["send-keys", "-t", "%1", "Enter"], calls)
+
+    def test_codex_resume_form_is_supported(self):
+        sid = "15151515-1515-4515-8515-151515151515"
+        result = self.launch(sid, argv=["codex", "resume", sid])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        command = next(c[-1] for c in self.state_now()["calls"] if c[0] == "set-buffer")
+        self.assertEqual(command, f"codex resume {sid}")
+
+    def test_node_wrapper_process_evidence_for_omx_worktree_and_codex(self):
+        cases = (
+            ("18181818-1818-4818-8818-181818181818", ["omx", "-w", "tree", "resume", "18181818-1818-4818-8818-181818181818"]),
+            ("19191919-1919-4919-8919-191919191919", ["codex", "resume", "19191919-1919-4919-8919-191919191919"]),
+        )
+        for sid, argv in cases:
+            result = self.launch(sid, argv=argv)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_arbitrary_command_is_rejected_before_tmux(self):
+        sid = "16161616-1616-4616-8616-161616161616"
+        result = self.launch(sid, argv=["echo", "resume", sid])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unsupported resume command", json.loads(result.stderr)["reason"])
+        self.assertEqual(self.state_now()["calls"], [])
+
+    def test_runtime_mismatch_is_acceptance_unverified(self):
+        sid = "17171717-1717-4717-8717-171717171717"
+        other_cli = self.bin / "codex"
+        self.reset_state(ps_output=f"100 1 /bin/sh\n101 100 node {other_cli} resume {sid}\n")
+        result = self.launch(sid, argv=["omx", "resume", sid])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("acceptance-unverified", json.loads(result.stderr)["reason"])
+
+    def test_missing_runtime_process_evidence_is_acceptance_unverified(self):
+        sid = "20202020-2020-4020-8020-202020202020"
+        self.reset_state(ps_output="100 1 /bin/sh\n")
+        result = self.launch(sid)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("acceptance-unverified", json.loads(result.stderr)["reason"])
+
+    def test_marker_precedes_buffer_and_handoff(self):
+        result = self.launch("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.state_now()["calls"]
+        marker = next(i for i, call in enumerate(calls) if call[0] == "set-option")
+        buffer = next(i for i, call in enumerate(calls) if call[0] == "set-buffer")
+        first_handoff = min(i for i, call in enumerate(calls)
+                            if call[0] in ("send-keys", "paste-buffer"))
+        self.assertLess(marker, buffer)
+        self.assertLess(marker, first_handoff)
+
+    def test_shell_path_is_not_accepted_as_handoff(self):
+        for shell_path in ("/bin/sh", "/bin/dash"):
+            self.reset_state(after_pane_command=shell_path)
+            result = self.launch("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("acceptance-unverified", json.loads(result.stderr)["reason"])
+
+    def test_marker_failure_never_sends_or_enters(self):
+        self.reset_state(fail_marker=True)
+        result = self.launch("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")
+        self.assertEqual(result.returncode, 2)
+        state = self.state_now()
+        self.assertEqual(len(state["windows"]), 1)
+        self.assertFalse(any(c[0] in ("send-keys", "paste-buffer") for c in state["calls"]))
+        self.assertFalse(state.get("entered"))
+
+    def test_buffer_mismatch_or_error_never_sends_or_enters(self):
+        for overrides in ({"buffer_mismatch": True}, {"fail_show": True}):
+            self.reset_state(**overrides)
+            result = self.launch("ffffffff-ffff-4fff-8fff-ffffffffffff")
+            self.assertEqual(result.returncode, 2)
+            state = self.state_now()
+            self.assertFalse(any(c[0] in ("send-keys", "paste-buffer") for c in state["calls"]))
+            self.assertFalse(state.get("entered"))
+
+    def test_lock_contention_and_safe_orca_creation(self):
+        import fcntl
+        sid = "12121212-1212-4212-8212-121212121212"
+        lock_dir = self.codex_home / "session-recovery-locks"
+        lock_dir.mkdir(mode=0o700)
+        path = lock_dir / (hashlib.sha256(sid.encode()).hexdigest() + ".lock")
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.launch(sid).returncode, 2)
+            self.assertEqual(self.state_now()["windows"], [])
+        finally:
+            os.close(fd)
+        self.reset_state(orca=False)
+        self.assertEqual(self.launch("13131313-1313-4313-8313-131313131313").returncode, 0)
+        self.assertTrue(self.state_now()["orca"])
+
+    def test_non_absence_list_sessions_error_never_creates_orca(self):
+        self.reset_state(orca=False, fail_list_sessions=True)
+        result = self.launch("21212121-2121-4121-8121-212121212121")
+        self.assertEqual(result.returncode, 2)
+        calls = self.state_now()["calls"]
+        self.assertTrue(any(call[0] == "list-sessions" for call in calls))
+        self.assertFalse(any(call[0] == "new-session" for call in calls))
+
+    def test_lock_file_symlink_fails_before_tmux(self):
+        sid = "22222222-2222-4222-8222-222222222222"
+        lock_dir = self.codex_home / "session-recovery-locks"
+        lock_dir.mkdir(mode=0o700)
+        target = self.root / "attacker-lock-target"
+        target.touch()
+        link = lock_dir / (hashlib.sha256(sid.encode()).hexdigest() + ".lock")
+        link.symlink_to(target)
+        self.assertEqual(self.launch(sid).returncode, 2)
+        self.assertEqual(self.state_now()["calls"], [])
+
+    def test_relative_codex_home_fails_before_tmux(self):
+        sid = "23232323-2323-4323-8323-232323232323"
+        self.env["CODEX_HOME"] = "relative-codex-home"
+        self.assertEqual(self.launch(sid).returncode, 2)
+        self.assertEqual(self.state_now()["calls"], [])
+
+    def test_insecure_lock_directory_fails_closed(self):
+        lock_dir = self.codex_home / "session-recovery-locks"
+        lock_dir.mkdir(mode=0o700)
+        lock_dir.chmod(0o755)
+        self.assertEqual(self.launch("14141414-1414-4414-8414-141414141414").returncode, 2)
+        self.assertEqual(self.state_now()["windows"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
