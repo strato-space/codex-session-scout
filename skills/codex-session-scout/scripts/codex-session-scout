@@ -423,6 +423,9 @@ def _index_source_file(db, profile: str, kind: str, source_id: str, path: Path, 
 
 
 def run_index(args) -> int:
+    if args.index_action in ("update", "rebuild") and args.source in ("code", "all") and not args.repo:
+        print("Code indexing requires at least one explicit --repo; use --source sessions for session-only indexing.", file=sys.stderr)
+        return 2
     path = _index_db_path(args.index_file)
     if args.index_action == "clear":
         removed = False
@@ -431,7 +434,11 @@ def run_index(args) -> int:
             except FileNotFoundError: pass
         print("Index cleared" if removed else "Index already absent")
         return 0
-    db = _open_index(path)
+    try:
+        db = _open_index(path)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     try:
         if args.index_action == "rebuild":
             db.execute("BEGIN")
@@ -5160,9 +5167,21 @@ _SECRET_ASSIGNMENT_RE = re.compile(
 )
 _AUTHORIZATION_RE = re.compile(r"(?i)(\bauthorization\s*[:=]\s*)(?:bearer\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+(?:\s+[^\s,;}]+)?)")
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[^\s,;}\"']+")
+_GITHUB_TOKEN_RE = re.compile(r"\bghp_[A-Za-z0-9]{10,}\b")
 _ENV_SECRET_RE = re.compile(r"(?i)(\b[A-Z_][A-Z0-9_]*(?:PASSWORD|PASSWD|TOKEN|SECRET|API_KEY|ACCESS_KEY|CREDENTIAL|AUTHORIZATION)[A-Z0-9_]*\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)")
 _COMMAND_QUERY_BATCH_SIZE = 16
 _INSTALL_RE = re.compile(r"(?i)(?:^|\s)(?:nvm\s+install|npm\s+(?:i|install|ci)|pnpm\s+(?:i|install)|yarn\s+add|brew\s+install|pip(?:3)?\s+install|uv\s+pip\s+install)(?:\s|$)")
+
+
+def _redact_text_evidence(text: str) -> str:
+    text = _AUTHORIZATION_RE.sub(r"\1[REDACTED]", text)
+    text = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    text = _GITHUB_TOKEN_RE.sub("[REDACTED]", text)
+    text = _BASIC_AUTH_ARG_RE.sub(r"\1\2[REDACTED]", text)
+    text = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
+    text = _ENV_SECRET_RE.sub(r"\1[REDACTED]", text)
+    text = _SECRET_ARG_RE.sub(r"\1[REDACTED]", text)
+    return _SECRET_ASSIGNMENT_RE.sub(r"\1[REDACTED]", text)
 
 
 def _redact_structured_evidence(value: object) -> object:
@@ -5173,6 +5192,8 @@ def _redact_structured_evidence(value: object) -> object:
         return [_redact_structured_evidence(item) for item in value]
     if isinstance(value, tuple):
         return [_redact_structured_evidence(item) for item in value]
+    if isinstance(value, str):
+        return _redact_text_evidence(value)
     return value
 
 
@@ -5189,14 +5210,7 @@ def redact_command_evidence(value: object) -> str | None:
                 return json.dumps(_redact_structured_evidence(parsed), ensure_ascii=False)
         except (TypeError, ValueError):
             pass
-    text = _AUTHORIZATION_RE.sub(r"\1[REDACTED]", text)
-    text = _BEARER_RE.sub("Bearer [REDACTED]", text)
-    text = _BASIC_AUTH_ARG_RE.sub(r"\1\2[REDACTED]", text)
-    text = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
-    text = _ENV_SECRET_RE.sub(r"\1[REDACTED]", text)
-    text = _SECRET_ARG_RE.sub(r"\1[REDACTED]", text)
-    text = _SECRET_ASSIGNMENT_RE.sub(r"\1[REDACTED]", text)
-    return text
+    return _redact_text_evidence(text)
 
 
 def _commands_roots(homes: list[str], source: str) -> list[tuple[str, Path]]:

@@ -1,3 +1,4 @@
+import gzip
 import importlib.machinery
 import importlib.util
 import json
@@ -90,6 +91,45 @@ class LocalIndexTests(unittest.TestCase):
         self.assertEqual(self.invoke("index", "clear"), 0)
         self.assertFalse(self.db.exists())
         self.assertFalse(any(Path(str(self.db) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")))
+
+    def test_update_removes_deleted_session_from_index(self):
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.invoke("search", "unique session needle phrase", "--source", "sessions")
+            self.assertEqual(len(json.loads(stream.getvalue())), 1)
+
+        self.session.unlink()
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.invoke("search", "unique session needle phrase", "--source", "sessions")
+            self.assertEqual(json.loads(stream.getvalue()), [])
+
+    def test_update_indexes_gzipped_session(self):
+        compressed_path = self.sessions / "rollout-compressed-session.jsonl.gz"
+        records = [
+            {"type": "session_meta", "payload": {"id": "compressed-session-1", "cwd": str(self.repo)}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "compressed session search marker"}},
+        ]
+        with gzip.open(compressed_path, "wt", encoding="utf-8") as stream:
+            stream.write("".join(json.dumps(record) + "\n" for record in records))
+
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.invoke("search", "compressed session search marker", "--source", "sessions")
+            results = json.loads(stream.getvalue())
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["session_id"], "compressed-session-1")
+
+    def test_index_update_all_without_repo_fails_before_opening_db(self):
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        before = self.db.read_bytes()
+        self.write_session("new candidate marker")
+        with patch.object(SCOUT, "_open_index") as open_index, \
+             patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            self.assertEqual(self.invoke("index", "update", "--source", "all"), 2)
+            open_index.assert_not_called()
+            self.assertIn("--repo", err.getvalue())
+        self.assertEqual(self.db.read_bytes(), before)
 
     def test_long_lines_are_chunked_with_column_references(self):
         # Exercise a token and a phrase crossing the 12k storage boundary.
@@ -238,7 +278,7 @@ class LocalIndexTests(unittest.TestCase):
             self.assertTrue(json.loads(stream.getvalue()))
         self.assertEqual(self.session.read_bytes(), before)
 
-    def test_missing_fts5_is_reported_without_breaking_scan_search(self):
+    def test_open_index_reports_missing_fts5(self):
         class NoFts:
             def execute(self, query):
                 if "fts5" in query:
@@ -249,6 +289,28 @@ class LocalIndexTests(unittest.TestCase):
         with patch.object(SCOUT.sqlite3, "connect", return_value=NoFts()):
             with self.assertRaisesRegex(RuntimeError, "FTS5 is unavailable"):
                 SCOUT._open_index(self.db)
+
+    def test_cli_reports_fts_initialization_failure_and_scan_fulltext_remains_available(self):
+        class NoFts:
+            def execute(self, query):
+                if "fts5" in query.lower():
+                    raise SCOUT.sqlite3.OperationalError("no such module: fts5")
+                return []
+            def close(self):
+                pass
+
+        argv = ["codex-session-scout", "index", "update", "--source", "sessions", "--index-file", str(self.db)]
+        with patch.object(SCOUT.sqlite3, "connect", return_value=NoFts()), \
+             patch("sys.argv", argv), \
+             patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            self.assertEqual(SCOUT.main(), 2)
+        self.assertIn("SQLite FTS5 is unavailable", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+        with patch("sys.argv", ["codex-session-scout", "list", "--source", "live", "--fulltext", "unique session needle phrase", "--format", "json"]), \
+             patch("sys.stdout", new_callable=__import__("io").StringIO) as output:
+            self.assertEqual(SCOUT.main(), 0)
+        self.assertIn("sanitized-session-1", output.getvalue())
 
     def test_non_fts_sqlite_error_preserves_actionable_diagnostic(self):
         class LockedIndex:

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills/codex-session-scout/scripts/codex-session-scout"
@@ -125,6 +125,100 @@ class CommandsTests(unittest.TestCase):
             self.assertIn("https://[REDACTED]@example.test/repo", row["result"])
             self.assertIn("https://example.test/users/alice/repo", row["command"])
             self.assertIn("https://example.test/users/alice/repo", row["result"])
+
+    def test_nested_structured_command_output_redacts_string_leaves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "codex"
+            directory = home / "sessions" / "2026" / "12" / "09"
+            directory.mkdir(parents=True)
+            sid = "abcdef18-1234-5678-90ab-abcdef012345"
+            timestamp = datetime.now(timezone.utc).isoformat()
+            output = {
+                "metadata": {
+                    "header": "Authorization: Bearer nestedHeaderSecret",
+                    "message": "uploaded with ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+                },
+                "events": [{"note": "nested leaf remains visible"}],
+            }
+            events = [
+                {"type": "session_meta", "payload": {"id": sid, "cwd": "/tmp/work", "timestamp": timestamp}},
+                {"type": "response_item", "timestamp": timestamp, "payload": {"type": "function_call", "name": "exec_command", "call_id": "nested-auth", "arguments": json.dumps({"cmd": "npm ci"})}},
+                {"type": "response_item", "timestamp": timestamp, "payload": {"type": "CommandExecution", "id": "nested-auth", "status": "completed", "exit_code": 0, "aggregated_output": json.dumps(output)}},
+            ]
+            (directory / f"rollout-{sid}.jsonl").write_text("\n".join(json.dumps(event) for event in events) + "\n")
+            env = {**os.environ, "CODEX_HOME": str(home)}
+            proc = subprocess.run([sys.executable, str(SCRIPT), "commands", "--contains", "npm ci", "--format", "json"],
+                                  env=env, text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            row = json.loads(proc.stdout)["events"][0]
+            self.assertNotIn("nestedHeaderSecret", proc.stdout)
+            self.assertNotIn("ghp_abcdefghijklmnopqrstuvwxyz0123456789", proc.stdout)
+            self.assertIn("[REDACTED]", row["result"])
+            self.assertIn("nested leaf remains visible", row["result"])
+
+    def test_explicit_lookback_and_all_history_are_wired_through_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "codex"
+            old = datetime.now(timezone.utc) - timedelta(days=45)
+            directory = home / "sessions" / old.strftime("%Y") / old.strftime("%m") / old.strftime("%d")
+            directory.mkdir(parents=True)
+            sid = "abcdef19-1234-5678-90ab-abcdef012345"
+            events = [
+                {"type": "session_meta", "payload": {"id": sid, "cwd": "/tmp/work", "timestamp": old.isoformat()}},
+                {"type": "response_item", "timestamp": old.isoformat(), "payload": {"type": "function_call", "name": "exec_command", "call_id": "old-command", "arguments": json.dumps({"cmd": "npm ci"})}},
+            ]
+            path = directory / f"rollout-{sid}.jsonl"
+            path.write_text("\n".join(json.dumps(event) for event in events) + "\n")
+            os.utime(path, (old.timestamp(), old.timestamp()))
+            env = {**os.environ, "CODEX_HOME": str(home)}
+
+            default = subprocess.run([sys.executable, str(SCRIPT), "commands", "--format", "json"],
+                                     env=env, text=True, capture_output=True)
+            self.assertEqual(default.returncode, 0, default.stderr)
+            self.assertEqual(json.loads(default.stdout)["events"], [])
+
+            widened = subprocess.run([sys.executable, str(SCRIPT), "commands", "--lookback", "90d", "--format", "json"],
+                                     env=env, text=True, capture_output=True)
+            self.assertEqual(widened.returncode, 0, widened.stderr)
+            self.assertEqual([row["session_id"] for row in json.loads(widened.stdout)["events"]], [sid])
+
+            all_history = subprocess.run([sys.executable, str(SCRIPT), "commands", "--all-history", "--format", "json"],
+                                         env=env, text=True, capture_output=True)
+            self.assertEqual(all_history.returncode, 0, all_history.stderr)
+            self.assertEqual([row["session_id"] for row in json.loads(all_history.stdout)["events"]], [sid])
+
+    def test_command_search_coexists_with_index_cli_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "codex"
+            directory = home / "sessions" / "2026" / "12" / "09"
+            directory.mkdir(parents=True)
+            sid = "abcdef20-1234-5678-90ab-abcdef012345"
+            timestamp = datetime.now(timezone.utc).isoformat()
+            events = [
+                {"type": "session_meta", "payload": {"id": sid, "cwd": str(home), "timestamp": timestamp}},
+                {"type": "response_item", "timestamp": timestamp, "payload": {"type": "function_call", "name": "exec_command", "call_id": "shared-cli", "arguments": json.dumps({"cmd": "npm ci"})}},
+            ]
+            (directory / f"rollout-{sid}.jsonl").write_text("\n".join(json.dumps(event) for event in events) + "\n")
+            env = {**os.environ, "CODEX_HOME": str(home)}
+
+            command = subprocess.run([sys.executable, str(SCRIPT), "commands", "--contains", "npm ci", "--format", "json"],
+                                     env=env, text=True, capture_output=True)
+            self.assertEqual(command.returncode, 0, command.stderr)
+            self.assertEqual([row["session_id"] for row in json.loads(command.stdout)["events"]], [sid])
+
+            indexed = subprocess.run([sys.executable, str(SCRIPT), "index", "update", "--source", "sessions"],
+                                     env=env, text=True, capture_output=True)
+            self.assertEqual(indexed.returncode, 0, indexed.stderr)
+
+            search = subprocess.run([sys.executable, str(SCRIPT), "search", "npm ci", "--source", "sessions", "--mode", "exact"],
+                                    env=env, text=True, capture_output=True)
+            self.assertEqual(search.returncode, 0, search.stderr)
+            self.assertIn(sid, search.stdout)
+
+            command_after_index = subprocess.run([sys.executable, str(SCRIPT), "commands", "--contains", "npm ci", "--format", "json"],
+                                                 env=env, text=True, capture_output=True)
+            self.assertEqual(command_after_index.returncode, 0, command_after_index.stderr)
+            self.assertEqual([row["session_id"] for row in json.loads(command_after_index.stdout)["events"]], [sid])
 
     def test_recent_events_profiles_redaction_results_and_old_filter(self):
         with tempfile.TemporaryDirectory() as tmp:
