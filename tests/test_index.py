@@ -120,6 +120,20 @@ class LocalIndexTests(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]["session_id"], "compressed-session-1")
 
+    def test_malformed_compressed_session_update_preserves_existing_index(self):
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        malformed = self.sessions / "rollout-malformed-session.jsonl.gz"
+        malformed.write_bytes(b"not a gzip stream")
+
+        with patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 2)
+            self.assertIn("Partial index coverage", err.getvalue())
+            self.assertIn(str(malformed), err.getvalue())
+
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.invoke("search", "unique session needle phrase", "--source", "sessions")
+            self.assertEqual(len(json.loads(stream.getvalue())), 1)
+
     def test_index_update_all_without_repo_fails_before_opening_db(self):
         self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
         before = self.db.read_bytes()
@@ -130,6 +144,32 @@ class LocalIndexTests(unittest.TestCase):
             open_index.assert_not_called()
             self.assertIn("--repo", err.getvalue())
         self.assertEqual(self.db.read_bytes(), before)
+
+    def test_cli_reports_index_directory_creation_error(self):
+        with patch.object(Path, "mkdir", side_effect=PermissionError("injected directory denial")), \
+             patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 2)
+        self.assertIn("Unable to create local search index directory", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_cli_closes_index_when_permissions_cannot_be_set(self):
+        real_connect = SCOUT.sqlite3.connect
+        connections = []
+
+        def capture_connect(*args, **kwargs):
+            db = real_connect(*args, **kwargs)
+            connections.append(db)
+            return db
+
+        with patch.object(SCOUT.sqlite3, "connect", side_effect=capture_connect), \
+             patch.object(SCOUT.os, "chmod", side_effect=PermissionError("injected chmod denial")), \
+             patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 2)
+        self.assertIn("Unable to secure local search index", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertEqual(len(connections), 1)
+        with self.assertRaises(SCOUT.sqlite3.ProgrammingError):
+            connections[0].execute("SELECT 1")
 
     def test_long_lines_are_chunked_with_column_references(self):
         # Exercise a token and a phrase crossing the 12k storage boundary.

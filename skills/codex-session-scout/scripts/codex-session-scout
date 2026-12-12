@@ -361,7 +361,10 @@ def _open_index(path: Path, *, readonly: bool = False):
         except sqlite3.OperationalError as exc:
             raise RuntimeError(f"Unable to open local search index {path}: {exc}") from exc
     else:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as exc:
+            raise RuntimeError(f"Unable to create local search index directory {path.parent}: {exc}") from exc
         try:
             db = sqlite3.connect(path)
         except sqlite3.OperationalError as exc:
@@ -387,6 +390,9 @@ def _open_index(path: Path, *, readonly: bool = False):
             if "no such module: fts5" in str(exc).lower():
                 raise RuntimeError("SQLite FTS5 is unavailable; existing scan-based list --fulltext remains available") from exc
             raise RuntimeError(f"Unable to initialize local search index {path}: {exc}") from exc
+        except OSError as exc:
+            db.close()
+            raise RuntimeError(f"Unable to secure local search index {path} permissions: {exc}") from exc
     return db
 
 
@@ -436,7 +442,7 @@ def run_index(args) -> int:
         return 0
     try:
         db = _open_index(path)
-    except RuntimeError as exc:
+    except (RuntimeError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     try:
@@ -5167,7 +5173,7 @@ _SECRET_ASSIGNMENT_RE = re.compile(
 )
 _AUTHORIZATION_RE = re.compile(r"(?i)(\bauthorization\s*[:=]\s*)(?:bearer\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+(?:\s+[^\s,;}]+)?)")
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[^\s,;}\"']+")
-_GITHUB_TOKEN_RE = re.compile(r"\bghp_[A-Za-z0-9]{10,}\b")
+_GITHUB_TOKEN_RE = re.compile(r"\b(?:github_pat_|gh[pousr]_)[A-Za-z0-9_.-]+\b", re.IGNORECASE)
 _ENV_SECRET_RE = re.compile(r"(?i)(\b[A-Z_][A-Z0-9_]*(?:PASSWORD|PASSWD|TOKEN|SECRET|API_KEY|ACCESS_KEY|CREDENTIAL|AUTHORIZATION)[A-Z0-9_]*\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)")
 _COMMAND_QUERY_BATCH_SIZE = 16
 _INSTALL_RE = re.compile(r"(?i)(?:^|\s)(?:nvm\s+install|npm\s+(?:i|install|ci)|pnpm\s+(?:i|install)|yarn\s+add|brew\s+install|pip(?:3)?\s+install|uv\s+pip\s+install)(?:\s|$)")

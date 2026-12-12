@@ -156,6 +156,21 @@ class CommandsTests(unittest.TestCase):
             self.assertIn("[REDACTED]", row["result"])
             self.assertIn("nested leaf remains visible", row["result"])
 
+    def test_nested_structured_values_redact_all_github_token_prefixes(self):
+        redact = runpy.run_path(str(SCRIPT))["redact_command_evidence"]
+        prefixes = ("ghp_", "github_pat_", "gho_", "ghu_", "ghs_", "ghr_")
+        tokens = [prefix + "payload_with_underscores_and-hyphens_123" for prefix in prefixes]
+        tokens.append("ghs_APPID_JWT.header_segment.payload_segment.signature_segment")
+        for token in tokens:
+            with self.subTest(token_prefix=token.split("_", 1)[0]):
+                value = {"metadata": [{"note": f"nested token {token} remains private"}]}
+                redacted = redact(value)
+                self.assertNotIn(token, redacted)
+                self.assertNotIn("header_segment", redacted)
+                self.assertNotIn("payload_segment", redacted)
+                self.assertNotIn("signature_segment", redacted)
+                self.assertIn("[REDACTED]", redacted)
+
     def test_explicit_lookback_and_all_history_are_wired_through_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "codex"
