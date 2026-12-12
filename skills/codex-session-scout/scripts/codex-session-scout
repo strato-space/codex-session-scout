@@ -331,7 +331,7 @@ def iter_session_paths(source_roots: list[tuple[str, Path]]):
 
 
 def iter_newest_first_session_paths(
-    source_roots: list[tuple[str, Path]], deadline: float | None,
+    source_roots: list[tuple[str, Path]], deadline: float | None, on_error=None,
 ):
     """Enumerate and heap-order candidate sessions with periodic deadline checks."""
     candidates = []
@@ -358,9 +358,13 @@ def iter_newest_first_session_paths(
                             elif entry.is_file(follow_symlinks=True) and entry.name.endswith(suffixes):
                                 stamp = entry.stat(follow_symlinks=True).st_mtime
                                 heapq.heappush(candidates, (-stamp, str(path), source_name, path))
-                        except OSError:
+                        except OSError as exc:
+                            if on_error is not None:
+                                on_error(path, exc)
                             continue
-            except OSError:
+            except OSError as exc:
+                if on_error is not None:
+                    on_error(directory, exc)
                 continue
     while candidates:
         if deadline is not None and time.monotonic() >= deadline:
@@ -470,6 +474,7 @@ def session_info(
     agent_nickname = ""
     agent_path = ""
     parent_thread_id = ""
+    is_subagent = False
     try:
         with open_session_text(path) as f:
             for line_number, line in enumerate(f, start=1):
@@ -502,6 +507,8 @@ def session_info(
                         agent_path = extract_agent_path(payload)
                     if not parent_thread_id:
                         parent_thread_id = extract_parent_thread_id(payload)
+                    if not is_subagent:
+                        is_subagent = payload.get("thread_source") == "subagent" or bool(source_subagent_spawn(payload.get("source")))
                 elif obj.get("type") == "event_msg":
                     if payload.get("type") == "user_message" and not preview:
                         preview = extract_title_from_message(payload.get("message") or "")
@@ -541,6 +548,7 @@ def session_info(
         "agent_nickname": agent_nickname,
         "agent_path": agent_path,
         "parent_thread_id": parent_thread_id,
+        "is_subagent": is_subagent,
         "source": source_name,
         "path": path,
         "started_at": started_at,
@@ -4883,6 +4891,329 @@ def read_diagnose_tool_commands(path: Path, session_id: str, since_epoch: float,
     return report
 
 
+_SECRET_ARG_RE = re.compile(r"(?i)(--?(?:password|passwd|token|secret|api[-_]?key|authorization)(?:=|\s+))(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)")
+_BASIC_AUTH_ARG_RE = re.compile(r"(?i)(^|\s)((?:-u|--user)(?:=|\s+))(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)")
+_URL_USERINFO_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^/@\s?#]+@")
+_SECRET_KEY_RE = re.compile(r"(?i)(?:password|passwd|token|secret|api[-_]?key|access[-_]?key|credential|authorization|private[-_]?key)")
+_SECRET_ASSIGNMENT_RE = re.compile(
+    r"(?i)([\"']?[A-Z0-9_.-]*(?:password|passwd|token|secret|api[-_]?key|access[-_]?key|credential|authorization|private[-_]?key)[A-Z0-9_.-]*[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)"
+)
+_AUTHORIZATION_RE = re.compile(r"(?i)(\bauthorization\s*[:=]\s*)(?:bearer\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+(?:\s+[^\s,;}]+)?)")
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[^\s,;}\"']+")
+_ENV_SECRET_RE = re.compile(r"(?i)(\b[A-Z_][A-Z0-9_]*(?:PASSWORD|PASSWD|TOKEN|SECRET|API_KEY|ACCESS_KEY|CREDENTIAL|AUTHORIZATION)[A-Z0-9_]*\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)")
+_COMMAND_QUERY_BATCH_SIZE = 16
+_INSTALL_RE = re.compile(r"(?i)(?:^|\s)(?:nvm\s+install|npm\s+(?:i|install|ci)|pnpm\s+(?:i|install)|yarn\s+add|brew\s+install|pip(?:3)?\s+install|uv\s+pip\s+install)(?:\s|$)")
+
+
+def _redact_structured_evidence(value: object) -> object:
+    if isinstance(value, dict):
+        return {key: ("[REDACTED]" if _SECRET_KEY_RE.search(str(key)) else _redact_structured_evidence(item))
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_structured_evidence(item) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_structured_evidence(item) for item in value]
+    return value
+
+
+def redact_command_evidence(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(_redact_structured_evidence(value), ensure_ascii=False)
+    text = str(value)
+    if text.lstrip().startswith(("{", "[")):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, (dict, list)):
+                return json.dumps(_redact_structured_evidence(parsed), ensure_ascii=False)
+        except (TypeError, ValueError):
+            pass
+    text = _AUTHORIZATION_RE.sub(r"\1[REDACTED]", text)
+    text = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    text = _BASIC_AUTH_ARG_RE.sub(r"\1\2[REDACTED]", text)
+    text = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
+    text = _ENV_SECRET_RE.sub(r"\1[REDACTED]", text)
+    text = _SECRET_ARG_RE.sub(r"\1[REDACTED]", text)
+    text = _SECRET_ASSIGNMENT_RE.sub(r"\1[REDACTED]", text)
+    return text
+
+
+def _commands_roots(homes: list[str], source: str) -> list[tuple[str, Path]]:
+    roots = []
+    for home in homes:
+        codex_home = Path(home).expanduser()
+        alias = str(codex_home)
+        roots.append((alias, codex_home / "sessions"))
+        if source == "all":
+            roots.append((alias, codex_home / "archived_sessions"))
+    return roots
+
+
+def _literal_command_candidates(paths: list[Path], query: str) -> set[Path] | None:
+    """Use a narrow literal prefilter; Python validates command text after parsing hits."""
+    if shutil.which("rg") is None:
+        return None
+    if not paths:
+        return set()
+    matches = set()
+    for start in range(0, len(paths), 500):
+        try:
+            result = subprocess.run(
+                ["rg", "-l", "-i", "--fixed-strings", "--hidden", "--no-ignore", "--no-config",
+                 "--search-zip", "-e", query, *(str(path) for path in paths[start:start + 500])],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode not in {0, 1}:
+            return None
+        matches.update(Path(line.strip()).resolve() for line in result.stdout.splitlines() if line.strip())
+    return matches
+
+
+def _query_requires_json_escape_bypass(query: str) -> bool:
+    """Avoid raw-text prefilter false negatives for JSON-escaped command text."""
+    return any(char in query for char in ('"', "\\", "\r", "\n", "\t"))
+
+
+def _load_commands_index(profile: str) -> tuple[dict[str, dict[str, str]], list[dict]]:
+    index_path = Path(profile) / SESSION_INDEX_FILE
+    entries = {}
+    warnings = []
+    if not index_path.exists():
+        return entries, warnings
+    try:
+        with index_path.open("r", encoding="utf-8", errors="replace") as stream:
+            for line_number, line in enumerate(stream, 1):
+                try:
+                    obj = json.loads(line)
+                except (TypeError, ValueError):
+                    warnings.append({"path": str(index_path), "kind": "malformed_index", "line": line_number,
+                                     "message": "Malformed profile index record was skipped; index coverage is partial."})
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                sid = str(obj.get("id") or "").strip()
+                if sid:
+                    entries[sid] = {"thread_name": str(obj.get("thread_name") or "").strip(),
+                                    "updated_at": str(obj.get("updated_at") or "").strip()}
+    except OSError as exc:
+        warnings.append({"path": str(index_path), "kind": "index_read_error",
+                         "message": f"Profile session index could not be read ({type(exc).__name__}); index fallback is unavailable."})
+    return entries, warnings
+
+
+def _scan_command_events(
+    path: Path, sid: str, cutoff: float | None, limit: int,
+    contains: str | None = None, install_only: bool = False,
+) -> dict:
+    grouped = {}
+    warnings = []
+    malformed = 0
+    try:
+        with open_session_text(path) as stream:
+            for line_no, line in enumerate(stream, 1):
+                try:
+                    event = json.loads(line)
+                except (ValueError, TypeError):
+                    malformed += 1
+                    continue
+                if not isinstance(event, dict):
+                    malformed += 1
+                    continue
+                when = parse_iso(str(event.get("timestamp") or ""))
+                if cutoff is not None and when and when.timestamp() < cutoff:
+                    continue
+                parsed = _diagnose_event_tool_item(event)
+                if not parsed:
+                    continue
+                item, kind = parsed
+                raw_cid = item.get("call_id") if kind != "command_execution" else item.get("id")
+                cid = raw_cid if isinstance(raw_cid, str) and raw_cid.strip() else None
+                key = cid or f"unpaired-line:{line_no}"
+                row = grouped.setdefault(key, {"call_id": cid, "inputs": [], "outputs": [], "executions": [], "turn_ids": []})
+                turn_id = conversation_turn_id(item) or conversation_turn_id(event.get("payload") or {})
+                if turn_id and turn_id not in row["turn_ids"]:
+                    row["turn_ids"].append(turn_id)
+                if kind == "function_call":
+                    row["inputs"].append({"tool": item.get("name"), "command": _tool_input_command(item.get("arguments"), item.get("name")),
+                                          "timestamp": when.isoformat() if when else event.get("timestamp"), "line": line_no, "turn_id": turn_id})
+                elif kind == "function_call_output":
+                    row["outputs"].append({"result": item.get("output"), "line": line_no, "turn_id": turn_id})
+                else:
+                    row["executions"].append({"status": item.get("status"), "exit_code": item.get("exit_code"),
+                                              "result": item.get("aggregated_output"), "line": line_no, "turn_id": turn_id})
+        rows = []
+        for row in grouped.values():
+            inputs = row["inputs"]
+            if not inputs:
+                if row["outputs"] or row["executions"]:
+                    warnings.append({"path": str(path), "kind": "orphan_result", "call_id": row["call_id"],
+                                     "message": "Recorded command result has no paired input; it was not attributed."})
+                continue
+            conflict = len(inputs) > 1 or len(row["outputs"]) > 1 or len(row["executions"]) > 1 or len(row["turn_ids"]) > 1
+            if conflict:
+                warnings.append({"path": str(path), "kind": "conflicting_call_id", "call_id": row["call_id"],
+                                 "message": "Duplicate or cross-turn call ID observations were kept unpaired; associated result is unknown."})
+            for observation in inputs:
+                command = redact_command_evidence(observation["command"])
+                if not command:
+                    continue
+                install_heuristic = bool(_INSTALL_RE.search(command))
+                if contains and contains.casefold() not in command.casefold():
+                    continue
+                if install_only and not install_heuristic:
+                    continue
+                execution = row["executions"][0] if len(row["executions"]) == 1 else None
+                output = row["outputs"][0] if len(row["outputs"]) == 1 else None
+                exit_code = execution.get("exit_code") if execution else None
+                status = str(execution.get("status") or "").lower() if execution else ""
+                recorded_failure = (isinstance(exit_code, int) and exit_code != 0) or status in {"failed", "failure", "error"}
+                recorded_success = exit_code == 0 or status in {"completed", "success", "succeeded"}
+                outcome = "unknown" if conflict or (recorded_failure and recorded_success) else (
+                    "failure" if recorded_failure else "success" if recorded_success else "unknown")
+                result = execution.get("result") if execution and execution.get("result") is not None else output.get("result") if output else None
+                result_refs = []
+                for result_event in (row["outputs"][:1] + row["executions"][:1]):
+                    result_refs.append({"path": str(path), "line": result_event["line"], "call_id": row["call_id"]})
+                rows.append({"session_id": sid, "timestamp": observation["timestamp"], "tool": observation["tool"], "command": command,
+                             "install_heuristic": install_heuristic, "attempt": "recorded", "outcome": outcome,
+                             "result": None if conflict else redact_command_evidence(result),
+                             "source": {"path": str(path), "line": observation["line"], "call_id": row["call_id"]},
+                             "result_source": result_refs[0] if len(result_refs) == 1 and not conflict else None,
+                             "result_sources": [] if conflict else result_refs,
+                             "association_warning": "conflicting or cross-turn call ID; result left unpaired" if conflict else None})
+        if malformed:
+            warnings.append({"path": str(path), "kind": "malformed_records", "count": malformed,
+                             "message": "Malformed JSON records were skipped; command-event coverage is partial."})
+        return {"events": rows[:limit], "warnings": warnings}
+    except (OSError, EOFError, subprocess.SubprocessError, RuntimeError) as exc:
+        return {"events": [], "warnings": [{"path": str(path), "kind": "read_error",
+                                               "message": f"Session event scan failed ({type(exc).__name__}); no-match result is unavailable."}]}
+
+
+def run_commands(args: argparse.Namespace) -> int:
+    homes = args.codex_home or [_DEFAULT_CODEX_HOME]
+    roots = _commands_roots(homes, args.source)
+    entries_by_profile = {}
+    warnings = []
+    for home in homes:
+        profile = str(Path(home).expanduser())
+        entries_by_profile[profile], index_warnings = _load_commands_index(profile)
+        warnings.extend(index_warnings)
+    cutoff = None if args.all_history else time.time() - args.lookback
+    candidates = []
+    def report_walk_error(path: Path, exc: OSError) -> None:
+        warnings.append({"path": str(path), "kind": "enumeration_error",
+                         "message": f"Candidate enumeration failed ({type(exc).__name__}); search coverage is partial."})
+
+    output = []
+    child_sessions_skipped = 0
+    literal_candidate_files = 0
+
+    def scan_candidate(profile: str, path: Path, sid: str) -> None:
+        nonlocal child_sessions_skipped
+        if not sid:
+            return
+        profile_entries = entries_by_profile.get(profile, {})
+        record = session_info(path, profile, profile_entries)
+        if record.get("parent_thread_id") or record.get("is_subagent"):
+            child_sessions_skipped += 1
+            warnings.append({"path": str(path), "kind": "child_session_skipped",
+                             "message": "Session may be a child/subagent; omitted because validated ownership projection is unavailable."})
+            return
+        scan = _scan_command_events(path, sid, cutoff, args.limit, args.contains, args.install_only)
+        warnings.extend(scan["warnings"])
+        for event in scan["events"]:
+            event.update({"profile": profile, "title": record["title"], "cwd": record["cwd"], "agent": record["agent_type"],
+                          "coverage_warning": "child attribution unavailable unless validated ownership evidence is present; partial V2 traces may omit child commands"})
+            output.append(event)
+
+    if args.contains:
+        # Candidate paths are yielded newest-first; apply the timestamp gate
+        # before bounded ripgrep batches, then stop after the global limit.
+        query_candidates = []
+        for profile, path in iter_newest_first_session_paths(roots, deadline=None, on_error=report_walk_error):
+            sid = extract_id_from_filename(path.name)
+            profile_entries = entries_by_profile.get(profile, {})
+            indexed = parse_iso(profile_entries.get(sid, {}).get("updated_at", ""))
+            try:
+                stat = path.stat()
+                activity = indexed.timestamp() if stat.st_size == 0 and indexed else stat.st_mtime
+            except OSError as exc:
+                warnings.append({"path": str(path), "kind": "stat_error",
+                                 "message": f"Candidate metadata unavailable ({type(exc).__name__}); candidate was skipped."})
+                continue
+            if cutoff is not None and activity < cutoff:
+                continue
+            # Empty files cannot contain a recorded command and use index-only
+            # metadata for default recent discovery, not literal command hits.
+            if stat.st_size == 0:
+                continue
+            query_candidates.append((activity, profile, path, sid))
+        rg_unavailable = False
+        for start in range(0, len(query_candidates), _COMMAND_QUERY_BATCH_SIZE):
+            batch = query_candidates[start:start + _COMMAND_QUERY_BATCH_SIZE]
+            batch_paths = [candidate[2] for candidate in batch]
+            if _query_requires_json_escape_bypass(args.contains):
+                # Command text is serialized inside JSON strings, so a literal
+                # raw-text search can miss quotes/backslashes after escaping.
+                # Safely scan this bounded batch with the exact Python parser.
+                rg_matches = {path.resolve() for path in batch_paths}
+            elif rg_unavailable:
+                rg_matches = {path.resolve() for path in batch_paths}
+            else:
+                rg_matches = _literal_command_candidates(batch_paths, args.contains)
+            if rg_matches is None:
+                warnings.append({"kind": "query_prefilter_unavailable",
+                                 "message": "Literal command prefilter failed; using exact Python scanning for this and later bounded batches."})
+                rg_unavailable = True
+                rg_matches = {path.resolve() for path in batch_paths}
+            for _, profile, path, sid in batch:
+                if path.resolve() not in rg_matches:
+                    continue
+                literal_candidate_files += 1
+                scan_candidate(profile, path, sid)
+                if len(output) >= args.limit:
+                    break
+            if len(output) >= args.limit:
+                break
+        candidate_count = literal_candidate_files
+    else:
+        for source_name, file_path in iter_newest_first_session_paths(roots, deadline=None, on_error=report_walk_error):
+            sid = extract_id_from_filename(file_path.name)
+            profile_entries = entries_by_profile.get(source_name, {})
+            indexed = parse_iso(profile_entries.get(sid, {}).get("updated_at", ""))
+            try:
+                activity = indexed.timestamp() if file_path.stat().st_size == 0 and indexed else file_path.stat().st_mtime
+            except OSError as exc:
+                warnings.append({"path": str(file_path), "kind": "stat_error",
+                                 "message": f"Candidate metadata unavailable ({type(exc).__name__}); candidate was skipped."})
+                continue
+            if cutoff is not None and activity < cutoff:
+                continue
+            candidates.append((activity, source_name, file_path, sid))
+        candidates.sort(key=lambda row: (-row[0], row[2].as_posix(), row[3]))
+        for _, profile, path, sid in candidates:
+            scan_candidate(profile, path, sid)
+            if len(output) >= args.limit:
+                break
+        candidate_count = len(candidates)
+    payload = {"lookback_seconds": None if args.all_history else args.lookback, "profiles": homes,
+               "candidate_sessions": candidate_count, "child_sessions_skipped": child_sessions_skipped,
+               "coverage": "parent-session candidates only; child/subagent sessions are conservatively omitted unless validated ownership projection is available",
+               "partial": bool(warnings), "warnings": warnings, "events": output[:args.limit]}
+    if args.format == "json":
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        for event in output[:args.limit]:
+            print(f"{event['timestamp']} [{event['profile']}] {event['session_id']} {event['cwd']} {event['tool']} {event['outcome']} {event['command']}\n  {event['source']['path']}:{event['source']['line']} call={event['source']['call_id']}")
+        for warning in warnings:
+            print(f"Warning: {warning['message']} ({warning.get('path', 'profile metadata')})", file=sys.stderr)
+    return 1 if warnings else 0
+
+
 def _hook_diagnostic_records(native_errors: list[dict], app_logs: dict) -> list[dict]:
     hooks = []
     for record in native_errors:
@@ -5510,6 +5841,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not print a header row for table output.",
     )
     list_parser.set_defaults(func=run_list)
+
+    commands_parser = subparsers.add_parser(
+        "commands", help="Search recorded command/tool events across recent sessions (read-only).",
+        description="Search exact recorded tool command events. Defaults to the last 21 days in the current CODEX_HOME (or ~/.codex).",
+    )
+    commands_parser.add_argument("--codex-home", action="append", metavar="PATH",
+                                 help="Explicit CODEX_HOME root; repeat for multiple profiles. Defaults to current CODEX_HOME or ~/.codex.")
+    commands_parser.add_argument("--source", choices=SOURCE_CHOICES, default="all",
+                                 help="Search live sessions or also archived sessions. Default: all.")
+    commands_parser.add_argument("--lookback", type=parse_duration, default=parse_duration("21d"), metavar="DURATION",
+                                 help="Recent event/session lookback (e.g. 7d or 30d). Default: 21d.")
+    commands_parser.add_argument("--all-history", action="store_true", help="Explicitly search all available history.")
+    commands_parser.add_argument("--contains", metavar="TEXT", help="Case-insensitive literal substring filter for recorded commands.")
+    commands_parser.add_argument("--install-only", action="store_true", help="Keep commands matching the documented package-install heuristic.")
+    commands_parser.add_argument("--limit", type=int, default=100, help="Maximum command events to emit. Default: 100.")
+    commands_parser.add_argument("--format", choices=("text", "json"), default="text")
+    commands_parser.set_defaults(func=run_commands)
 
     fetch_parser = subparsers.add_parser(
         "fetch",
