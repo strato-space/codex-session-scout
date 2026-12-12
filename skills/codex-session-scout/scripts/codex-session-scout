@@ -486,13 +486,12 @@ def run_index(args) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     try:
+        selected_kinds = (["session"] if args.source == "sessions" else
+                          ["code"] if args.source == "code" else
+                          ["session", "code"])
         if args.index_action == "rebuild":
             db.execute("BEGIN")
-        if args.index_action == "rebuild":
-            kinds_to_rebuild = (["session"] if args.source=="sessions" else ["code"] if args.source=="code" else ["session","code"])
-            if "code" in kinds_to_rebuild and not args.repo:
-                kinds_to_rebuild.remove("code")
-            for kind in kinds_to_rebuild:
+            for kind in selected_kinds:
                 if kind == "code":
                     roots = {_index_repo_root(Path(r).expanduser().resolve()) or str(Path(r).expanduser().resolve()) for r in args.repo}
                     for root in roots:
@@ -503,6 +502,7 @@ def run_index(args) -> int:
                     db.execute("DELETE FROM sources WHERE profile=? AND kind=?", (args.profile,kind))
         scopes = []
         errors = []
+        metadata_warnings = []
         incomplete_sessions = set()
         incomplete_repos = set()
         if args.source in ("sessions", "all"):
@@ -517,8 +517,6 @@ def run_index(args) -> int:
                     errors.append(f"unable to enumerate session root {root}: {exc}")
                     incomplete_sessions.add(name)
         if args.source in ("code", "all"):
-            if not args.repo:
-                errors.append("code indexing requires at least one explicit --repo")
             for repo_arg in args.repo:
                 repo = Path(repo_arg).expanduser().resolve()
                 root = _index_repo_root(repo) or str(repo)
@@ -550,12 +548,18 @@ def run_index(args) -> int:
                 try:
                     with open_session_text(file) as stream:
                         first = json.loads(next(stream, "{}"))
-                        payload = first.get("payload", {}) if isinstance(first,dict) else {}
-                        sid = str(payload.get("id", "")) if isinstance(payload,dict) else ""
-                        cwd_text = str(payload.get("cwd", "")).strip() if isinstance(payload,dict) else ""
+                        if not isinstance(first, dict):
+                            raise ValueError("first metadata record is not a JSON object")
+                        payload = first.get("payload", {})
+                        if not isinstance(payload, dict):
+                            raise ValueError("first metadata payload is not a JSON object")
+                        sid = str(payload.get("id", ""))
+                        cwd_text = str(payload.get("cwd", "")).strip()
                         cwd = Path(cwd_text).expanduser() if cwd_text else None
-                        if cwd is not None and cwd.is_dir(): repo_root = _index_repo_root(cwd)
-                except Exception: pass
+                        if cwd is not None and cwd.is_dir():
+                            repo_root = _index_repo_root(cwd)
+                except (OSError, EOFError, ValueError, subprocess.SubprocessError) as exc:
+                    metadata_warnings.append(f"unable to read session metadata for {file}: {exc}")
             result = _index_source_file(db,args.profile,kind,source_id,file,session_id=sid,repo_root=repo_root)
             if isinstance(result, str):
                 errors.append(result)
@@ -564,8 +568,7 @@ def run_index(args) -> int:
             else:
                 unchanged_count += 1
         # Remove stale entries only within the explicitly selected kind/source scope.
-        kinds = ["session"] if args.source=="sessions" else ["code"] if args.source=="code" else ["session","code"]
-        for kind in kinds:
+        for kind in selected_kinds:
             for source_id, source_path in db.execute("SELECT source_id,source_path FROM sources WHERE profile=? AND kind=?",(args.profile,kind)).fetchall():
                 if kind=="session" and source_id in incomplete_sessions: continue
                 if kind=="code" and source_id in incomplete_repos: continue
@@ -580,10 +583,10 @@ def run_index(args) -> int:
         else:
             db.commit()
         print(f"Indexed {indexed_count}; unchanged {unchanged_count}; selected {len(scopes)} source files in profile {args.profile!r} ({path})")
-        if errors:
-            for error in errors:
-                print(f"Warning: {error}", file=sys.stderr)
-            print(f"Partial index coverage: {len(errors)} source error(s)", file=sys.stderr)
+        if errors or metadata_warnings:
+            for warning in (*errors, *metadata_warnings):
+                print(f"Warning: {warning}", file=sys.stderr)
+            print(f"Partial index coverage: {len(errors)} source error(s), {len(metadata_warnings)} source metadata warning(s)", file=sys.stderr)
             return 2
         return 0
     except RuntimeError as exc:

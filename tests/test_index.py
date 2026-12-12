@@ -134,6 +134,36 @@ class LocalIndexTests(unittest.TestCase):
             self.invoke("search", "unique session needle phrase", "--source", "sessions")
             self.assertEqual(len(json.loads(stream.getvalue())), 1)
 
+    def _assert_malformed_metadata_indexes_readable_content(self, action):
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.invoke("search", "unique session needle phrase", "--source", "sessions")
+            original = json.loads(stream.getvalue())
+        self.assertEqual(original[0]["session_id"], "sanitized-session-1")
+        self.assertEqual(original[0]["repo_root"], str(self.repo.resolve()))
+
+        malformed_metadata = "{invalid first-line metadata\n"
+        readable_event = {"type": "event_msg", "payload": {"type": "user_message", "message": "readable metadata fallback marker"}}
+        self.session.write_text(malformed_metadata + json.dumps(readable_event) + "\n", encoding="utf-8")
+        with patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            self.assertEqual(self.invoke("index", action, "--source", "sessions"), 2)
+            self.assertIn("Partial index coverage", err.getvalue())
+            self.assertIn("session metadata", err.getvalue())
+            self.assertIn("1 source metadata warning(s)", err.getvalue())
+
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.assertEqual(self.invoke("search", "readable metadata fallback marker", "--source", "sessions"), 0)
+            result = json.loads(stream.getvalue())
+        self.assertEqual(len(result), 1)
+        self.assertIsNone(result[0]["session_id"])
+        self.assertIsNone(result[0]["repo_root"])
+
+    def test_update_metadata_warning_indexes_readable_content_without_stale_attribution(self):
+        self._assert_malformed_metadata_indexes_readable_content("update")
+
+    def test_rebuild_metadata_warning_indexes_readable_content_without_stale_attribution(self):
+        self._assert_malformed_metadata_indexes_readable_content("rebuild")
+
     def test_index_update_all_without_repo_fails_before_opening_db(self):
         self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
         before = self.db.read_bytes()
