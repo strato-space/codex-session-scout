@@ -16,6 +16,7 @@ Typical uses:
 - fetch a session and inspect the latest messages or raw events
 - review user requests and recorded final replies in chronological order, preserving all extracted text without display truncation
 - investigate generic `Hook failed` messages using local session, OMX, Codex app-log, and optional tmux evidence
+- find recorded command events across recent sessions without broad transcript searches
 
 ## Choose the evidence source
 
@@ -43,6 +44,39 @@ Run the bundled tool directly:
 ```bash
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --view ops --active-within 24h
 ```
+
+### Find recorded commands across sessions
+
+Use the separate `commands` path for command-event discovery. It defaults to a
+21-day lookback and the active `CODEX_HOME` (or `~/.codex`); other profiles are
+opt-in and repeatable. Widen time with `--lookback 60d`, or explicitly request
+all history with `--all-history`:
+
+```bash
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands --contains 'nvm install 24.22.1'
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands --install-only --limit 1
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands --lookback 60d --codex-home ~/.codex --codex-home ~/.codex2 --format json
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands --all-history --limit 50
+```
+
+This reports exact recorded tool inputs and any paired results with profile,
+session, event timestamp, session cwd, tool, source file/line/call ID. Credential-
+like values are redacted. Install labels are command-pattern heuristics only:
+they do not imply successful installation. Results are `success`, `failure`,
+or `unknown` based on recorded result evidence. The command is local/read-only
+and never runs logged commands. Child/subagent sessions are conservatively
+omitted unless a validated ownership projection is integrated; each omitted
+child candidate creates an explicit warning. Partial, malformed, or unreadable
+session/index data also produces warnings and a nonzero partial-result exit
+signal. Profile indexes are isolated by selected CODEX_HOME, including
+zero-byte timestamp fallback. No text, time, or proximity inference is used.
+Use `commands` rather than changing the full-text behavior of `list`.
+Use `--contains TEXT` for a literal command query or `--install-only` for
+heuristic package-install candidates; `--limit 1` stops after the first
+matching event in deterministic newest-first candidate order. Literal
+prefiltering uses bounded newest-first batches after the recent-activity gate;
+later batches are not scanned after the event limit is reached.
 
 The pinned operational table is `Live, Age, Status, Agent, Session, CWD, Title`; `Age` is time since the session was created and `Live` is time since the last log activity. Always keep `Session` as the full UUID because it is copied into `codex resume <session-id>`; do not abbreviate it in summaries.
 
