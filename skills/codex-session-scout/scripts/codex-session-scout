@@ -330,6 +330,266 @@ def iter_session_paths(source_roots: list[tuple[str, Path]]):
                     yield source_name, path
 
 
+def iter_index_session_paths(source_name: str, root: Path):
+    """Strict enumeration for indexing; unlike legacy scans, surface errors."""
+    pending = [root]
+    suffixes = (".jsonl", ".jsonl.gz", ".jsonl.zst")
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif entry.name.endswith(suffixes) and entry.is_file(follow_symlinks=False):
+                        yield source_name, path
+        except OSError as exc:
+            raise OSError(f"unable to enumerate {directory}: {exc}") from exc
+
+
+def _index_db_path(raw: str | None) -> Path:
+    return Path(raw).expanduser() if raw else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "scout-search.sqlite3"
+
+
+def _open_index(path: Path, *, readonly: bool = False):
+    if readonly:
+        if not path.is_file():
+            raise RuntimeError(f"Index does not exist: {path}; run 'index update' first")
+        try:
+            db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        except sqlite3.OperationalError as exc:
+            raise RuntimeError(f"Unable to open local search index {path}: {exc}") from exc
+    else:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            db = sqlite3.connect(path)
+        except sqlite3.OperationalError as exc:
+            raise RuntimeError(f"Unable to open local search index {path}: {exc}") from exc
+        try:
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(profile,kind,source_id,source_path,session_id,repo_root,line,column_offset,body)")
+            db.execute("CREATE TABLE IF NOT EXISTS sources(profile TEXT,kind TEXT,source_id TEXT,source_path TEXT,digest TEXT, PRIMARY KEY(profile,kind,source_id,source_path))")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(docs)")}
+            if "column_offset" not in columns:
+                # Preserve all profiles and kinds while upgrading the row shape.
+                # Legacy rows are retained for search, but digests are invalidated
+                # so the next scoped update refreshes formerly truncated content.
+                db.execute("CREATE VIRTUAL TABLE docs_migrated USING fts5(profile,kind,source_id,source_path,session_id,repo_root,line,column_offset,body)")
+                db.execute("INSERT INTO docs_migrated SELECT profile,kind,source_id,source_path,session_id,repo_root,line,1,body FROM docs")
+                db.execute("DROP TABLE docs")
+                db.execute("ALTER TABLE docs_migrated RENAME TO docs")
+                db.execute("DELETE FROM sources")
+            db.commit()
+            os.chmod(path, 0o600)
+        except sqlite3.OperationalError as exc:
+            db.close()
+            if "no such module: fts5" in str(exc).lower():
+                raise RuntimeError("SQLite FTS5 is unavailable; existing scan-based list --fulltext remains available") from exc
+            raise RuntimeError(f"Unable to initialize local search index {path}: {exc}") from exc
+    return db
+
+
+def _index_repo_root(path: Path) -> str:
+    try:
+        proc = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=5, env=_readonly_git_environment())
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _index_source_file(db, profile: str, kind: str, source_id: str, path: Path, *, session_id: str = "", repo_root: str = ""):
+    try:
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if kind == "session":
+            with open_session_text(path) as stream:
+                body = stream.read()
+        else:
+            body = raw.decode("utf-8", errors="replace")
+    except Exception as exc:
+        return f"unable to read {kind} source {path}: {exc}"
+    existing = db.execute("SELECT digest FROM sources WHERE profile=? AND kind=? AND source_id=? AND source_path=?", (profile,kind,source_id,str(path))).fetchone()
+    if existing and existing[0] == digest:
+        return False
+    rows = []
+    for number, line in enumerate(body.splitlines(), 1):
+        for offset in range(0, max(1, len(line)), 10000):
+            rows.append((profile,kind,source_id,str(path),session_id,repo_root,number,offset+1,line[offset:offset+12000]))
+    db.execute("DELETE FROM docs WHERE profile=? AND kind=? AND source_id=? AND source_path=?", (profile,kind,source_id,str(path)))
+    db.executemany("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?,?)", rows)
+    db.execute("INSERT OR REPLACE INTO sources VALUES(?,?,?,?,?)", (profile,kind,source_id,str(path),digest))
+    return True
+
+
+def run_index(args) -> int:
+    path = _index_db_path(args.index_file)
+    if args.index_action == "clear":
+        removed = False
+        for candidate in (path, Path(str(path)+"-wal"), Path(str(path)+"-shm"), Path(str(path)+"-journal")):
+            try: candidate.unlink(); removed = True
+            except FileNotFoundError: pass
+        print("Index cleared" if removed else "Index already absent")
+        return 0
+    db = _open_index(path)
+    try:
+        if args.index_action == "rebuild":
+            db.execute("BEGIN")
+        if args.index_action == "rebuild":
+            kinds_to_rebuild = (["session"] if args.source=="sessions" else ["code"] if args.source=="code" else ["session","code"])
+            if "code" in kinds_to_rebuild and not args.repo:
+                kinds_to_rebuild.remove("code")
+            for kind in kinds_to_rebuild:
+                if kind == "code":
+                    roots = {_index_repo_root(Path(r).expanduser().resolve()) or str(Path(r).expanduser().resolve()) for r in args.repo}
+                    for root in roots:
+                        db.execute("DELETE FROM docs WHERE profile=? AND kind='code' AND source_id=?", (args.profile,root))
+                        db.execute("DELETE FROM sources WHERE profile=? AND kind='code' AND source_id=?", (args.profile,root))
+                else:
+                    db.execute("DELETE FROM docs WHERE profile=? AND kind=?", (args.profile,kind))
+                    db.execute("DELETE FROM sources WHERE profile=? AND kind=?", (args.profile,kind))
+        scopes = []
+        errors = []
+        incomplete_sessions = set()
+        incomplete_repos = set()
+        if args.source in ("sessions", "all"):
+            roots = build_source_roots("all" if args.sessions == "all" else "live")
+            for name, root in roots:
+                try:
+                    for source_name, file in iter_index_session_paths(name,root):
+                        scopes.append(("session",source_name,file,""))
+                except OSError as exc:
+                    if isinstance(exc.__cause__, FileNotFoundError) and str(exc).startswith(f"unable to enumerate {root}:"):
+                        continue
+                    errors.append(f"unable to enumerate session root {root}: {exc}")
+                    incomplete_sessions.add(name)
+        if args.source in ("code", "all"):
+            if not args.repo:
+                errors.append("code indexing requires at least one explicit --repo")
+            for repo_arg in args.repo:
+                repo = Path(repo_arg).expanduser().resolve()
+                root = _index_repo_root(repo) or str(repo)
+                try:
+                    files = subprocess.run(["git","-C",root,"ls-files","-z"],capture_output=True,timeout=20,env=_readonly_git_environment(),check=True).stdout.split(b"\0")
+                except (OSError, subprocess.SubprocessError) as exc:
+                    errors.append(f"unable to enumerate tracked files in repository {root}: {exc}")
+                    incomplete_repos.add(root)
+                    continue
+                for rel in files:
+                    if rel:
+                        file = Path(root) / os.fsdecode(rel)
+                        try:
+                            info = file.lstat()
+                            if not file.is_symlink() and file.is_file(): scopes.append(("code",root,file,root))
+                        except FileNotFoundError:
+                            # A tracked file removed from disk is a genuine deletion.
+                            continue
+                        except OSError as exc:
+                            errors.append(f"unable to inspect tracked source {file}: {exc}")
+                            incomplete_repos.add(root)
+        selected = set()
+        indexed_count = 0
+        unchanged_count = 0
+        for kind, source_id, file, repo_root in scopes:
+            selected.add((kind, source_id, str(file)))
+            sid = ""
+            if kind == "session":
+                try:
+                    with open_session_text(file) as stream:
+                        first = json.loads(next(stream, "{}"))
+                        payload = first.get("payload", {}) if isinstance(first,dict) else {}
+                        sid = str(payload.get("id", "")) if isinstance(payload,dict) else ""
+                        cwd_text = str(payload.get("cwd", "")).strip() if isinstance(payload,dict) else ""
+                        cwd = Path(cwd_text).expanduser() if cwd_text else None
+                        if cwd is not None and cwd.is_dir(): repo_root = _index_repo_root(cwd)
+                except Exception: pass
+            result = _index_source_file(db,args.profile,kind,source_id,file,session_id=sid,repo_root=repo_root)
+            if isinstance(result, str):
+                errors.append(result)
+            elif result:
+                indexed_count += 1
+            else:
+                unchanged_count += 1
+        # Remove stale entries only within the explicitly selected kind/source scope.
+        kinds = ["session"] if args.source=="sessions" else ["code"] if args.source=="code" else ["session","code"]
+        for kind in kinds:
+            for source_id, source_path in db.execute("SELECT source_id,source_path FROM sources WHERE profile=? AND kind=?",(args.profile,kind)).fetchall():
+                if kind=="session" and source_id in incomplete_sessions: continue
+                if kind=="code" and source_id in incomplete_repos: continue
+                if kind=="code" and args.repo and not any(source_path.startswith(str(Path(r).expanduser().resolve())+os.sep) for r in args.repo): continue
+                if kind=="session" and args.sessions=="live" and source_id!="live": continue
+                scoped_code = kind=="code" and args.repo and any(source_path.startswith(str(Path(r).expanduser().resolve())+os.sep) for r in args.repo)
+                if (kind,source_id,source_path) not in selected and (kind=="session" or scoped_code or not Path(source_path).exists()):
+                    db.execute("DELETE FROM docs WHERE profile=? AND kind=? AND source_id=? AND source_path=?",(args.profile,kind,source_id,source_path))
+                    db.execute("DELETE FROM sources WHERE profile=? AND kind=? AND source_id=? AND source_path=?",(args.profile,kind,source_id,source_path))
+        if errors and args.index_action == "rebuild":
+            db.rollback()
+        else:
+            db.commit()
+        print(f"Indexed {indexed_count}; unchanged {unchanged_count}; selected {len(scopes)} source files in profile {args.profile!r} ({path})")
+        if errors:
+            for error in errors:
+                print(f"Warning: {error}", file=sys.stderr)
+            print(f"Partial index coverage: {len(errors)} source error(s)", file=sys.stderr)
+            return 2
+        return 0
+    except RuntimeError as exc:
+        print(str(exc),file=sys.stderr); return 2
+    finally: db.close()
+
+
+def run_search(args) -> int:
+    if args.limit < 0:
+        print("--limit must be zero or greater.",file=sys.stderr)
+        return 2
+    if len(args.query) > 2000:
+        print("Query is longer than the 2000-character index search limit",file=sys.stderr)
+        return 2
+    try: db = _open_index(_index_db_path(args.index_file),readonly=True)
+    except RuntimeError as exc: print(str(exc),file=sys.stderr); return 2
+    try:
+        terms = [part for part in re.findall(r"[\w.-]+", args.query) if part]
+        if not terms: print("Query must contain searchable words",file=sys.stderr); return 2
+        if args.limit == 0:
+            print("[]")
+            return 0
+        match = '"' + args.query.replace('"','""') + '"' if args.mode=="exact" else " AND ".join('"'+w.replace('"','""')+'"' for w in terms)
+        sql = "SELECT kind,source_path,session_id,repo_root,line,column_offset,body FROM docs WHERE docs MATCH ? AND profile=?"
+        params = [match,args.profile]
+        if args.source!="all": sql += " AND kind=?"; params.append(args.source[:-1] if args.source=="sessions" else args.source)
+        if args.repo: sql += " AND repo_root LIKE ?"; params.append("%"+args.repo+"%")
+        cursor = db.execute(sql+" ORDER BY rank",params)
+        results = []
+        seen_lines = set()
+        while True:
+            batch = cursor.fetchmany(128)
+            if not batch:
+                break
+            for k,p,s,r,n,c,b in batch:
+                identity = (p,n)
+                if identity in seen_lines:
+                    continue
+                seen_lines.add(identity)
+                result = {"kind":k,"path":p,"session_id":s or None,"repo_root":r or None,"line":n,"text":b[:500]}
+                # Only a single-token query has an unambiguous offset from a
+                # token-boundary search; phrase/keyword positions can differ
+                # from the earliest occurrence of any query term.
+                if len(terms) == 1:
+                    found = re.search(r"(?<!\w)" + re.escape(terms[0]) + r"(?!\w)", b, re.IGNORECASE)
+                    if found:
+                        result["column"] = c + found.start()
+                results.append(result)
+                if args.limit > 0 and len(results) >= args.limit:
+                    break
+            if args.limit > 0 and len(results) >= args.limit:
+                break
+        print(json.dumps(results,indent=2))
+        return 0
+    except sqlite3.OperationalError as exc:
+        print(f"Index search unavailable: {exc}",file=sys.stderr); return 2
+    finally: db.close()
+
+
 def iter_newest_first_session_paths(
     source_roots: list[tuple[str, Path]], deadline: float | None,
 ):
@@ -5381,6 +5641,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    index_parser = subparsers.add_parser("index", help="Explicitly update, rebuild, or clear the optional local search index.")
+    index_actions = index_parser.add_subparsers(dest="index_action", required=True)
+    for action in ("update", "rebuild"):
+        ip = index_actions.add_parser(action, help=f"{action.capitalize()} the local index.")
+        ip.add_argument("--index-file", help="Local SQLite index path (default: CODEX_HOME/scout-search.sqlite3).")
+        ip.add_argument("--profile", default="default", help="Separate named local index profile.")
+        ip.add_argument("--source", choices=("sessions", "code", "all"), default="all")
+        ip.add_argument("--sessions", choices=("live", "all"), default="all", help="Session roots to include.")
+        ip.add_argument("--repo", action="append", default=[], help="Git repository to index; repeatable.")
+        ip.set_defaults(func=run_index)
+    cp = index_actions.add_parser("clear", help="Remove the local index and SQLite sidecars.")
+    cp.add_argument("--index-file", help="Local SQLite index path (default: CODEX_HOME/scout-search.sqlite3).")
+    cp.set_defaults(func=run_index)
+
+    search_parser = subparsers.add_parser("search", help="Search an existing local index (read-only; never creates one).")
+    search_parser.add_argument("query")
+    search_parser.add_argument("--index-file")
+    search_parser.add_argument("--profile", default="default")
+    search_parser.add_argument("--source", choices=("sessions", "code", "all"), default="all")
+    search_parser.add_argument("--repo", help="Filter results to repository path/name substring.")
+    search_parser.add_argument("--mode", choices=("exact", "keywords"), default="exact")
+    search_parser.add_argument("--limit", type=int, default=50)
+    search_parser.set_defaults(func=run_search)
 
     list_parser = subparsers.add_parser(
         "list",
