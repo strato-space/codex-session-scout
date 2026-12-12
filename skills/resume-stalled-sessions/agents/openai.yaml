@@ -1,0 +1,4 @@
+interface:
+  display_name: "Resume Stalled Sessions"
+  short_description: "Diagnose and cautiously resume a verified stalled turn"
+  default_prompt: "Use $resume-stalled-sessions to inspect exact Scout and tmux evidence, choose a safe recovery action, and monitor within strict limits."

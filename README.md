@@ -473,18 +473,22 @@ JSON output includes `status_basis` for every session to retain that distinction
 
 ## Skills
 
-This repository includes two installable Codex skills:
+This repository includes four installable Codex skills:
 
 - `skills/codex-session-scout` — inspect local Codex sessions and transcripts.
 - `skills/close-session` — produce a durable session handoff and close-out.
+- `skills/resume-stalled-sessions` — inspect evidence and safely recover a stalled turn.
+- `skills/recover-sessions-after-restart` — find and safely relaunch eligible sessions after restart.
 
-Codex and dcodex both include `~/.agents/skills` as a shared skill root. Link both skills there once; per-`CODEX_HOME` copies are unnecessary.
+Codex and dcodex both include `~/.agents/skills` as a shared skill root. Link the skills there once; per-`CODEX_HOME` copies are unnecessary.
 
 ```sh
 skills_dir="$HOME/.agents/skills"
 mkdir -p "$skills_dir"
 ln -sfn "$PWD/skills/codex-session-scout" "$skills_dir/codex-session-scout"
 ln -sfn "$PWD/skills/close-session" "$skills_dir/close-session"
+ln -sfn "$PWD/skills/resume-stalled-sessions" "$skills_dir/resume-stalled-sessions"
+ln -sfn "$PWD/skills/recover-sessions-after-restart" "$skills_dir/recover-sessions-after-restart"
 ```
 
 Hermes does not read `~/.agents/skills`, so link the skills into its own tree when using them there:
@@ -494,6 +498,8 @@ hermes_dir="$HOME/.hermes/skills/codex-imports"
 mkdir -p "$hermes_dir"
 ln -sfn "$PWD/skills/codex-session-scout" "$hermes_dir/codex-session-scout"
 ln -sfn "$PWD/skills/close-session" "$hermes_dir/close-session"
+ln -sfn "$PWD/skills/resume-stalled-sessions" "$hermes_dir/resume-stalled-sessions"
+ln -sfn "$PWD/skills/recover-sessions-after-restart" "$hermes_dir/recover-sessions-after-restart"
 ```
 
 After installing `codex-session-scout`, Codex can use the tool to:
@@ -510,6 +516,10 @@ After installing `close-session`, Codex can use it to:
 - inspect the current session with `codex-session-scout` before writing the handoff
 - preserve open work, decisions, tests, and unblock items in a durable location
 - commit session-owned changes when safe and recommend whether to archive the session
+
+After installing `resume-stalled-sessions`, Codex can inspect pane/scrollback and Scout evidence before choosing a bounded stalled-turn recovery action.
+
+After installing `recover-sessions-after-restart`, Codex can identify eligible session roots and relaunch them after documented pane/process liveness checks; helper locking coordinates cooperating helper calls but does not guarantee global duplicate prevention against independent launchers.
 
 ## Files
 
