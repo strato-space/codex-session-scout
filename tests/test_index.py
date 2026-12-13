@@ -164,6 +164,53 @@ class LocalIndexTests(unittest.TestCase):
     def test_rebuild_metadata_warning_indexes_readable_content_without_stale_attribution(self):
         self._assert_malformed_metadata_indexes_readable_content("rebuild")
 
+    def _assert_incomplete_metadata_preserves_readable_content(self, action):
+        cases = (
+            ("missing_payload", {"type": "session_meta"}, None, None),
+            ("non_object_payload", {"type": "session_meta", "payload": []}, None, None),
+            ("missing_id", {"type": "session_meta", "payload": {"cwd": str(self.repo)}}, None, str(self.repo.resolve())),
+            ("empty_id", {"type": "session_meta", "payload": {"id": "", "cwd": str(self.repo)}}, None, str(self.repo.resolve())),
+            ("whitespace_id", {"type": "session_meta", "payload": {"id": " \t ", "cwd": str(self.repo)}}, None, str(self.repo.resolve())),
+            ("non_string_id", {"type": "session_meta", "payload": {"id": 17, "cwd": str(self.repo)}}, None, str(self.repo.resolve())),
+            ("missing_cwd", {"type": "session_meta", "payload": {"id": "valid-session-id"}}, "valid-session-id", None),
+            ("empty_cwd", {"type": "session_meta", "payload": {"id": "valid-session-id", "cwd": ""}}, "valid-session-id", None),
+            ("whitespace_cwd", {"type": "session_meta", "payload": {"id": "valid-session-id", "cwd": " \t "}}, "valid-session-id", None),
+            ("non_string_cwd", {"type": "session_meta", "payload": {"id": "valid-session-id", "cwd": 17}}, "valid-session-id", None),
+        )
+        for case_name, metadata, expected_id, expected_repo in cases:
+            with self.subTest(action=action, case=case_name):
+                baseline_query = f"valid metadata baseline {case_name}"
+                self.write_session(baseline_query)
+                self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+                with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+                    self.assertEqual(self.invoke("search", baseline_query, "--source", "sessions"), 0)
+                    baseline = json.loads(stream.getvalue())
+                self.assertEqual(baseline[0]["session_id"], "sanitized-session-1")
+                self.assertEqual(baseline[0]["repo_root"], str(self.repo.resolve()))
+
+                query = f"readable incomplete metadata {case_name}"
+                readable_event = {"type": "event_msg", "payload": {"type": "user_message", "message": query}}
+                self.session.write_text(
+                    json.dumps(metadata) + "\n" + json.dumps(readable_event) + "\n",
+                    encoding="utf-8",
+                )
+                with patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+                    self.assertEqual(self.invoke("index", action, "--source", "sessions"), 2)
+                    self.assertIn("Partial index coverage", err.getvalue())
+                    self.assertIn("source metadata warning(s)", err.getvalue())
+                with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+                    self.assertEqual(self.invoke("search", query, "--source", "sessions"), 0)
+                    results = json.loads(stream.getvalue())
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0]["session_id"], expected_id)
+                self.assertEqual(results[0]["repo_root"], expected_repo)
+
+    def test_update_incomplete_metadata_warns_and_preserves_valid_fields(self):
+        self._assert_incomplete_metadata_preserves_readable_content("update")
+
+    def test_rebuild_incomplete_metadata_warns_and_preserves_valid_fields(self):
+        self._assert_incomplete_metadata_preserves_readable_content("rebuild")
+
     def test_index_update_all_without_repo_fails_before_opening_db(self):
         self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
         before = self.db.read_bytes()

@@ -550,14 +550,25 @@ def run_index(args) -> int:
                         first = json.loads(next(stream, "{}"))
                         if not isinstance(first, dict):
                             raise ValueError("first metadata record is not a JSON object")
-                        payload = first.get("payload", {})
+                        payload = first.get("payload")
                         if not isinstance(payload, dict):
                             raise ValueError("first metadata payload is not a JSON object")
-                        sid = str(payload.get("id", ""))
-                        cwd_text = str(payload.get("cwd", "")).strip()
+                        invalid_fields = []
+                        raw_sid = payload.get("id")
+                        sid = raw_sid.strip() if isinstance(raw_sid, str) else ""
+                        if not sid:
+                            invalid_fields.append("id")
+                        raw_cwd = payload.get("cwd")
+                        cwd_text = raw_cwd.strip() if isinstance(raw_cwd, str) else ""
+                        if not cwd_text:
+                            invalid_fields.append("cwd")
                         cwd = Path(cwd_text).expanduser() if cwd_text else None
                         if cwd is not None and cwd.is_dir():
                             repo_root = _index_repo_root(cwd)
+                        if invalid_fields:
+                            metadata_warnings.append(
+                                f"session metadata for {file} has missing or invalid {', '.join(invalid_fields)}"
+                            )
                 except (OSError, EOFError, ValueError, subprocess.SubprocessError) as exc:
                     metadata_warnings.append(f"unable to read session metadata for {file}: {exc}")
             result = _index_source_file(db,args.profile,kind,source_id,file,session_id=sid,repo_root=repo_root)
