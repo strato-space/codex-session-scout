@@ -5530,6 +5530,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fetch_parser.set_defaults(func=run_fetch)
 
+    recovery_parser = subparsers.add_parser(
+        "recovery-evidence",
+        help="Inspect structured terminal/failure evidence for one exact session id.",
+        description="Read-only local session-log evidence. Coverage is local and never establishes process liveness or absence outside the scanned file.",
+    )
+    recovery_parser.add_argument("session_id", help="Full exact session id to inspect.")
+    recovery_parser.add_argument("--source", choices=SOURCE_CHOICES, default="all")
+    recovery_parser.add_argument("--format", choices=("json",), default="json")
+    recovery_parser.set_defaults(func=run_recovery_evidence)
+
     diagnose_parser = subparsers.add_parser(
         "diagnose",
         help="Collect read-only session, hook-log, Codex app-log, and optional tmux evidence.",
@@ -5824,6 +5834,564 @@ def run_fetch(args: argparse.Namespace) -> int:
         print(json.dumps(fallback, ensure_ascii=False))
         return 0
     print(json.dumps([fallback], ensure_ascii=False, indent=2))
+    return 0
+
+
+# These narrowly scoped observations are intentionally not a provider error schema.
+# They only normalize exact, provenance-wrapped text copied from Scout evidence.
+_RECOVERY_TERMINALS = {"task_complete", "task_failed", "turn_aborted", "task_aborted"}
+_RECOVERY_TURN_STARTS = {"task_started", "turn_context"}
+_RECOVERY_TRANSIENTS = (
+    "communication interrupted", "connection reset", "connection timed out",
+    "network connection lost", "temporary server error", "transient server error",
+)
+_RECOVERY_NON_AUTH = (
+    "non-auth", "not auth-related", "not authentication-related",
+    "not an authentication issue", "not authorization-related",
+    "not an authorization issue", "not caused by authentication",
+    "not caused by authorization",
+)
+_RESET_TIMESTAMP = re.compile(
+    r"(?P<value>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))(?![\w:.+-])",
+    re.IGNORECASE,
+)
+_RESET_MARKER = re.compile(
+    r"\b(?:reset\s+(?:at\s+)?|resets\s+at\s+|reset\s*[:=]\s*)(?P<value>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))(?![\w:.+-])",
+    re.IGNORECASE,
+)
+_RESET_WORD = re.compile(r"\bresets?\b", re.IGNORECASE)
+_RESET_INVALIDITY = re.compile(
+    r"\b(?:contradictory|contradiction|conflicting|inconsistent|invalid|malformed|ambiguous|unknown|uncertain|"
+    r"unreliable|unconfirmed|unverified|false|incorrect|questionable|untrue|disputed|unsubstantiated|unavailable|unestablished)\b"
+    r"|\b(?:(?:may|might|could|can|will|would|should)\s+)?not\s+"
+    r"(?:(?:yet|currently|presently|necessarily|actually|possibly|probably|still|truly|definitively)\s+){0,2}"
+    r"(?:(?:be|been|being|remain|remains)\s+)?"
+    r"(?:(?:yet|currently|presently|necessarily|actually|possibly|probably|still|truly|definitively)\s+){0,1}"
+    r"(?:valid|correct|consistent|reliable|confirmed|verified|trustworthy|true|available|established|present|provided|specified|known)\b"
+    r"|\bnot\s+the\s+case\b",
+    re.IGNORECASE,
+)
+_UNKNOWN_CAUSE = re.compile(
+    r"\b(?:cause|reason)\s*(?::\s*)?(?:(?:is|remains|may|might|could|can|will|would|should)\s+)?"
+    r"(?:(?:possibly|probably|potentially|maybe|certainly)\s+){0,2}"
+    r"(?:(?:be|been|being)\s+)?(?:unknown|uncertain|unclear|undetermined|unidentified|unestablished|unconfirmed|unverified|unreliable)\b"
+    r"|\b(?:cause|reason)\s*(?::\s*)?(?:(?:(?:is|remains|may|might|could|can|will|would|should)\s+)?"
+    r"(?:(?:possibly|probably|potentially|maybe|certainly)\s+){0,2}not|cannot|can't)\s+"
+    r"(?:(?:possibly|probably|potentially|maybe|yet|currently|necessarily)\s+){0,2}"
+    r"(?:(?:be|been|being)\s+)?(?:known|certain|established|verified|confirmed|determined|identified|reliable|true)\b"
+    r"|\bunknown\s+(?:cause|reason)\b",
+    re.IGNORECASE,
+)
+_QUOTA_PHRASE = re.compile(r"\b(?:usage|quota)\s+limit\b", re.IGNORECASE)
+_HTTP_403_LINE = re.compile(r"(?:^|\n)\s*HTTP(?:/1\.[01])?\s+403\b", re.IGNORECASE)
+_HTTP_STATUS_LINE = re.compile(r"(?:^|\n)\s*HTTP(?:/[0-9.]+)?\s+(?P<status>\d{3})\b", re.IGNORECASE)
+_HTML_SIGNATURE = re.compile(r"(?:<!doctype\s+html\b|<html\b)", re.IGNORECASE)
+_KNOWN_RECOVERY_EVENT_TYPES = _RECOVERY_TERMINALS | _RECOVERY_TURN_STARTS | {
+    "user_message", "item_completed", "agent_message", "token_count",
+}
+
+
+def _recovery_turn_id(payload: dict) -> str | None:
+    turn = payload.get("turn_id")
+    if not isinstance(turn, str) or not turn.strip():
+        metadata = payload.get("internal_chat_message_metadata_passthrough")
+        turn = metadata.get("turn_id") if isinstance(metadata, dict) else None
+    return turn.strip() if isinstance(turn, str) and turn.strip() else None
+
+
+def recovery_evidence(path: Path, session_id: str) -> dict:
+    """Scan recognized local turn terminals without inferring provider causes."""
+    records: list[dict] = []
+    unrecognized: set[str] = set()
+    warnings: list[str] = []
+    malformed = 0
+    scanned = 0
+    latest_turn = None
+    current_turn = None
+    read_error = None
+    try:
+        with open_transcript_text(path) as stream:
+            for line_number, line in enumerate(stream, 1):
+                if not line.strip():
+                    continue
+                scanned += 1
+                try:
+                    raw = json.loads(line)
+                    if not isinstance(raw, dict):
+                        raise ValueError("record is not an object")
+                except (TypeError, ValueError):
+                    malformed += 1
+                    warnings.append(f"Malformed JSON record at line {line_number}; event was not interpreted.")
+                    continue
+                payload = raw.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                event_type = payload.get("type")
+                kind = raw.get("type")
+                if kind != "event_msg" or not isinstance(event_type, str):
+                    continue
+                turn_id = _recovery_turn_id(payload)
+                if event_type in _RECOVERY_TURN_STARTS:
+                    # A missing id invalidates current attribution rather than promoting the prior turn.
+                    current_turn = turn_id
+                    latest_turn = turn_id
+                    continue
+                if event_type not in _KNOWN_RECOVERY_EVENT_TYPES:
+                    unrecognized.add(event_type)
+                if event_type not in _RECOVERY_TERMINALS:
+                    continue
+                if not turn_id:
+                    turn_id = current_turn
+                raw_session = raw.get("session_id")
+                identity_matches = not raw_session or raw_session == session_id
+                if raw_session and not identity_matches:
+                    warnings.append(f"Record at line {line_number} names a different session; it is unassigned.")
+                turn_for_record = turn_id if identity_matches else None
+                relation = ("unassigned" if not turn_for_record or not latest_turn
+                            else ("current" if turn_for_record == latest_turn else "historical"))
+                records.append({
+                    "session_id": session_id,
+                    "session_path": str(path),
+                    "turn_id": turn_for_record,
+                    "relation": relation,
+                    "source": "session_log",
+                    "line": line_number,
+                    "timestamp": raw.get("timestamp"),
+                    "event_type": event_type,
+                    "cause": "unknown",
+                    "raw_event": raw,
+                })
+                if event_type in _RECOVERY_TERMINALS:
+                    current_turn = None
+    except (OSError, EOFError, subprocess.SubprocessError) as exc:
+        read_error = str(exc)
+        warnings.append("Session log could not be read reliably; local absence is not evidence of no event.")
+
+    if read_error:
+        coverage_status = "unavailable"
+    elif malformed:
+        coverage_status = "partial"
+    else:
+        coverage_status = "complete"
+    # Re-evaluate current/historical after the final recognized turn boundary.
+    for record in records:
+        if record["turn_id"] and latest_turn:
+            record["relation"] = "current" if record["turn_id"] == latest_turn else "historical"
+        else:
+            record["relation"] = "unassigned"
+    latest_terminal = next((record for record in reversed(records)
+                            if latest_turn and record["turn_id"] == latest_turn and record["relation"] == "current"), None)
+    latest_failure = latest_terminal if latest_terminal and latest_terminal["event_type"] in {"task_failed", "turn_aborted", "task_aborted"} else None
+    return {
+        "session_id": session_id,
+        "session_path": str(path),
+        "coverage": {
+            "status": coverage_status,
+            "source": "session_log",
+            "records_scanned": scanned,
+            "malformed_lines": malformed,
+            "unrecognized_event_types": sorted(unrecognized),
+            "warnings": warnings,
+            "limits": ["Complete means the readable local file was scanned; empty matches do not prove no event occurred outside readable local records."],
+        },
+        "latest_turn_id": latest_turn,
+        "latest_terminal": latest_terminal,
+        "latest_failure": latest_failure,
+        "history": records,
+    }
+
+
+def _negative_or_quoted(text: str, match: re.Match) -> bool:
+    before = text[max(0, match.start() - 48):match.start()]
+    after = text[match.end():min(len(text), match.end() + 8)]
+    negative_context = re.compile(
+        r"\b(?:not|no|never|without|isn't|doesn't|does\s+not|do\s+not|did\s+not|is\s+not|was\s+not|has\s+no|have\s+no)"
+        r"(?:[\s:-]+\w+){0,2}[\s:-]*$",
+        re.IGNORECASE,
+    )
+    if negative_context.search(before):
+        return True
+    # Reject only a quoted target phrase, not ordinary quotes around a JSON string.
+    quote = before[-1:] if before[-1:] in {"'", '"', "`"} else ""
+    return bool(quote and after.lstrip().startswith(quote))
+
+
+def _valid_recovery_wrapper(evidence: object) -> tuple[bool, str]:
+    if not isinstance(evidence, dict):
+        return False, "Evidence must be a provenance wrapper object."
+    required = ("target_session_id", "turn_id", "source_kind", "source_ref", "timestamp", "raw_excerpt")
+    if not all(key in evidence for key in required):
+        return False, "Evidence wrapper is missing required provenance fields."
+    if not isinstance(evidence.get("target_session_id"), str) or not evidence["target_session_id"].strip():
+        return False, "Exact target session identity is required."
+    if evidence.get("turn_id") is not None and (not isinstance(evidence["turn_id"], str) or not evidence["turn_id"].strip()):
+        return False, "Turn identity must be an exact non-empty string or null."
+    if evidence.get("source_kind") not in {"session_log", "raw_fetch", "tmux_capture"}:
+        return False, "Evidence source kind is unsupported."
+    if not isinstance(evidence.get("source_ref"), str) or not evidence["source_ref"].strip():
+        return False, "Exact evidence source reference is required."
+    timestamp = evidence.get("timestamp")
+    if not isinstance(timestamp, str) or not parse_iso(timestamp) or parse_iso(timestamp).tzinfo is None:
+        return False, "A timezone-qualified evidence timestamp is required."
+    if not isinstance(evidence.get("raw_excerpt"), str) or not evidence["raw_excerpt"].strip():
+        return False, "Unmodified raw excerpt is required."
+    return True, ""
+
+
+def classify_recovery_excerpt(evidence: dict) -> list[dict]:
+    """Recognize only documented same-excerpt evidence; every result keeps its wrapper."""
+    valid, warning = _valid_recovery_wrapper(evidence)
+    if not valid:
+        return [{"kind": "unknown", "cause": "unknown", "retry_eligible": False,
+                 "warning": warning, "evidence": evidence}]
+    text = evidence["raw_excerpt"]
+    observations = []
+    raw_event = evidence.get("raw_event")
+    if isinstance(raw_event, dict) and raw_event.get("type") == "event_msg":
+        raw_payload = raw_event.get("payload")
+        raw_event_type = raw_payload.get("type") if isinstance(raw_payload, dict) else None
+        if not isinstance(raw_event_type, str) or raw_event_type not in _KNOWN_RECOVERY_EVENT_TYPES:
+            observations.append({"kind": "unknown", "cause": "unknown", "retry_eligible": False,
+                                 "reason": "Unrecognized structured session event remains unknown.",
+                                 "evidence": evidence})
+    limit_phrases = list(_QUOTA_PHRASE.finditer(text))
+    positive_limit_phrases = [match for match in limit_phrases if not _negative_or_quoted(text, match)]
+    reset_matches = list(_RESET_MARKER.finditer(text))
+    reset_words = list(_RESET_WORD.finditer(text))
+    timestamp_matches = list(_RESET_TIMESTAMP.finditer(text))
+    reset_context = ""
+    if len(reset_words) == 1 and len(reset_matches) == 1:
+        reset_word = reset_words[0]
+        reset_marker = reset_matches[0]
+        clause_start = max(text.rfind(";", 0, reset_word.start()), text.rfind("\n", 0, reset_word.start())) + 1
+        clause_ends = [position for position in (text.find(";", reset_marker.end()), text.find("\n", reset_marker.end()))
+                       if position >= 0]
+        clause_end = min(clause_ends) if clause_ends else len(text)
+        prefix_start = max(clause_start, reset_word.start() - 48)
+        suffix_end = min(clause_end, reset_marker.end() + 48)
+        reset_context = text[prefix_start:reset_word.start()] + text[reset_marker.end():suffix_end]
+        # A separate cause/reason qualifier is independent evidence, not a reset qualifier.
+        reset_context = _UNKNOWN_CAUSE.sub("", reset_context)
+    reset_contradicted = bool(reset_context and _RESET_INVALIDITY.search(reset_context))
+    quota_ok = bool(positive_limit_phrases and len(reset_words) == 1 and len(reset_matches) == 1 and len(timestamp_matches) == 1
+                    and reset_matches[0].group("value") == timestamp_matches[0].group("value")
+                    and not _negative_or_quoted(text, reset_words[0])
+                    and not _negative_or_quoted(text, reset_matches[0])
+                    and not reset_contradicted)
+    reset_at = None
+    if quota_ok:
+        parsed = parse_iso(reset_matches[0].group("value"))
+        if parsed and parsed.tzinfo is not None:
+            reset_at = reset_matches[0].group("value")
+        else:
+            quota_ok = False
+    if positive_limit_phrases:
+        observations.append({"kind": "quota_limit" if quota_ok else "quota_unresolved",
+                             "cause": "quota_limit" if quota_ok else "unknown",
+                             "reset_at": reset_at if quota_ok else None,
+                             "retry_eligible": False,
+                             "reason": None if quota_ok else "Positive quota-limit evidence has no single supported, direct, timezone-qualified reset.",
+                             "evidence": evidence})
+    elif limit_phrases:
+        # A quoted or negated quota phrase is not a positive quota declaration,
+        # but retain it as an unknown observation rather than silently dropping it.
+        observations.append({"kind": "unknown", "cause": "unknown", "retry_eligible": False,
+                             "reason": "Quota wording is quoted or negated.", "evidence": evidence})
+
+    if _UNKNOWN_CAUSE.search(text):
+        observations.append({"kind": "unknown", "cause": "unknown", "retry_eligible": False,
+                             "reason": "Cause is explicitly unknown.", "evidence": evidence})
+
+    has_403_status = bool(_HTTP_403_LINE.search(text))
+    has_html = bool(_HTML_SIGNATURE.search(text))
+    other_http_statuses = [match.group("status") for match in _HTTP_STATUS_LINE.finditer(text)
+                           if match.group("status") != "403"]
+    transient_matches = []
+    for marker in _RECOVERY_TRANSIENTS:
+        match = re.search(r"\b" + re.escape(marker) + r"\b", text, re.IGNORECASE)
+        if match and not _negative_or_quoted(text, match):
+            transient_matches.append(marker)
+    non_auth_matches = []
+    for marker in _RECOVERY_NON_AUTH:
+        match = re.search(r"\b" + re.escape(marker) + r"\b", text, re.IGNORECASE)
+        if match and not _negative_or_quoted(text, match):
+            non_auth_matches.append(marker)
+    explicit_transient = bool(transient_matches)
+    if has_403_status and has_html:
+        observations.append({"kind": "http_403_html", "cause": "unknown",
+                             "retry_eligible": bool(explicit_transient and non_auth_matches),
+                             "transient_markers": transient_matches, "non_auth_markers": non_auth_matches,
+                             "evidence": evidence})
+    elif has_403_status:
+        observations.append({"kind": "http_403_unknown", "cause": "unknown", "retry_eligible": False,
+                             "evidence": evidence})
+    elif re.search(r"\b403\b", text, re.IGNORECASE) or has_html:
+        observations.append({"kind": "unknown", "cause": "unknown", "retry_eligible": False,
+                             "reason": "Unqualified HTTP/status or HTML evidence remains unknown.", "evidence": evidence})
+    if other_http_statuses:
+        observations.append({"kind": "unknown", "cause": "unknown", "retry_eligible": False,
+                             "reason": "Unsupported HTTP status evidence remains unknown.", "evidence": evidence})
+
+    transport_markers = [marker for marker in transient_matches if marker in {
+        "communication interrupted", "connection reset", "connection timed out", "network connection lost"
+    }]
+    if transport_markers:
+        observations.append({"kind": "communication_interruption", "cause": "communication_interruption",
+                             "retry_eligible": True, "markers": transport_markers, "evidence": evidence})
+    server_markers = [marker for marker in transient_matches if marker in {"temporary server error", "transient server error"}]
+    if server_markers:
+        observations.append({"kind": "transient_server_error", "cause": "unknown",
+                             "retry_eligible": bool(non_auth_matches), "markers": server_markers,
+                             "non_auth_markers": non_auth_matches, "evidence": evidence})
+    generic_failure = re.search(r"\b(?:task_failed|task_aborted|turn_aborted|server error|failure|failed)\b", text, re.IGNORECASE)
+    if generic_failure and not transient_matches:
+        observations.append({"kind": "unknown", "cause": "unknown", "retry_eligible": False,
+                             "reason": "Generic failure wording does not establish a retryable cause.", "evidence": evidence})
+    unsupported_limit_reset_terms = list(re.finditer(r"\b(?:usage|quota|limit|reset)\b", text, re.IGNORECASE))
+    connection_reset = re.search(r"\bconnection\s+(?P<reset>reset)\b", text, re.IGNORECASE)
+    exact_connection_reset_only = bool(
+        connection_reset
+        and len(unsupported_limit_reset_terms) == 1
+        and unsupported_limit_reset_terms[0].span() == connection_reset.span("reset")
+    )
+    if (unsupported_limit_reset_terms and not positive_limit_phrases and not limit_phrases
+            and not exact_connection_reset_only):
+        observations.append({"kind": "unknown", "cause": "unknown", "retry_eligible": False,
+                             "reason": "Unsupported quota/limit/reset wording remains unknown.", "evidence": evidence})
+    if re.search(r"\b(?:unsupported|unrecognized|ambiguous|conflicting|malformed|partial|unavailable)\b", text, re.IGNORECASE):
+        observations.append({"kind": "unknown", "cause": "unknown", "retry_eligible": False,
+                             "reason": "Relevant evidence is explicitly marked unsupported or incomplete.",
+                             "evidence": evidence})
+    if not observations:
+        observations.append({"kind": "unknown", "cause": "unknown", "retry_eligible": False,
+                             "evidence": evidence})
+    return observations
+
+
+def _receipt_from_raw(raw: object) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    candidates = [raw]
+    payload = raw.get("payload")
+    if isinstance(payload, dict):
+        candidates.append(payload)
+    for candidate in candidates:
+        receipt = candidate.get("recovery_attempt_receipt")
+        if isinstance(receipt, dict):
+            return receipt
+        if candidate.get("type") == "recovery_attempt_receipt":
+            return candidate
+    return None
+
+
+def _advisory_history_check(operator_history: object, prior_histories: object,
+                            prior_history_search_complete: bool,
+                            target_session_id: str, target_turn_id: str) -> dict:
+    histories = [operator_history, *(prior_histories if isinstance(prior_histories, list) else [])]
+    reported = []
+    matched = []
+    incomplete_receipts = []
+    coverage_complete = bool(prior_history_search_complete and histories)
+    for history_index, history in enumerate(histories):
+        history_role = "current" if history_index == 0 else "prior"
+        if not isinstance(history, dict):
+            reported.append({"history_role": history_role, "operator_session_id": None, "source": None, "source_ref": None,
+                             "coverage": "unknown", "searched": False})
+            coverage_complete = False
+            continue
+        entry = {
+            "history_role": history_role,
+            "operator_session_id": history.get("operator_session_id"),
+            "source": history.get("source"),
+            "source_ref": history.get("source_ref"),
+            "coverage": history.get("coverage", "unknown"),
+            "searched": history.get("searched") is True,
+        }
+        reported.append(entry)
+        records = history.get("records")
+        if (not isinstance(entry["operator_session_id"], str) or not entry["operator_session_id"].strip()
+                or entry["source"] != "scout_fetch"
+                or not isinstance(entry["source_ref"], str) or not entry["source_ref"].strip()
+                or entry["coverage"] != "complete"
+                or not entry["searched"] or not isinstance(records, list)
+                or any(not isinstance(record, dict) for record in records)):
+            coverage_complete = False
+            continue
+        for raw in records:
+            receipt = _receipt_from_raw(raw)
+            if not receipt:
+                continue
+            receipt_target = receipt.get("target_session_id")
+            receipt_turn = receipt.get("turn_id")
+            evidence = {
+                "history_role": history_role,
+                "operator_session_id": entry["operator_session_id"],
+                "source": entry["source"],
+                "source_ref": raw.get("source_ref") if isinstance(raw.get("source_ref"), str) else entry["source_ref"],
+                "line": raw.get("line"),
+                "receipt": receipt,
+                "raw_record": raw,
+            }
+            if receipt_target == target_session_id and receipt_turn == target_turn_id:
+                matched.append(evidence)
+            elif not receipt_target or (receipt_target == target_session_id and not receipt_turn):
+                incomplete_receipts.append(evidence)
+    if not coverage_complete:
+        status = "incomplete"
+        summary = "searched-history coverage is incomplete; advisory allowance is unknown"
+    elif incomplete_receipts:
+        status = "unknown_receipt_linkage"
+        summary = "incomplete receipt linkage found in searched histories"
+    elif matched:
+        status = "matching_receipt_found"
+        summary = "matching receipt found in searched histories"
+    else:
+        status = "no_match_in_searched_histories"
+        summary = "no matching receipt found in searched histories"
+    return {
+        "status": status,
+        "target_session_id": target_session_id,
+        "target_turn_id": target_turn_id,
+        "searched_histories": reported,
+        "matched_receipts": matched,
+        "incomplete_receipts": incomplete_receipts,
+        "prior_history_search_complete": bool(prior_history_search_complete),
+        "prior_search_scope": "Only explicitly supplied current/relevant prior operator-session histories are considered; no exhaustive discovery is claimed.",
+        "scope": "explicitly identified, demonstrably readable and searched histories only",
+        "summary": summary,
+        "limitation": "This is not proof that the advisory allowance is globally unused; no host-global, exactly-once, or concurrent-operator enforcement is provided.",
+    }
+
+
+def recovery_action_gate(action: str, target_session_id: str, target_turn_id: str,
+                         evidence_items: list[dict] | None = None, *, now: datetime | None = None,
+                         operator_history: dict | None = None, prior_histories: list[dict] | None = None,
+                         prior_history_search_complete: bool = False, goal: dict | None = None,
+                         interrupted_non_goal: dict | None = None, duplicate: bool = False,
+                         child_session: bool = False) -> dict:
+    """Pure advisory gate. It never writes receipts or resumes sessions."""
+    history_check = None
+    decision_observations = []
+    def blocked(reason: str) -> dict:
+        result = {"action": action, "eligible": False, "advisory": True, "reason": reason, "target_session_id": target_session_id,
+                  "target_turn_id": target_turn_id, "observations": decision_observations}
+        if history_check is not None:
+            result["advisory_history_check"] = history_check
+        return result
+    if (not isinstance(target_session_id, str) or not target_session_id.strip() or target_session_id != target_session_id.strip()
+            or not isinstance(target_turn_id, str) or not target_turn_id.strip() or target_turn_id != target_turn_id.strip()):
+        return blocked("Exact target session and recognized turn are required.")
+    if duplicate:
+        return blocked("Target is already resumed or duplicated.")
+    if child_session:
+        return blocked("Child sessions must not be resumed independently.")
+    if action == "goal_resume":
+        if (not isinstance(goal, dict) or goal.get("valid") is not True or goal.get("complete") is not False
+                or not isinstance(goal.get("goal_id"), str) or not goal["goal_id"].strip()):
+            return blocked("/goal resume requires a positively verified valid incomplete goal.")
+        if goal.get("session_id") != target_session_id:
+            return blocked("Goal identity does not match the exact target session.")
+        return {"action": action, "eligible": True, "advisory": True, "reason": "Matching valid incomplete goal verified.",
+                "target_session_id": target_session_id, "target_turn_id": target_turn_id}
+    if action == "continue":
+        if not isinstance(interrupted_non_goal, dict) or interrupted_non_goal.get("interrupted") is not True:
+            return blocked("continue requires positive evidence of an interrupted non-goal turn.")
+        if interrupted_non_goal.get("session_id") != target_session_id or interrupted_non_goal.get("turn_id") != target_turn_id:
+            return blocked("Interruption evidence does not match the exact target session and turn.")
+        if interrupted_non_goal.get("goal_state") != "no_goal":
+            return blocked("A non-goal state is not positively established.")
+        if (interrupted_non_goal.get("source_kind") not in {"session_log", "raw_fetch", "tmux_capture"}
+                or not isinstance(interrupted_non_goal.get("source_ref"), str)
+                or not interrupted_non_goal["source_ref"].strip()
+                or not isinstance(interrupted_non_goal.get("timestamp"), str)
+                or not parse_iso(interrupted_non_goal["timestamp"])
+                or parse_iso(interrupted_non_goal["timestamp"]).tzinfo is None):
+            return blocked("Interruption evidence lacks exact source provenance or timestamp.")
+        return {"action": action, "eligible": True, "advisory": True, "reason": "Exact interrupted non-goal turn verified.",
+                "target_session_id": target_session_id, "target_turn_id": target_turn_id}
+    if action != "retry":
+        return blocked("Unsupported recovery action.")
+    now = now or datetime.now(timezone.utc)
+    for evidence in evidence_items or []:
+        if (not isinstance(evidence, dict) or evidence.get("target_session_id") != target_session_id
+                or evidence.get("turn_id") != target_turn_id):
+            return blocked("Evidence identity does not match the exact target session and turn.")
+    observations = [observation for item in (evidence_items or []) for observation in classify_recovery_excerpt(item)]
+    decision_observations.extend(observations)
+    unresolved_quota = [item for item in observations if item["kind"] == "quota_unresolved"]
+    if unresolved_quota:
+        return blocked("Positive quota evidence has unresolved reset timing; it blocks every retry.")
+    unknowns = [item for item in observations if item["kind"] == "unknown"]
+    if unknowns:
+        return blocked("Relevant unknown or unsupported evidence prevents a retry recommendation.")
+    quota = [item for item in observations if item["kind"] == "quota_limit"]
+    forbidden_403 = [item for item in observations if item["kind"] in {"http_403_html", "http_403_unknown"}
+                     and not item["retry_eligible"]]
+    if forbidden_403:
+        return blocked("HTTP 403 HTML remains an independent unknown/auth/access blocker.")
+    quota_reset = None
+    if quota:
+        reset_times = {item["reset_at"] for item in quota}
+        if len(reset_times) != 1:
+            return blocked("Conflicting quota reset observations leave the retry timing unknown.")
+        quota_reset = parse_iso(next(iter(reset_times)))
+        if not quota_reset:
+            return blocked("Quota reset time is unknown.")
+        if now.tzinfo is None or now.utcoffset() is None:
+            return blocked("A timezone-qualified clock is required to compare an explicit quota reset.")
+        if now < quota_reset:
+            return blocked("Quota retry is blocked until the explicit reset time.")
+    history_check = _advisory_history_check(operator_history, prior_histories, prior_history_search_complete,
+                                            target_session_id, target_turn_id)
+    if history_check["status"] == "incomplete":
+        return blocked("Explicitly identified current and relevant prior operator histories are not all demonstrably readable and searched.")
+    if history_check["status"] == "unknown_receipt_linkage":
+        return blocked("An incompletely linked receipt in searched histories leaves the advisory allowance unknown.")
+    if history_check["status"] == "matching_receipt_found":
+        return blocked("A matching receipt was found in the searched histories; the advisory allowance is not available for this target turn.")
+    def recommend(reason: str, retry_reason: str) -> dict:
+        return {"action": action, "eligible": True, "advisory": True, "recommendation": "retry",
+                "reason": reason, "retry_reason": retry_reason,
+                "target_session_id": target_session_id, "target_turn_id": target_turn_id,
+                "recommendation_scope": "exact target session+turn across explicitly searched histories only",
+                "advisory_history_check": history_check, "observations": decision_observations}
+    eligible_403 = [item for item in observations if item["kind"] == "http_403_html" and item["retry_eligible"]]
+    transient = [item for item in observations if item["kind"] == "communication_interruption" and item["retry_eligible"]]
+    transient.extend(item for item in observations if item["kind"] == "transient_server_error" and item["retry_eligible"])
+    if eligible_403:
+        return recommend("Same-source HTTP 403 has explicit transient and positive non-auth evidence; this is advisory only.",
+                         "http_403_transient_non_auth")
+    if quota_reset:
+        return recommend("Quota reset has passed and no other supported or unknown blocker remains; recommendation is advisory only.",
+                         "quota_after_reset")
+    if transient:
+        return recommend("Positive explicit transport/transient evidence supports an advisory retry recommendation.",
+                         "explicit_transient")
+    return blocked("No supported retry evidence is present.")
+
+
+def monitoring_check_gate(checks: int, elapsed_seconds: float, advanced: bool) -> dict:
+    """Bound monitoring to three checks/five minutes and stop at first stall."""
+    if checks >= 3 or elapsed_seconds >= 300:
+        return {"continue": False, "reason": "Monitoring ceiling reached."}
+    if not advanced:
+        return {"continue": False, "reason": "Stop at the first no-advancement check."}
+    return {"continue": True, "reason": "Progress observed within monitoring bounds."}
+
+
+def run_recovery_evidence(args: argparse.Namespace) -> int:
+    path = find_session_by_id(args.source, args.session_id)
+    if not path:
+        print(f"Session id not found: {args.session_id}", file=sys.stderr)
+        return 1
+    report = recovery_evidence(path, args.session_id)
+    if report["coverage"]["status"] == "unavailable":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 1
+    if args.format == "json":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(report, ensure_ascii=False))
     return 0
 
 

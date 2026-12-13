@@ -86,6 +86,28 @@ Fetch as pretty JSON:
 uv run ./codex-session-scout fetch --format json 019d1234-aaaa-bbbb-cccc-1234567890ab
 ```
 
+Inspect structured failure evidence for an exact local session:
+
+```bash
+uv run ./codex-session-scout recovery-evidence FULL_SESSION_ID --format json
+```
+
+This read-only projection reports the exact session/path, local scan coverage,
+newest recognized turn and terminal, final structured failure events, prior
+terminal history, raw events, source lines, timestamps, and unknown causes.
+`complete` means only that the readable local file was scanned; it does not
+prove process liveness, task fulfillment, or absence of events outside that
+file. If quota/403/failure detail is missing or coverage is partial/unavailable,
+inspect `fetch FULL_SESSION_ID --format json` before using tmux as a fallback.
+The command does not infer a provider error schema or retry policy.
+The public `recovery-evidence` CLI reports local evidence only: it does not run
+the action gate or retry-history check, and no public action-gate command is
+provided. Operators manually apply the recovery policy to explicitly
+enumerated, demonstrably readable and searched histories. Any no-match claim
+only concerns those histories: “no matching receipt found in searched
+histories” is not proof the allowance is globally unused. This advisory does
+not provide host, exactly-once, or concurrent-operator enforcement.
+
 Build a custom table shape:
 
 ```bash

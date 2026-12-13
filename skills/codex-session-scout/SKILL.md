@@ -121,6 +121,41 @@ Fetch one session:
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout fetch <session-id>
 ```
 
+Inspect structured terminal/failure evidence for one exact session:
+
+```bash
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout recovery-evidence FULL_SESSION_ID --format json
+```
+
+`recovery-evidence` is a read-only local-log projection. It returns the exact
+`session_id`/`session_path`, `coverage`, newest recognized `latest_turn_id`,
+that turn's `latest_terminal`, `latest_failure` only when that terminal is
+`task_failed`, `turn_aborted`, or `task_aborted`, and recognized terminal
+`history`. Observations retain `source=session_log`, original line, timestamp,
+turn relation (`current`, `historical`, or `unassigned`), unknown cause by
+default, and the untouched raw event. `coverage.status` is `complete`,
+`partial`, or `unavailable`; complete means only that the readable local file
+was scanned. It does not establish process liveness, task fulfillment, or
+server-side completion, and empty matches do not prove that no event occurred
+outside the readable log. Unknown event types and malformed-line warnings are
+reported, not interpreted.
+
+For quota, 403, or failure detail missing from the focused projection—or when
+coverage is partial/unavailable—inspect `fetch FULL_SESSION_ID --format json`
+before falling back to tmux pane/scrollback. Keep full session and turn IDs,
+raw event/excerpt, timestamp, and exact file/line or record reference. The
+command does not infer a provider error schema or classify a cause from a
+status code; recovery skills own the conservative action gate. A quota reset
+notice and HTTP 403 HTML response are distinct observations, and unknown cause
+stays unknown. The public `recovery-evidence` CLI reports local evidence only;
+it does not run the action gate or retry-history check, and no public
+action-gate command is provided. Operators manually apply the recovery policy
+to explicitly enumerated, demonstrably readable/searched histories. Any
+no-match claim only concerns those histories: report “no matching receipt
+found in searched histories”; that is not proof the allowance is globally
+unused and does not provide host, exactly-once, or concurrent-operator
+enforcement.
+
 Follow one session in streaming mode (tail -f style):
 
 ```bash
