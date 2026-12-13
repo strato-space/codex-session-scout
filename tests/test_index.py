@@ -244,6 +244,60 @@ class LocalIndexTests(unittest.TestCase):
     def test_rebuild_untrusted_metadata_record_type_warns_and_clears_attribution(self):
         self._assert_untrusted_metadata_type_clears_attribution("rebuild")
 
+    def test_update_refreshes_metadata_on_unchanged_source_digest(self):
+        query = "unchanged untrusted metadata remains searchable"
+        untrusted_first_record = {
+            "type": "event_msg",
+            "payload": {"id": "plausible-session-id", "cwd": str(self.repo)},
+        }
+        readable_event = {"type": "event_msg", "payload": {"type": "user_message", "message": query}}
+        self.session.write_text(
+            json.dumps(untrusted_first_record) + "\n" + json.dumps(readable_event) + "\n",
+            encoding="utf-8",
+        )
+        with patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 2)
+            self.assertIn("Partial index coverage", err.getvalue())
+        db = SCOUT.sqlite3.connect(self.db)
+        try:
+            db.execute(
+                "UPDATE docs SET session_id=?, repo_root=? WHERE profile=? AND kind=? AND source_path=?",
+                ("stale-session-id", str(self.repo.resolve()), "default", "session", str(self.session)),
+            )
+            db.commit()
+            digest_before = db.execute(
+                "SELECT digest FROM sources WHERE profile=? AND kind=? AND source_path=?",
+                ("default", "session", str(self.session)),
+            ).fetchone()[0]
+        finally:
+            db.close()
+
+        with patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            with patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+                self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 2)
+                self.assertIn("Partial index coverage", err.getvalue())
+                self.assertIn("Indexed 0; unchanged 1", out.getvalue())
+        db = SCOUT.sqlite3.connect(self.db)
+        try:
+            metadata = db.execute(
+                "SELECT session_id, repo_root FROM docs WHERE profile=? AND kind=? AND source_path=? LIMIT 1",
+                ("default", "session", str(self.session)),
+            ).fetchone()
+            digest_after = db.execute(
+                "SELECT digest FROM sources WHERE profile=? AND kind=? AND source_path=?",
+                ("default", "session", str(self.session)),
+            ).fetchone()[0]
+        finally:
+            db.close()
+        self.assertEqual(metadata, ("", ""))
+        self.assertEqual(digest_after, digest_before)
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+            self.assertEqual(self.invoke("search", query, "--source", "sessions"), 0)
+            results = json.loads(stream.getvalue())
+        self.assertEqual(len(results), 1)
+        self.assertIsNone(results[0]["session_id"])
+        self.assertIsNone(results[0]["repo_root"])
+
     def test_index_update_all_without_repo_fails_before_opening_db(self):
         self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
         before = self.db.read_bytes()

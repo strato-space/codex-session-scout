@@ -457,6 +457,10 @@ def _index_source_file(db, profile: str, kind: str, source_id: str, path: Path, 
         return f"unable to read {kind} source {path}: {exc}"
     existing = db.execute("SELECT digest FROM sources WHERE profile=? AND kind=? AND source_id=? AND source_path=?", (profile,kind,source_id,str(path))).fetchone()
     if existing and existing[0] == digest:
+        db.execute(
+            "UPDATE docs SET session_id=?, repo_root=? WHERE profile=? AND kind=? AND source_id=? AND source_path=? AND (session_id!=? OR repo_root!=?)",
+            (session_id,repo_root,profile,kind,source_id,str(path),session_id,repo_root),
+        )
         return False
     rows = []
     for number, line in enumerate(body.splitlines(), 1):
