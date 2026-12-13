@@ -330,8 +330,341 @@ def iter_session_paths(source_roots: list[tuple[str, Path]]):
                     yield source_name, path
 
 
+def iter_index_session_paths(source_name: str, root: Path):
+    """Strict enumeration for indexing; unlike legacy scans, surface errors."""
+    pending = [root]
+    suffixes = (".jsonl", ".jsonl.gz", ".jsonl.zst")
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif entry.name.endswith(suffixes) and entry.is_file(follow_symlinks=False):
+                        yield source_name, path
+        except OSError as exc:
+            raise OSError(f"unable to enumerate {directory}: {exc}") from exc
+
+
+def _index_db_path(raw: str | None) -> Path:
+    return Path(raw).expanduser() if raw else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "scout-search.sqlite3"
+
+
+def _secure_index_file(path: Path) -> bool:
+    """Set restrictive permissions before SQLite can write schema or index data."""
+    created = False
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    except FileExistsError:
+        if not path.is_file():
+            raise RuntimeError(f"Local search index path is not a regular file: {path}")
+    except OSError as exc:
+        raise RuntimeError(f"Unable to create local search index {path}: {exc}") from exc
+    else:
+        created = True
+        try:
+            os.close(fd)
+        except OSError as exc:
+            try:
+                path.unlink()
+            except OSError as cleanup_exc:
+                raise RuntimeError(f"Unable to close new local search index {path}: {exc}; cleanup also failed: {cleanup_exc}") from exc
+            raise RuntimeError(f"Unable to close new local search index {path}: {exc}") from exc
+
+    try:
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        cleanup_errors = []
+        if created:
+            for candidate in (path, Path(str(path) + "-wal"), Path(str(path) + "-shm"), Path(str(path) + "-journal")):
+                try:
+                    candidate.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup_exc:
+                    cleanup_errors.append(f"{candidate}: {cleanup_exc}")
+        cleanup_note = f"; cleanup failed for {', '.join(cleanup_errors)}" if cleanup_errors else ""
+        raise RuntimeError(f"Unable to set restrictive permissions on local search index {path}: {exc}{cleanup_note}") from exc
+    return created
+
+
+def _open_index(path: Path, *, readonly: bool = False):
+    if readonly:
+        if not path.is_file():
+            raise RuntimeError(f"Index does not exist: {path}; run 'index update' first")
+        try:
+            db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        except sqlite3.OperationalError as exc:
+            raise RuntimeError(f"Unable to open local search index {path}: {exc}") from exc
+    else:
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as exc:
+            raise RuntimeError(f"Unable to create local search index directory {path.parent}: {exc}") from exc
+        created = _secure_index_file(path)
+        try:
+            db = sqlite3.connect(path)
+        except sqlite3.OperationalError as exc:
+            if created:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            raise RuntimeError(f"Unable to open local search index {path}: {exc}") from exc
+        try:
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(profile,kind,source_id,source_path,session_id,repo_root,line,column_offset,body)")
+            db.execute("CREATE TABLE IF NOT EXISTS sources(profile TEXT,kind TEXT,source_id TEXT,source_path TEXT,digest TEXT, PRIMARY KEY(profile,kind,source_id,source_path))")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(docs)")}
+            if "column_offset" not in columns:
+                # Preserve all profiles and kinds while upgrading the row shape.
+                # Legacy rows are retained for search, but digests are invalidated
+                # so the next scoped update refreshes formerly truncated content.
+                db.execute("CREATE VIRTUAL TABLE docs_migrated USING fts5(profile,kind,source_id,source_path,session_id,repo_root,line,column_offset,body)")
+                db.execute("INSERT INTO docs_migrated SELECT profile,kind,source_id,source_path,session_id,repo_root,line,1,body FROM docs")
+                db.execute("DROP TABLE docs")
+                db.execute("ALTER TABLE docs_migrated RENAME TO docs")
+                db.execute("DELETE FROM sources")
+            db.commit()
+        except sqlite3.OperationalError as exc:
+            db.close()
+            if "no such module: fts5" in str(exc).lower():
+                raise RuntimeError("SQLite FTS5 is unavailable; existing scan-based list --fulltext remains available") from exc
+            raise RuntimeError(f"Unable to initialize local search index {path}: {exc}") from exc
+    return db
+
+
+def _index_repo_root(path: Path) -> str:
+    try:
+        proc = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=5, env=_readonly_git_environment())
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _index_source_file(db, profile: str, kind: str, source_id: str, path: Path, *, session_id: str = "", repo_root: str = ""):
+    try:
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if kind == "session":
+            with open_session_text(path) as stream:
+                body = stream.read()
+        else:
+            body = raw.decode("utf-8", errors="replace")
+    except Exception as exc:
+        return f"unable to read {kind} source {path}: {exc}"
+    existing = db.execute("SELECT digest FROM sources WHERE profile=? AND kind=? AND source_id=? AND source_path=?", (profile,kind,source_id,str(path))).fetchone()
+    if existing and existing[0] == digest:
+        db.execute(
+            "UPDATE docs SET session_id=?, repo_root=? WHERE profile=? AND kind=? AND source_id=? AND source_path=? AND (session_id!=? OR repo_root!=?)",
+            (session_id,repo_root,profile,kind,source_id,str(path),session_id,repo_root),
+        )
+        return False
+    rows = []
+    for number, line in enumerate(body.splitlines(), 1):
+        for offset in range(0, max(1, len(line)), 10000):
+            rows.append((profile,kind,source_id,str(path),session_id,repo_root,number,offset+1,line[offset:offset+12000]))
+    db.execute("DELETE FROM docs WHERE profile=? AND kind=? AND source_id=? AND source_path=?", (profile,kind,source_id,str(path)))
+    db.executemany("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?,?)", rows)
+    db.execute("INSERT OR REPLACE INTO sources VALUES(?,?,?,?,?)", (profile,kind,source_id,str(path),digest))
+    return True
+
+
+def run_index(args) -> int:
+    if args.index_action in ("update", "rebuild") and args.source in ("code", "all") and not args.repo:
+        print("Code indexing requires at least one explicit --repo; use --source sessions for session-only indexing.", file=sys.stderr)
+        return 2
+    path = _index_db_path(args.index_file)
+    if args.index_action == "clear":
+        removed = False
+        for candidate in (path, Path(str(path)+"-wal"), Path(str(path)+"-shm"), Path(str(path)+"-journal")):
+            try: candidate.unlink(); removed = True
+            except FileNotFoundError: pass
+        print("Index cleared" if removed else "Index already absent")
+        return 0
+    try:
+        db = _open_index(path)
+    except (RuntimeError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    try:
+        selected_kinds = (["session"] if args.source == "sessions" else
+                          ["code"] if args.source == "code" else
+                          ["session", "code"])
+        if args.index_action == "rebuild":
+            db.execute("BEGIN")
+            for kind in selected_kinds:
+                if kind == "code":
+                    roots = {_index_repo_root(Path(r).expanduser().resolve()) or str(Path(r).expanduser().resolve()) for r in args.repo}
+                    for root in roots:
+                        db.execute("DELETE FROM docs WHERE profile=? AND kind='code' AND source_id=?", (args.profile,root))
+                        db.execute("DELETE FROM sources WHERE profile=? AND kind='code' AND source_id=?", (args.profile,root))
+                else:
+                    db.execute("DELETE FROM docs WHERE profile=? AND kind=?", (args.profile,kind))
+                    db.execute("DELETE FROM sources WHERE profile=? AND kind=?", (args.profile,kind))
+        scopes = []
+        errors = []
+        metadata_warnings = []
+        incomplete_sessions = set()
+        incomplete_repos = set()
+        if args.source in ("sessions", "all"):
+            roots = build_source_roots("all" if args.sessions == "all" else "live")
+            for name, root in roots:
+                try:
+                    for source_name, file in iter_index_session_paths(name,root):
+                        scopes.append(("session",source_name,file,""))
+                except OSError as exc:
+                    if isinstance(exc.__cause__, FileNotFoundError) and str(exc).startswith(f"unable to enumerate {root}:"):
+                        continue
+                    errors.append(f"unable to enumerate session root {root}: {exc}")
+                    incomplete_sessions.add(name)
+        if args.source in ("code", "all"):
+            for repo_arg in args.repo:
+                repo = Path(repo_arg).expanduser().resolve()
+                root = _index_repo_root(repo) or str(repo)
+                try:
+                    files = subprocess.run(["git","-C",root,"ls-files","-z"],capture_output=True,timeout=20,env=_readonly_git_environment(),check=True).stdout.split(b"\0")
+                except (OSError, subprocess.SubprocessError) as exc:
+                    errors.append(f"unable to enumerate tracked files in repository {root}: {exc}")
+                    incomplete_repos.add(root)
+                    continue
+                for rel in files:
+                    if rel:
+                        file = Path(root) / os.fsdecode(rel)
+                        try:
+                            info = file.lstat()
+                            if not file.is_symlink() and file.is_file(): scopes.append(("code",root,file,root))
+                        except FileNotFoundError:
+                            # A tracked file removed from disk is a genuine deletion.
+                            continue
+                        except OSError as exc:
+                            errors.append(f"unable to inspect tracked source {file}: {exc}")
+                            incomplete_repos.add(root)
+        selected = set()
+        indexed_count = 0
+        unchanged_count = 0
+        for kind, source_id, file, repo_root in scopes:
+            selected.add((kind, source_id, str(file)))
+            sid = ""
+            if kind == "session":
+                try:
+                    with open_session_text(file) as stream:
+                        first = json.loads(next(stream, "{}"))
+                        if not isinstance(first, dict):
+                            raise ValueError("first metadata record is not a JSON object")
+                        if first.get("type") != "session_meta":
+                            raise ValueError("first record is not session metadata")
+                        payload = first.get("payload")
+                        if not isinstance(payload, dict):
+                            raise ValueError("first metadata payload is not a JSON object")
+                        invalid_fields = []
+                        raw_sid = payload.get("id")
+                        sid = raw_sid.strip() if isinstance(raw_sid, str) else ""
+                        if not sid:
+                            invalid_fields.append("id")
+                        raw_cwd = payload.get("cwd")
+                        cwd_text = raw_cwd.strip() if isinstance(raw_cwd, str) else ""
+                        if not cwd_text:
+                            invalid_fields.append("cwd")
+                        cwd = Path(cwd_text).expanduser() if cwd_text else None
+                        if cwd is not None and cwd.is_dir():
+                            repo_root = _index_repo_root(cwd)
+                        if invalid_fields:
+                            metadata_warnings.append(
+                                f"session metadata for {file} has missing or invalid {', '.join(invalid_fields)}"
+                            )
+                except (OSError, EOFError, ValueError, subprocess.SubprocessError) as exc:
+                    metadata_warnings.append(f"unable to read session metadata for {file}: {exc}")
+            result = _index_source_file(db,args.profile,kind,source_id,file,session_id=sid,repo_root=repo_root)
+            if isinstance(result, str):
+                errors.append(result)
+            elif result:
+                indexed_count += 1
+            else:
+                unchanged_count += 1
+        # Remove stale entries only within the explicitly selected kind/source scope.
+        for kind in selected_kinds:
+            for source_id, source_path in db.execute("SELECT source_id,source_path FROM sources WHERE profile=? AND kind=?",(args.profile,kind)).fetchall():
+                if kind=="session" and source_id in incomplete_sessions: continue
+                if kind=="code" and source_id in incomplete_repos: continue
+                if kind=="code" and args.repo and not any(source_path.startswith(str(Path(r).expanduser().resolve())+os.sep) for r in args.repo): continue
+                if kind=="session" and args.sessions=="live" and source_id!="live": continue
+                scoped_code = kind=="code" and args.repo and any(source_path.startswith(str(Path(r).expanduser().resolve())+os.sep) for r in args.repo)
+                if (kind,source_id,source_path) not in selected and (kind=="session" or scoped_code or not Path(source_path).exists()):
+                    db.execute("DELETE FROM docs WHERE profile=? AND kind=? AND source_id=? AND source_path=?",(args.profile,kind,source_id,source_path))
+                    db.execute("DELETE FROM sources WHERE profile=? AND kind=? AND source_id=? AND source_path=?",(args.profile,kind,source_id,source_path))
+        if errors and args.index_action == "rebuild":
+            db.rollback()
+        else:
+            db.commit()
+        print(f"Indexed {indexed_count}; unchanged {unchanged_count}; selected {len(scopes)} source files in profile {args.profile!r} ({path})")
+        if errors or metadata_warnings:
+            for warning in (*errors, *metadata_warnings):
+                print(f"Warning: {warning}", file=sys.stderr)
+            print(f"Partial index coverage: {len(errors)} source error(s), {len(metadata_warnings)} source metadata warning(s)", file=sys.stderr)
+            return 2
+        return 0
+    except RuntimeError as exc:
+        print(str(exc),file=sys.stderr); return 2
+    finally: db.close()
+
+
+def run_search(args) -> int:
+    if args.limit < 0:
+        print("--limit must be zero or greater.",file=sys.stderr)
+        return 2
+    if len(args.query) > 2000:
+        print("Query is longer than the 2000-character index search limit",file=sys.stderr)
+        return 2
+    try: db = _open_index(_index_db_path(args.index_file),readonly=True)
+    except RuntimeError as exc: print(str(exc),file=sys.stderr); return 2
+    try:
+        terms = [part for part in re.findall(r"[\w.-]+", args.query) if part]
+        if not terms: print("Query must contain searchable words",file=sys.stderr); return 2
+        if args.limit == 0:
+            print("[]")
+            return 0
+        match = '"' + args.query.replace('"','""') + '"' if args.mode=="exact" else " AND ".join('"'+w.replace('"','""')+'"' for w in terms)
+        sql = "SELECT kind,source_path,session_id,repo_root,line,column_offset,body FROM docs WHERE docs MATCH ? AND profile=?"
+        params = [match,args.profile]
+        if args.source!="all": sql += " AND kind=?"; params.append(args.source[:-1] if args.source=="sessions" else args.source)
+        if args.repo: sql += " AND repo_root LIKE ?"; params.append("%"+args.repo+"%")
+        cursor = db.execute(sql+" ORDER BY rank",params)
+        results = []
+        seen_lines = set()
+        while True:
+            batch = cursor.fetchmany(128)
+            if not batch:
+                break
+            for k,p,s,r,n,c,b in batch:
+                identity = (p,n)
+                if identity in seen_lines:
+                    continue
+                seen_lines.add(identity)
+                result = {"kind":k,"path":p,"session_id":s or None,"repo_root":r or None,"line":n,"text":b[:500]}
+                # Only a single-token query has an unambiguous offset from a
+                # token-boundary search; phrase/keyword positions can differ
+                # from the earliest occurrence of any query term.
+                if len(terms) == 1:
+                    found = re.search(r"(?<!\w)" + re.escape(terms[0]) + r"(?!\w)", b, re.IGNORECASE)
+                    if found:
+                        result["column"] = c + found.start()
+                results.append(result)
+                if args.limit > 0 and len(results) >= args.limit:
+                    break
+            if args.limit > 0 and len(results) >= args.limit:
+                break
+        print(json.dumps(results,indent=2))
+        return 0
+    except sqlite3.OperationalError as exc:
+        print(f"Index search unavailable: {exc}",file=sys.stderr); return 2
+    finally: db.close()
+
+
 def iter_newest_first_session_paths(
-    source_roots: list[tuple[str, Path]], deadline: float | None,
+    source_roots: list[tuple[str, Path]], deadline: float | None, on_error=None,
 ):
     """Enumerate and heap-order candidate sessions with periodic deadline checks."""
     candidates = []
@@ -358,9 +691,13 @@ def iter_newest_first_session_paths(
                             elif entry.is_file(follow_symlinks=True) and entry.name.endswith(suffixes):
                                 stamp = entry.stat(follow_symlinks=True).st_mtime
                                 heapq.heappush(candidates, (-stamp, str(path), source_name, path))
-                        except OSError:
+                        except OSError as exc:
+                            if on_error is not None:
+                                on_error(path, exc)
                             continue
-            except OSError:
+            except OSError as exc:
+                if on_error is not None:
+                    on_error(directory, exc)
                 continue
     while candidates:
         if deadline is not None and time.monotonic() >= deadline:
@@ -470,6 +807,7 @@ def session_info(
     agent_nickname = ""
     agent_path = ""
     parent_thread_id = ""
+    is_subagent = False
     try:
         with open_session_text(path) as f:
             for line_number, line in enumerate(f, start=1):
@@ -502,6 +840,8 @@ def session_info(
                         agent_path = extract_agent_path(payload)
                     if not parent_thread_id:
                         parent_thread_id = extract_parent_thread_id(payload)
+                    if not is_subagent:
+                        is_subagent = payload.get("thread_source") == "subagent" or bool(source_subagent_spawn(payload.get("source")))
                 elif obj.get("type") == "event_msg":
                     if payload.get("type") == "user_message" and not preview:
                         preview = extract_title_from_message(payload.get("message") or "")
@@ -541,6 +881,7 @@ def session_info(
         "agent_nickname": agent_nickname,
         "agent_path": agent_path,
         "parent_thread_id": parent_thread_id,
+        "is_subagent": is_subagent,
         "source": source_name,
         "path": path,
         "started_at": started_at,
@@ -4883,6 +5224,336 @@ def read_diagnose_tool_commands(path: Path, session_id: str, since_epoch: float,
     return report
 
 
+_SECRET_ARG_RE = re.compile(r"(?i)(--?(?:password|passwd|token|secret|api[-_]?key|authorization)(?:=|\s+))(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)")
+_BASIC_AUTH_ARG_RE = re.compile(r"(?i)(^|\s)((?:-u|--user)(?:=|\s+))(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)")
+_URL_USERINFO_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^/@\s?#]+@")
+_SECRET_KEY_RE = re.compile(r"(?i)(?:password|passwd|token|secret|api[-_]?key|access[-_]?key|credential|authorization|private[-_]?key)")
+_SECRET_ASSIGNMENT_RE = re.compile(
+    r"(?i)([\"']?[A-Z0-9_.-]*(?:password|passwd|token|secret|api[-_]?key|access[-_]?key|credential|authorization|private[-_]?key)[A-Z0-9_.-]*[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)"
+)
+_AUTHORIZATION_RE = re.compile(r"(?i)(\bauthorization\s*[:=]\s*)(?:bearer\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+(?:\s+[^\s,;}]+)?)")
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[^\s,;}\"']+")
+_GITHUB_TOKEN_RE = re.compile(r"\b(?:github_pat_|gh[pousr]_)[A-Za-z0-9_.-]+\b", re.IGNORECASE)
+_ENV_SECRET_RE = re.compile(r"(?i)(\b[A-Z_][A-Z0-9_]*(?:PASSWORD|PASSWD|TOKEN|SECRET|API_KEY|ACCESS_KEY|CREDENTIAL|AUTHORIZATION)[A-Z0-9_]*\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)")
+_COMMAND_QUERY_BATCH_SIZE = 16
+_INSTALL_RE = re.compile(r"(?i)(?:^|\s)(?:nvm\s+install|npm\s+(?:i|install|ci)|pnpm\s+(?:i|install)|yarn\s+add|brew\s+install|pip(?:3)?\s+install|uv\s+pip\s+install)(?:\s|$)")
+
+
+def _redact_text_evidence(text: str) -> str:
+    text = _AUTHORIZATION_RE.sub(r"\1[REDACTED]", text)
+    text = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    text = _GITHUB_TOKEN_RE.sub("[REDACTED]", text)
+    text = _BASIC_AUTH_ARG_RE.sub(r"\1\2[REDACTED]", text)
+    text = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
+    text = _ENV_SECRET_RE.sub(r"\1[REDACTED]", text)
+    text = _SECRET_ARG_RE.sub(r"\1[REDACTED]", text)
+    return _SECRET_ASSIGNMENT_RE.sub(r"\1[REDACTED]", text)
+
+
+def _redact_structured_evidence(value: object) -> object:
+    if isinstance(value, dict):
+        return {key: ("[REDACTED]" if _SECRET_KEY_RE.search(str(key)) else _redact_structured_evidence(item))
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_structured_evidence(item) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_structured_evidence(item) for item in value]
+    if isinstance(value, str):
+        return _redact_text_evidence(value)
+    return value
+
+
+def redact_command_evidence(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(_redact_structured_evidence(value), ensure_ascii=False)
+    text = str(value)
+    if text.lstrip().startswith(("{", "[")):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, (dict, list)):
+                return json.dumps(_redact_structured_evidence(parsed), ensure_ascii=False)
+        except (TypeError, ValueError):
+            pass
+    return _redact_text_evidence(text)
+
+
+def _commands_roots(homes: list[str], source: str) -> list[tuple[str, Path]]:
+    roots = []
+    for home in homes:
+        codex_home = Path(home).expanduser()
+        alias = str(codex_home)
+        roots.append((alias, codex_home / "sessions"))
+        if source == "all":
+            roots.append((alias, codex_home / "archived_sessions"))
+    return roots
+
+
+def _literal_command_candidates(paths: list[Path], query: str) -> set[Path] | None:
+    """Use a narrow literal prefilter; Python validates command text after parsing hits."""
+    if shutil.which("rg") is None:
+        return None
+    if not paths:
+        return set()
+    matches = set()
+    for start in range(0, len(paths), 500):
+        try:
+            result = subprocess.run(
+                ["rg", "-l", "-i", "--fixed-strings", "--hidden", "--no-ignore", "--no-config",
+                 "--search-zip", "-e", query, *(str(path) for path in paths[start:start + 500])],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode not in {0, 1}:
+            return None
+        matches.update(Path(line.strip()).resolve() for line in result.stdout.splitlines() if line.strip())
+    return matches
+
+
+def _query_requires_json_escape_bypass(query: str) -> bool:
+    """Avoid raw-text prefilter false negatives for JSON-escaped command text."""
+    return any(char in query for char in ('"', "\\", "\r", "\n", "\t"))
+
+
+def _load_commands_index(profile: str) -> tuple[dict[str, dict[str, str]], list[dict]]:
+    index_path = Path(profile) / SESSION_INDEX_FILE
+    entries = {}
+    warnings = []
+    if not index_path.exists():
+        return entries, warnings
+    try:
+        with index_path.open("r", encoding="utf-8", errors="replace") as stream:
+            for line_number, line in enumerate(stream, 1):
+                try:
+                    obj = json.loads(line)
+                except (TypeError, ValueError):
+                    warnings.append({"path": str(index_path), "kind": "malformed_index", "line": line_number,
+                                     "message": "Malformed profile index record was skipped; index coverage is partial."})
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                sid = str(obj.get("id") or "").strip()
+                if sid:
+                    entries[sid] = {"thread_name": str(obj.get("thread_name") or "").strip(),
+                                    "updated_at": str(obj.get("updated_at") or "").strip()}
+    except OSError as exc:
+        warnings.append({"path": str(index_path), "kind": "index_read_error",
+                         "message": f"Profile session index could not be read ({type(exc).__name__}); index fallback is unavailable."})
+    return entries, warnings
+
+
+def _scan_command_events(
+    path: Path, sid: str, cutoff: float | None, limit: int,
+    contains: str | None = None, install_only: bool = False,
+) -> dict:
+    grouped = {}
+    warnings = []
+    malformed = 0
+    try:
+        with open_session_text(path) as stream:
+            for line_no, line in enumerate(stream, 1):
+                try:
+                    event = json.loads(line)
+                except (ValueError, TypeError):
+                    malformed += 1
+                    continue
+                if not isinstance(event, dict):
+                    malformed += 1
+                    continue
+                when = parse_iso(str(event.get("timestamp") or ""))
+                if cutoff is not None and when and when.timestamp() < cutoff:
+                    continue
+                parsed = _diagnose_event_tool_item(event)
+                if not parsed:
+                    continue
+                item, kind = parsed
+                raw_cid = item.get("call_id") if kind != "command_execution" else item.get("id")
+                cid = raw_cid if isinstance(raw_cid, str) and raw_cid.strip() else None
+                key = cid or f"unpaired-line:{line_no}"
+                row = grouped.setdefault(key, {"call_id": cid, "inputs": [], "outputs": [], "executions": [], "turn_ids": []})
+                turn_id = conversation_turn_id(item) or conversation_turn_id(event.get("payload") or {})
+                if turn_id and turn_id not in row["turn_ids"]:
+                    row["turn_ids"].append(turn_id)
+                if kind == "function_call":
+                    row["inputs"].append({"tool": item.get("name"), "command": _tool_input_command(item.get("arguments"), item.get("name")),
+                                          "timestamp": when.isoformat() if when else event.get("timestamp"), "line": line_no, "turn_id": turn_id})
+                elif kind == "function_call_output":
+                    row["outputs"].append({"result": item.get("output"), "line": line_no, "turn_id": turn_id})
+                else:
+                    row["executions"].append({"status": item.get("status"), "exit_code": item.get("exit_code"),
+                                              "result": item.get("aggregated_output"), "line": line_no, "turn_id": turn_id})
+        rows = []
+        for row in grouped.values():
+            inputs = row["inputs"]
+            if not inputs:
+                if row["outputs"] or row["executions"]:
+                    warnings.append({"path": str(path), "kind": "orphan_result", "call_id": row["call_id"],
+                                     "message": "Recorded command result has no paired input; it was not attributed."})
+                continue
+            conflict = len(inputs) > 1 or len(row["outputs"]) > 1 or len(row["executions"]) > 1 or len(row["turn_ids"]) > 1
+            if conflict:
+                warnings.append({"path": str(path), "kind": "conflicting_call_id", "call_id": row["call_id"],
+                                 "message": "Duplicate or cross-turn call ID observations were kept unpaired; associated result is unknown."})
+            for observation in inputs:
+                command = redact_command_evidence(observation["command"])
+                if not command:
+                    continue
+                install_heuristic = bool(_INSTALL_RE.search(command))
+                if contains and contains.casefold() not in command.casefold():
+                    continue
+                if install_only and not install_heuristic:
+                    continue
+                execution = row["executions"][0] if len(row["executions"]) == 1 else None
+                output = row["outputs"][0] if len(row["outputs"]) == 1 else None
+                exit_code = execution.get("exit_code") if execution else None
+                status = str(execution.get("status") or "").lower() if execution else ""
+                recorded_failure = (isinstance(exit_code, int) and exit_code != 0) or status in {"failed", "failure", "error"}
+                recorded_success = exit_code == 0 or status in {"completed", "success", "succeeded"}
+                outcome = "unknown" if conflict or (recorded_failure and recorded_success) else (
+                    "failure" if recorded_failure else "success" if recorded_success else "unknown")
+                result = execution.get("result") if execution and execution.get("result") is not None else output.get("result") if output else None
+                result_refs = []
+                for result_event in (row["outputs"][:1] + row["executions"][:1]):
+                    result_refs.append({"path": str(path), "line": result_event["line"], "call_id": row["call_id"]})
+                rows.append({"session_id": sid, "timestamp": observation["timestamp"], "tool": observation["tool"], "command": command,
+                             "install_heuristic": install_heuristic, "attempt": "recorded", "outcome": outcome,
+                             "result": None if conflict else redact_command_evidence(result),
+                             "source": {"path": str(path), "line": observation["line"], "call_id": row["call_id"]},
+                             "result_source": result_refs[0] if len(result_refs) == 1 and not conflict else None,
+                             "result_sources": [] if conflict else result_refs,
+                             "association_warning": "conflicting or cross-turn call ID; result left unpaired" if conflict else None})
+        if malformed:
+            warnings.append({"path": str(path), "kind": "malformed_records", "count": malformed,
+                             "message": "Malformed JSON records were skipped; command-event coverage is partial."})
+        return {"events": rows[:limit], "warnings": warnings}
+    except (OSError, EOFError, subprocess.SubprocessError, RuntimeError) as exc:
+        return {"events": [], "warnings": [{"path": str(path), "kind": "read_error",
+                                               "message": f"Session event scan failed ({type(exc).__name__}); no-match result is unavailable."}]}
+
+
+def run_commands(args: argparse.Namespace) -> int:
+    homes = args.codex_home or [_DEFAULT_CODEX_HOME]
+    roots = _commands_roots(homes, args.source)
+    entries_by_profile = {}
+    warnings = []
+    for home in homes:
+        profile = str(Path(home).expanduser())
+        entries_by_profile[profile], index_warnings = _load_commands_index(profile)
+        warnings.extend(index_warnings)
+    cutoff = None if args.all_history else time.time() - args.lookback
+    candidates = []
+    def report_walk_error(path: Path, exc: OSError) -> None:
+        warnings.append({"path": str(path), "kind": "enumeration_error",
+                         "message": f"Candidate enumeration failed ({type(exc).__name__}); search coverage is partial."})
+
+    output = []
+    child_sessions_skipped = 0
+    literal_candidate_files = 0
+
+    def scan_candidate(profile: str, path: Path, sid: str) -> None:
+        nonlocal child_sessions_skipped
+        if not sid:
+            return
+        profile_entries = entries_by_profile.get(profile, {})
+        record = session_info(path, profile, profile_entries)
+        if record.get("parent_thread_id") or record.get("is_subagent"):
+            child_sessions_skipped += 1
+            warnings.append({"path": str(path), "kind": "child_session_skipped",
+                             "message": "Session may be a child/subagent; omitted because validated ownership projection is unavailable."})
+            return
+        scan = _scan_command_events(path, sid, cutoff, args.limit, args.contains, args.install_only)
+        warnings.extend(scan["warnings"])
+        for event in scan["events"]:
+            event.update({"profile": profile, "title": record["title"], "cwd": record["cwd"], "agent": record["agent_type"],
+                          "coverage_warning": "child attribution unavailable unless validated ownership evidence is present; partial V2 traces may omit child commands"})
+            output.append(event)
+
+    if args.contains:
+        # Candidate paths are yielded newest-first; apply the timestamp gate
+        # before bounded ripgrep batches, then stop after the global limit.
+        query_candidates = []
+        for profile, path in iter_newest_first_session_paths(roots, deadline=None, on_error=report_walk_error):
+            sid = extract_id_from_filename(path.name)
+            profile_entries = entries_by_profile.get(profile, {})
+            indexed = parse_iso(profile_entries.get(sid, {}).get("updated_at", ""))
+            try:
+                stat = path.stat()
+                activity = indexed.timestamp() if stat.st_size == 0 and indexed else stat.st_mtime
+            except OSError as exc:
+                warnings.append({"path": str(path), "kind": "stat_error",
+                                 "message": f"Candidate metadata unavailable ({type(exc).__name__}); candidate was skipped."})
+                continue
+            if cutoff is not None and activity < cutoff:
+                continue
+            # Empty files cannot contain a recorded command and use index-only
+            # metadata for default recent discovery, not literal command hits.
+            if stat.st_size == 0:
+                continue
+            query_candidates.append((activity, profile, path, sid))
+        rg_unavailable = False
+        for start in range(0, len(query_candidates), _COMMAND_QUERY_BATCH_SIZE):
+            batch = query_candidates[start:start + _COMMAND_QUERY_BATCH_SIZE]
+            batch_paths = [candidate[2] for candidate in batch]
+            if _query_requires_json_escape_bypass(args.contains):
+                # Command text is serialized inside JSON strings, so a literal
+                # raw-text search can miss quotes/backslashes after escaping.
+                # Safely scan this bounded batch with the exact Python parser.
+                rg_matches = {path.resolve() for path in batch_paths}
+            elif rg_unavailable:
+                rg_matches = {path.resolve() for path in batch_paths}
+            else:
+                rg_matches = _literal_command_candidates(batch_paths, args.contains)
+            if rg_matches is None:
+                warnings.append({"kind": "query_prefilter_unavailable",
+                                 "message": "Literal command prefilter failed; using exact Python scanning for this and later bounded batches."})
+                rg_unavailable = True
+                rg_matches = {path.resolve() for path in batch_paths}
+            for _, profile, path, sid in batch:
+                if path.resolve() not in rg_matches:
+                    continue
+                literal_candidate_files += 1
+                scan_candidate(profile, path, sid)
+                if len(output) >= args.limit:
+                    break
+            if len(output) >= args.limit:
+                break
+        candidate_count = literal_candidate_files
+    else:
+        for source_name, file_path in iter_newest_first_session_paths(roots, deadline=None, on_error=report_walk_error):
+            sid = extract_id_from_filename(file_path.name)
+            profile_entries = entries_by_profile.get(source_name, {})
+            indexed = parse_iso(profile_entries.get(sid, {}).get("updated_at", ""))
+            try:
+                activity = indexed.timestamp() if file_path.stat().st_size == 0 and indexed else file_path.stat().st_mtime
+            except OSError as exc:
+                warnings.append({"path": str(file_path), "kind": "stat_error",
+                                 "message": f"Candidate metadata unavailable ({type(exc).__name__}); candidate was skipped."})
+                continue
+            if cutoff is not None and activity < cutoff:
+                continue
+            candidates.append((activity, source_name, file_path, sid))
+        candidates.sort(key=lambda row: (-row[0], row[2].as_posix(), row[3]))
+        for _, profile, path, sid in candidates:
+            scan_candidate(profile, path, sid)
+            if len(output) >= args.limit:
+                break
+        candidate_count = len(candidates)
+    payload = {"lookback_seconds": None if args.all_history else args.lookback, "profiles": homes,
+               "candidate_sessions": candidate_count, "child_sessions_skipped": child_sessions_skipped,
+               "coverage": "parent-session candidates only; child/subagent sessions are conservatively omitted unless validated ownership projection is available",
+               "partial": bool(warnings), "warnings": warnings, "events": output[:args.limit]}
+    if args.format == "json":
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        for event in output[:args.limit]:
+            print(f"{event['timestamp']} [{event['profile']}] {event['session_id']} {event['cwd']} {event['tool']} {event['outcome']} {event['command']}\n  {event['source']['path']}:{event['source']['line']} call={event['source']['call_id']}")
+        for warning in warnings:
+            print(f"Warning: {warning['message']} ({warning.get('path', 'profile metadata')})", file=sys.stderr)
+    return 1 if warnings else 0
+
+
 def _hook_diagnostic_records(native_errors: list[dict], app_logs: dict) -> list[dict]:
     hooks = []
     for record in native_errors:
@@ -5382,6 +6053,30 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    index_parser = subparsers.add_parser("index", help="Explicitly update, rebuild, or clear the optional local search index.")
+    index_actions = index_parser.add_subparsers(dest="index_action", required=True)
+    for action in ("update", "rebuild"):
+        ip = index_actions.add_parser(action, help=f"{action.capitalize()} the local index.")
+        ip.add_argument("--index-file", help="Local SQLite index path (default: CODEX_HOME/scout-search.sqlite3).")
+        ip.add_argument("--profile", default="default", help="Separate named local index profile.")
+        ip.add_argument("--source", choices=("sessions", "code", "all"), default="all")
+        ip.add_argument("--sessions", choices=("live", "all"), default="all", help="Session roots to include.")
+        ip.add_argument("--repo", action="append", default=[], help="Git repository to index; repeatable.")
+        ip.set_defaults(func=run_index)
+    cp = index_actions.add_parser("clear", help="Remove the local index and SQLite sidecars.")
+    cp.add_argument("--index-file", help="Local SQLite index path (default: CODEX_HOME/scout-search.sqlite3).")
+    cp.set_defaults(func=run_index)
+
+    search_parser = subparsers.add_parser("search", help="Search an existing local index (read-only; never creates one).")
+    search_parser.add_argument("query")
+    search_parser.add_argument("--index-file")
+    search_parser.add_argument("--profile", default="default")
+    search_parser.add_argument("--source", choices=("sessions", "code", "all"), default="all")
+    search_parser.add_argument("--repo", help="Filter results to repository path/name substring.")
+    search_parser.add_argument("--mode", choices=("exact", "keywords"), default="exact")
+    search_parser.add_argument("--limit", type=int, default=50)
+    search_parser.set_defaults(func=run_search)
+
     list_parser = subparsers.add_parser(
         "list",
         help="List sessions with explicit filtering, sorting, and column selection.",
@@ -5510,6 +6205,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not print a header row for table output.",
     )
     list_parser.set_defaults(func=run_list)
+
+    commands_parser = subparsers.add_parser(
+        "commands", help="Search recorded command/tool events across recent sessions (read-only).",
+        description="Search exact recorded tool command events. Defaults to the last 21 days in the current CODEX_HOME (or ~/.codex).",
+    )
+    commands_parser.add_argument("--codex-home", action="append", metavar="PATH",
+                                 help="Explicit CODEX_HOME root; repeat for multiple profiles. Defaults to current CODEX_HOME or ~/.codex.")
+    commands_parser.add_argument("--source", choices=SOURCE_CHOICES, default="all",
+                                 help="Search live sessions or also archived sessions. Default: all.")
+    commands_parser.add_argument("--lookback", type=parse_duration, default=parse_duration("21d"), metavar="DURATION",
+                                 help="Recent event/session lookback (e.g. 7d or 30d). Default: 21d.")
+    commands_parser.add_argument("--all-history", action="store_true", help="Explicitly search all available history.")
+    commands_parser.add_argument("--contains", metavar="TEXT", help="Case-insensitive literal substring filter for recorded commands.")
+    commands_parser.add_argument("--install-only", action="store_true", help="Keep commands matching the documented package-install heuristic.")
+    commands_parser.add_argument("--limit", type=int, default=100, help="Maximum command events to emit. Default: 100.")
+    commands_parser.add_argument("--format", choices=("text", "json"), default="text")
+    commands_parser.set_defaults(func=run_commands)
 
     fetch_parser = subparsers.add_parser(
         "fetch",

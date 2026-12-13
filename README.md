@@ -122,6 +122,34 @@ Fresh-process timings do not claim cold physical-storage reads. See
 [`benchmarks/scout-9-benchmark-2026-11-30.md`](benchmarks/scout-9-benchmark-2026-11-30.md)
 for corpus, repetitions, dispersion, and limitations.
 
+### Optional local indexed search
+
+The explicit index commands build an optional private SQLite FTS5 index. Existing
+`list --fulltext` and `--fulltext-regex` remain index-free and see current source
+files on every run. Only `index update` / `index rebuild` write the index; `search`
+is read-only and never creates it. Code indexing is limited to tracked files in
+repositories explicitly supplied with `--repo`. Session files and repository
+files are read-only; no transcript data is uploaded. The database is stored under
+`CODEX_HOME/scout-search.sqlite3` (override with `--index-file`), with restrictive
+directory/file permissions, and `index clear` removes it and SQLite sidecars.
+
+```bash
+codex-session-scout index update --source all --sessions all --repo ~/src/project
+codex-session-scout search 'connection refused' --mode keywords --source all --repo project
+codex-session-scout index rebuild --profile work --source sessions --sessions live
+codex-session-scout index clear
+```
+
+Use `--profile NAME` on update/rebuild/search to isolate indexes. Search results
+include source path and line plus session ID/repository root when available.
+Indexed queries are limited to 2,000 characters; longer queries return a clear
+error rather than silently missing matches across chunk boundaries.
+Updates hash selected files to detect same-size/same-mtime edits and prune missing
+or no-longer-tracked files in the selected scope. If SQLite lacks FTS5, indexed
+commands fail clearly and scan-based search remains available. See
+[`benchmarks/scout-22-index-2026-12-09.md`](benchmarks/scout-22-index-2026-12-09.md)
+for the sanitized benchmark and limitations.
+
 For `--source all`, full-text candidates are checked newest-first by session
 file modification time, with path as a deterministic tie-breaker, and matches
 are emitted as they are found. These searches time out after 180 seconds by
@@ -435,6 +463,38 @@ may be incomplete; coverage warnings are part of the result, which is not
 claimed to be a complete server-side transcript.
 
 ## Session and subagent overview
+
+## Search recorded commands
+
+`commands` searches exact recorded tool-command events, not arbitrary transcript
+text. It defaults to the last 21 days in the current `CODEX_HOME` (or
+`~/.codex`); select additional profiles explicitly with repeatable
+`--codex-home`. Use `--lookback 60d` to widen the range or `--all-history` for
+an intentional broad scan:
+
+```bash
+codex-session-scout commands --format json
+codex-session-scout commands --contains 'nvm install 24.22.1' --format json
+codex-session-scout commands --install-only --limit 1
+codex-session-scout commands --lookback 60d --codex-home ~/.codex --codex-home ~/.codex2
+codex-session-scout commands --all-history --limit 50 --format json
+```
+
+Results preserve session/profile, timestamp, cwd, tool, command, status/result,
+and source file/line/call ID. Package-install classification is heuristic only;
+a command attempt is not evidence that installation succeeded. Missing or
+ambiguous results are `unknown`. Credential-like values are redacted. This is
+local/read-only and never executes recorded commands. Child/subagent sessions
+are conservatively omitted unless validated ownership projection is
+available; partial/unreadable logs produce explicit warnings and a partial
+exit signal instead of looking like zero matches. Profile indexes are isolated
+by selected CODEX_HOME. Recent candidates are filtered using file activity and
+profile-local zero-byte session index timestamps before event scanning.
+Use `--contains TEXT` for a literal command filter, or `--install-only` to
+limit output to heuristic install candidates; `--limit 1` stops after the first
+newest-first match. Literal prefiltering is applied to bounded newest-first
+batches only after the recent-activity cutoff; later batches are not read after
+the event limit is reached.
 
 Use `overview` to show the initial request/task, the final answer when the
 session is recorded as completed, and the derived status for a session plus all
