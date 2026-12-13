@@ -211,6 +211,39 @@ class LocalIndexTests(unittest.TestCase):
     def test_rebuild_incomplete_metadata_warns_and_preserves_valid_fields(self):
         self._assert_incomplete_metadata_preserves_readable_content("rebuild")
 
+    def _assert_untrusted_metadata_type_clears_attribution(self, action):
+        cases = (
+            ("wrong_type", {"type": "event_msg", "payload": {"id": "plausible-session-id", "cwd": str(self.repo)}}),
+            ("missing_type", {"payload": {"id": "plausible-session-id", "cwd": str(self.repo)}}),
+        )
+        for case_name, untrusted_first_record in cases:
+            with self.subTest(action=action, case=case_name):
+                self.write_session(f"valid metadata provenance baseline {case_name}")
+                self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+                query = f"readable untrusted metadata {case_name}"
+                readable_event = {"type": "event_msg", "payload": {"type": "user_message", "message": query}}
+                self.session.write_text(
+                    json.dumps(untrusted_first_record) + "\n" + json.dumps(readable_event) + "\n",
+                    encoding="utf-8",
+                )
+
+                with patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+                    self.assertEqual(self.invoke("index", action, "--source", "sessions"), 2)
+                    self.assertIn("Partial index coverage", err.getvalue())
+                    self.assertIn("source metadata warning(s)", err.getvalue())
+                with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+                    self.assertEqual(self.invoke("search", query, "--source", "sessions"), 0)
+                    results = json.loads(stream.getvalue())
+                self.assertEqual(len(results), 1)
+                self.assertIsNone(results[0]["session_id"])
+                self.assertIsNone(results[0]["repo_root"])
+
+    def test_update_untrusted_metadata_record_type_warns_and_clears_attribution(self):
+        self._assert_untrusted_metadata_type_clears_attribution("update")
+
+    def test_rebuild_untrusted_metadata_record_type_warns_and_clears_attribution(self):
+        self._assert_untrusted_metadata_type_clears_attribution("rebuild")
+
     def test_index_update_all_without_repo_fails_before_opening_db(self):
         self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
         before = self.db.read_bytes()

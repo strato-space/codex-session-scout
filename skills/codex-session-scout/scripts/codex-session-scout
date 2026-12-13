@@ -550,6 +550,8 @@ def run_index(args) -> int:
                         first = json.loads(next(stream, "{}"))
                         if not isinstance(first, dict):
                             raise ValueError("first metadata record is not a JSON object")
+                        if first.get("type") != "session_meta":
+                            raise ValueError("first record is not session metadata")
                         payload = first.get("payload")
                         if not isinstance(payload, dict):
                             raise ValueError("first metadata payload is not a JSON object")
