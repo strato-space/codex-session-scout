@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,19 @@ state = json.loads(state_file.read_text())
 args = sys.argv[1:]
 state["calls"].append(args)
 def save(): state_file.write_text(json.dumps(state))
+def find_window(target):
+    if state.get("pending_decoy_name"):
+        name = state.pop("pending_decoy_name")
+        state["windows"].insert(0, {"name": name, "id": "decoy-session",
+                                    "window_id": "@90", "pane": "%90", "pane_pid": "190",
+                                    "command": "/bin/sh"})
+        save()
+    target_id = target.rsplit(":", 1)[-1]
+    if target_id.startswith("%"):
+        return next(w for w in state["windows"] if w.get("pane") == target_id)
+    if target_id.startswith("@"):
+        return next(w for w in state["windows"] if w.get("window_id") == target_id)
+    return next(w for w in state["windows"] if w["name"] == target_id)
 if args[0] == "has-session":
     save()
     if not state.get("orca", False): sys.exit(1)
@@ -43,41 +57,71 @@ elif args[0] == "list-windows":
     for window in state["windows"]: print(window["name"] + "\t" + window.get("id", ""))
     save()
 elif args[0] == "new-window":
-    state["windows"].append({"name": args[args.index("-n") + 1], "id": "", "pane": "%1",
-                             "command": args[-1]})
+    name = args[args.index("-n") + 1]
+    next_id = max([int(w.get("window_id", "@0")[1:]) for w in state["windows"]
+                   if w.get("window_id", "@0")[1:].isdigit()] or [0]) + 1
+    window_id = "@" + str(next_id)
+    pane_id = "%" + str(next_id)
+    pane_pid = str(100 + next_id - 1)
+    if state.get("insert_same_name_decoy"):
+        state["pending_decoy_name"] = name
+    state["windows"].append({"name": name, "id": "", "window_id": window_id,
+                             "pane": pane_id, "pane_pid": pane_pid, "command": args[-1]})
+    state["active_pane_id"] = pane_id
+    state["active_pane_pid"] = pane_pid
     state["entered"] = False
     save()
+    if "-P" in args:
+        print(state.get("new_window_id_output", window_id))
 elif args[0] == "set-option":
     save()
     if state.get("fail_marker"): sys.exit(1)
-    target = args[args.index("-t") + 1].split(":", 1)[1]
-    next(w for w in state["windows"] if w["name"] == target)["id"] = args[-1]
+    target = args[args.index("-t") + 1]
+    find_window(target)["id"] = args[-1]
+    state["marker_target"] = target
     save()
 elif args[0] == "display-message":
     save()
-    if args[-1] == "#{pane_id}": print("%1")
-    elif args[-1] == "#{pane_pid}": print("100")
+    target = args[args.index("-t") + 1]
+    if args[-1] == "#{pane_id}": print(find_window(target)["pane"])
+    elif args[-1] == "#{pane_pid}": print(find_window(target)["pane_pid"])
     elif args[-1] == "#{pane_current_command}":
         print(state.get("after_pane_command", state.get("runtime", "omx")) if state.get("entered") else state.get("idle_pane_command", "sh"))
+elif args[0] == "rename-window":
+    save()
+    if state.get("fail_rename"): sys.exit(1)
+    target = args[args.index("-t") + 1]
+    find_window(target)["name"] = args[-1]
+    state["rename_target"] = target
+    save()
 elif args[0] == "set-buffer":
     save()
-    state["buffer"] = args[args.index("--") + 1]
+    buffer_name = args[args.index("-b") + 1]
+    state.setdefault("buffers", {})[buffer_name] = args[args.index("--") + 1]
+    state["buffer_name"] = buffer_name
+    state["buffer"] = state["buffers"][buffer_name]
     state["runtime"] = state["buffer"].split()[0]
     save()
 elif args[0] == "show-buffer":
     save()
     if state.get("fail_show"): sys.exit(1)
-    print(state.get("buffer", "") + ("wrong" if state.get("buffer_mismatch") else ""))
+    buffer_name = args[args.index("-b") + 1]
+    print(state.get("buffers", {}).get(buffer_name, "") + ("wrong" if state.get("buffer_mismatch") else ""))
 elif args[0] == "send-keys":
     save()
     if args[-1] == "Enter": state["entered"] = True
+    state["handoff_targets"] = state.get("handoff_targets", []) + [args[args.index("-t") + 1]]
     save()
 elif args[0] == "paste-buffer":
     save()
     state["pasted"] = True
+    state["handoff_targets"] = state.get("handoff_targets", []) + [args[args.index("-t") + 1]]
     save()
 elif args[0] == "capture-pane":
+    target = args[args.index("-t") + 1]
+    state.setdefault("capture_pane_targets", []).append(target)
     save()
+    if target != state.get("active_pane_id"): sys.exit(2)
     print(state.get("capture", "accepted"))
 else:
     sys.exit(2)
@@ -87,15 +131,18 @@ FAKE_PS = r'''#!/usr/bin/env python3
 import json, os, shlex
 from pathlib import Path
 state = json.loads(Path(os.environ["FAKE_TMUX_STATE"]).read_text())
-if "ps_output" in state:
+root_pid = int(state.get("active_pane_pid", "100"))
+if not state.get("entered"):
+    print(state.get("idle_ps_output", f"{root_pid} 1 /bin/sh"), end="")
+elif "ps_output" in state:
     print(state["ps_output"], end="")
 elif state.get("after_pane_command") in ("/bin/sh", "/bin/dash", "sh", "dash"):
-    print("100 1 /bin/sh")
+    print(f"{root_pid} 1 /bin/sh")
 else:
     argv = shlex.split(state["buffer"])
     cli = str(Path(__file__).parent / argv[0])
-    print("100 1 /bin/sh")
-    print("101 100 node " + shlex.join([cli, *argv[1:]]))
+    print(f"{root_pid} 1 /bin/sh")
+    print(f"{root_pid + 1} {root_pid} node " + shlex.join([cli, *argv[1:]]))
 '''
 
 
@@ -188,12 +235,188 @@ class LockedLauncherTests(unittest.TestCase):
         self.assertFalse(any(call[0] == "new-session" for call in state["calls"]))
         self.assertEqual(state["windows"][0]["command"], "/bin/sh")
 
-    def test_non_shell_pane_fails_before_buffer_or_send(self):
-        self.reset_state(idle_pane_command="bash")
+    def test_allowed_idle_labels_require_exact_pane_pid_shell_identity(self):
+        sid = "77777777-7777-4777-8777-777777777777"
+        for label, identity in (("sh", "/bin/sh"), ("dash", "/bin/sh /bin/sh"), ("bash", "/bin/sh /bin/sh")):
+            self.reset_state(idle_pane_command=label, idle_ps_output=f"100 1 {identity}\n")
+            result = self.launch(sid)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_mismatched_idle_pid_fails_before_buffer_or_handoff(self):
+        self.reset_state(idle_pane_command="bash", idle_ps_output="100 1 /bin/bash\n200 1 /bin/sh\n")
         result = self.launch("77777777-7777-4777-8777-777777777777")
         self.assertEqual(result.returncode, 2)
         calls = self.state_now()["calls"]
         self.assertFalse(any(c[0] in ("set-buffer", "show-buffer", "send-keys", "paste-buffer") for c in calls))
+
+    def test_missing_exact_idle_pid_does_not_match_unrelated_shell(self):
+        self.reset_state(idle_pane_command="sh", idle_ps_output="200 1 /bin/sh\n")
+        result = self.launch("78787878-7878-4787-8787-787878787878")
+        self.assertEqual(result.returncode, 2)
+        calls = self.state_now()["calls"]
+        self.assertFalse(any(c[0] in ("set-buffer", "show-buffer", "send-keys", "paste-buffer") for c in calls))
+
+    def test_malformed_unsupported_and_unknown_idle_identity_fail_closed(self):
+        for label, evidence in (("sh", "100 1 /bin/sh -x\n"),
+                                ("sh", '100 1 "/bin/sh\n'),
+                                ("sh", "not-a-process-row\n"),
+                                ("fish", "100 1 /bin/sh\n"),
+                                ("/usr/local/bin/bash", "100 1 /bin/sh\n")):
+            self.reset_state(idle_pane_command=label, idle_ps_output=evidence)
+            result = self.launch("79797979-7979-4797-8797-797979797979")
+            self.assertEqual(result.returncode, 2)
+            calls = self.state_now()["calls"]
+            self.assertFalse(any(c[0] in ("set-buffer", "show-buffer", "send-keys", "paste-buffer") for c in calls))
+
+    def test_identity_mismatch_pending_window_does_not_suppress_valid_retry(self):
+        sid = "80808080-8080-4080-8080-808080808080"
+        unrelated = {"name": "operator-window", "id": "other-session"}
+        self.reset_state(windows=[unrelated.copy()], idle_pane_command="bash",
+                         idle_ps_output="100 1 /bin/bash\n200 1 /bin/sh\n")
+
+        failed = self.launch(sid)
+        self.assertEqual(failed.returncode, 2)
+        first = self.state_now()
+        self.assertEqual(len(first["windows"]), 2)
+        pending = next(w for w in first["windows"] if w.get("window_id") == "@1")
+        self.assertTrue(pending["name"].startswith("scout-pending-"))
+        self.assertEqual(pending.get("id", ""), "")
+        self.assertFalse(pending["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()))
+        self.assertEqual(first["windows"][0], unrelated)
+        self.assertFalse(any(c[0] in ("set-buffer", "show-buffer", "send-keys", "paste-buffer")
+                             for c in first["calls"]))
+
+        # The second window receives pane PID 101; its exact PID evidence is now valid.
+        first["idle_pane_command"] = "bash"
+        first["idle_ps_output"] = "101 1 /bin/sh /bin/sh\n"
+        self.state.write_text(json.dumps(first))
+        retried = self.launch(sid)
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        second = self.state_now()
+        self.assertEqual(len(second["windows"]), 3)
+        self.assertEqual(second["windows"][0], unrelated)
+        handoff = [c for c in second["calls"] if c[0] in ("send-keys", "paste-buffer")]
+        self.assertEqual([c[-1] for c in handoff if c[0] == "send-keys"], ["C-u", "Enter"])
+        self.assertEqual(sum(c[0] == "paste-buffer" for c in handoff), 1)
+        final = next(w for w in second["windows"] if w.get("id") == sid)
+        self.assertTrue(final["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()))
+
+        duplicate = self.launch(sid)
+        self.assertEqual(duplicate.returncode, 3)
+        third = self.state_now()
+        self.assertEqual(len(third["windows"]), 3)
+        self.assertEqual(len([c for c in third["calls"] if c[0] in ("send-keys", "paste-buffer")]), 3)
+        self.assertEqual(third["windows"][0], unrelated)
+
+    def test_pending_windows_are_ignored_but_final_marker_is_duplicate(self):
+        sid = "81818181-8181-4181-8181-818181818181"
+        pending = {"name": "scout-pending-old-1234", "id": ""}
+        self.reset_state(windows=[pending.copy()])
+        result = self.launch(sid)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = self.state_now()
+        self.assertEqual(state["windows"][0], pending)
+        self.assertTrue(any(w.get("id") == sid for w in state["windows"]))
+
+        self.reset_state(windows=[pending.copy(), {"name": "final", "id": sid}])
+        duplicate = self.launch(sid)
+        self.assertEqual(duplicate.returncode, 3)
+        self.assertEqual(len(self.state_now()["windows"]), 2)
+
+    def test_same_name_decoy_is_untouched_by_id_targeted_operations(self):
+        sid = "82828282-8282-4282-8282-828282828282"
+        unrelated = {"name": "operator-window", "id": "operator-session"}
+        self.reset_state(windows=[unrelated.copy()], insert_same_name_decoy=True)
+        result = self.launch(sid)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = self.state_now()
+        helper = next(w for w in state["windows"] if w.get("window_id") == "@1")
+        decoy = next(w for w in state["windows"] if w.get("window_id") == "@90")
+        self.assertTrue(helper["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()))
+        self.assertEqual(helper.get("id"), sid)
+        self.assertTrue(decoy["name"].startswith("scout-pending-"))
+        self.assertEqual(decoy["id"], "decoy-session")
+        self.assertEqual(next(w for w in state["windows"] if w["name"] == "operator-window"), unrelated)
+        window_target = f"=Orca:{helper['window_id']}"
+        pane_id = helper["pane"]
+        self.assertRegex(helper["window_id"], r"^@[0-9]+$")
+        self.assertRegex(pane_id, r"^%[0-9]+$")
+        self.assertEqual(state["marker_target"], window_target)
+        self.assertEqual(state["rename_target"], window_target)
+        display_message_calls = [call for call in state["calls"] if call[0] == "display-message"]
+        expected_queries = {"#{pane_id}", "#{pane_pid}", "#{pane_current_command}"}
+        self.assertEqual(len(display_message_calls), len(expected_queries))
+        self.assertEqual({call[-1] for call in display_message_calls}, expected_queries)
+        display_targets = {
+            call[-1]: call[call.index("-t") + 1]
+            for call in display_message_calls
+        }
+        self.assertEqual(display_targets["#{pane_id}"], window_target)
+        for query in ("#{pane_pid}", "#{pane_current_command}"):
+            self.assertEqual(display_targets[query], pane_id)
+        self.assertEqual(state["capture_pane_targets"], [pane_id])
+        for call in state["calls"]:
+            if call[0] in ("set-option", "rename-window"):
+                self.assertEqual(call[call.index("-t") + 1], window_target)
+            elif call[0] == "capture-pane":
+                self.assertEqual(call[call.index("-t") + 1], pane_id)
+            elif call[0] in ("send-keys", "paste-buffer"):
+                self.assertEqual(call[call.index("-t") + 1], pane_id)
+
+    def test_new_window_id_output_must_be_unambiguous(self):
+        self.reset_state(new_window_id_output="@one\n")
+        result = self.launch("83838383-8383-4383-8383-838383838383")
+        self.assertEqual(result.returncode, 2)
+        state = self.state_now()
+        self.assertEqual(len(state["windows"]), 1)
+        self.assertTrue(state["windows"][0]["name"].startswith("scout-pending-"))
+        self.assertFalse(any(c[0] in ("set-buffer", "show-buffer", "rename-window", "set-option",
+                                     "send-keys", "paste-buffer") for c in state["calls"]))
+
+    def test_isolated_tmux_id_capture_and_promotion_preserve_same_name_decoy(self):
+        tmux = shutil.which("tmux")
+        if not tmux:
+            self.skipTest("tmux is unavailable")
+        sid = "84848484-8484-4484-8484-848484848484"
+        with tempfile.TemporaryDirectory() as tmp:
+            socket = Path(tmp) / "tmux.sock"
+            env = os.environ.copy()
+            env.pop("TMUX", None)
+
+            def tmux_call(*args, check=True):
+                return subprocess.run([tmux, "-S", str(socket), "-f", "/dev/null", *args],
+                                      env=env, text=True, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, check=check, timeout=5)
+
+            try:
+                tmux_call("new-session", "-d", "-s", "Orca", "-n", "control", "/bin/sh")
+                pending_name = "scout-pending-integration"
+                created_id = tmux_call("new-window", "-d", "-P", "-F", "#{window_id}",
+                                       "-t", "=Orca", "-n", pending_name, "/bin/sh").stdout.strip()
+                self.assertRegex(created_id, r"^@[0-9]+$")
+                target = f"=Orca:{created_id}"
+                pane_id = tmux_call("display-message", "-p", "-t", target,
+                                    "#{pane_id}").stdout.strip()
+                self.assertRegex(pane_id, r"^%[0-9]+$")
+                pane_pid = tmux_call("display-message", "-p", "-t", pane_id,
+                                     "#{pane_pid}").stdout.strip()
+                self.assertTrue(pane_pid.isdigit())
+
+                decoy_id = tmux_call("new-window", "-d", "-P", "-F", "#{window_id}",
+                                     "-t", "=Orca", "-n", pending_name, "/bin/sh").stdout.strip()
+                self.assertRegex(decoy_id, r"^@[0-9]+$")
+                self.assertNotEqual(created_id, decoy_id)
+                tmux_call("set-option", "-w", "-t", target, "@codex_session_id", sid)
+                final_name = "recovery-" + hashlib.sha256(sid.encode()).hexdigest()
+                tmux_call("rename-window", "-t", target, final_name)
+
+                rows = tmux_call("list-windows", "-t", "=Orca", "-F",
+                                 "#{window_id}\t#{window_name}\t#{@codex_session_id}").stdout.splitlines()
+                observed = {row.split("\t", 2)[0]: row.split("\t", 2)[1:] for row in rows}
+                self.assertEqual(observed[created_id], [final_name, sid])
+                self.assertEqual(observed[decoy_id], [pending_name, ""])
+            finally:
+                tmux_call("kill-server", check=False)
 
     def test_marker_and_hash_suffix_prevent_duplicate(self):
         sid = "88888888-8888-4888-8888-888888888888"
@@ -301,16 +524,26 @@ class LockedLauncherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("acceptance-unverified", json.loads(result.stderr)["reason"])
 
-    def test_marker_precedes_buffer_and_handoff(self):
+    def test_buffer_preflight_precedes_promotion_and_marker_precedes_handoff(self):
         result = self.launch("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.state_now()["calls"]
+        set_buffer = next(i for i, call in enumerate(calls) if call[0] == "set-buffer")
+        show_buffer = next(i for i, call in enumerate(calls) if call[0] == "show-buffer")
+        rename = next(i for i, call in enumerate(calls) if call[0] == "rename-window")
         marker = next(i for i, call in enumerate(calls) if call[0] == "set-option")
-        buffer = next(i for i, call in enumerate(calls) if call[0] == "set-buffer")
         first_handoff = min(i for i, call in enumerate(calls)
                             if call[0] in ("send-keys", "paste-buffer"))
-        self.assertLess(marker, buffer)
+        self.assertLess(set_buffer, show_buffer)
+        self.assertLess(show_buffer, rename)
+        self.assertLess(rename, marker)
         self.assertLess(marker, first_handoff)
+        self.assertEqual(first_handoff, marker + 1)
+        buffer_name = calls[set_buffer][calls[set_buffer].index("-b") + 1]
+        self.assertRegex(buffer_name, r"^scout-recovery-[0-9a-f]{32}$")
+        self.assertEqual(calls[show_buffer][calls[show_buffer].index("-b") + 1], buffer_name)
+        self.assertNotIn("-t", calls[set_buffer])
+        self.assertNotIn("-t", calls[show_buffer])
 
     def test_shell_path_is_not_accepted_as_handoff(self):
         for shell_path in ("/bin/sh", "/bin/dash"):
@@ -321,12 +554,31 @@ class LockedLauncherTests(unittest.TestCase):
 
     def test_marker_failure_never_sends_or_enters(self):
         self.reset_state(fail_marker=True)
+        sid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        result = self.launch(sid)
+        self.assertEqual(result.returncode, 2)
+        state = self.state_now()
+        self.assertEqual(len(state["windows"]), 1)
+        self.assertTrue(state["windows"][0]["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()))
+        self.assertEqual(state["windows"][0].get("id", ""), "")
+        self.assertFalse(any(c[0] in ("send-keys", "paste-buffer") for c in state["calls"]))
+        self.assertFalse(state.get("entered"))
+
+        duplicate = self.launch(sid)
+        self.assertEqual(duplicate.returncode, 3)
+        retry_state = self.state_now()
+        self.assertEqual(len(retry_state["windows"]), 1)
+        self.assertFalse(any(c[0] in ("send-keys", "paste-buffer") for c in retry_state["calls"]))
+
+    def test_rename_failure_leaves_pending_without_marker_or_handoff(self):
+        self.reset_state(fail_rename=True)
         result = self.launch("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")
         self.assertEqual(result.returncode, 2)
         state = self.state_now()
         self.assertEqual(len(state["windows"]), 1)
+        self.assertTrue(state["windows"][0]["name"].startswith("scout-pending-"))
+        self.assertEqual(state["windows"][0].get("id", ""), "")
         self.assertFalse(any(c[0] in ("send-keys", "paste-buffer") for c in state["calls"]))
-        self.assertFalse(state.get("entered"))
 
     def test_buffer_mismatch_or_error_never_sends_or_enters(self):
         for overrides in ({"buffer_mismatch": True}, {"fail_show": True}):
@@ -336,6 +588,9 @@ class LockedLauncherTests(unittest.TestCase):
             state = self.state_now()
             self.assertFalse(any(c[0] in ("send-keys", "paste-buffer") for c in state["calls"]))
             self.assertFalse(state.get("entered"))
+            self.assertTrue(state["windows"][0]["name"].startswith("scout-pending-"))
+            self.assertEqual(state["windows"][0].get("id", ""), "")
+            self.assertFalse(any(c[0] in ("rename-window", "set-option") for c in state["calls"]))
 
     def test_lock_contention_and_safe_orca_creation(self):
         import fcntl

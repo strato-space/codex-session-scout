@@ -79,6 +79,24 @@ def _verify_runtime_process(pane_pid: str, runtime_path: Path, session_id: str) 
     raise ClaimError("acceptance-unverified: requested runtime, resume verb, and exact session ID are not present in the pane process tree")
 
 
+def _verify_idle_shell(pane_pid: str) -> None:
+    """Require the captured pane PID itself to be the idle /bin/sh we launched."""
+    processes = _process_snapshot()
+    try:
+        root_pid = int(pane_pid)
+    except ValueError as exc:
+        raise ClaimError("acceptance-unverified: invalid pane PID") from exc
+    process = processes.get(root_pid)
+    if process is None:
+        raise ClaimError("acceptance-unverified: pane PID is absent from process snapshot")
+    try:
+        argv = shlex.split(process[1])
+    except ValueError as exc:
+        raise ClaimError("acceptance-unverified: malformed pane process command") from exc
+    if argv not in (["/bin/sh"], ["/bin/sh", "/bin/sh"]):
+        raise ClaimError("acceptance-unverified: pane PID is not the required /bin/sh process")
+
+
 def _codex_root() -> Path:
     configured = os.environ.get("CODEX_HOME")
     root = Path(configured).expanduser() if configured else Path.home() / ".codex"
@@ -224,16 +242,20 @@ def claim(session_id: str, session_path: str, window_base: str, command: list[st
         safe_base = "".join(c if c.isalnum() or c in "-_" else "-" for c in window_base).strip("-")
         safe_base = (safe_base or "recovery")[:35]
         window_name = safe_base + suffix
-        target = f"=Orca:{window_name}"
         windows = _tmux("list-windows", "-t", "=Orca", "-F", "#{window_name}\t#{@codex_session_id}")
         for line in windows.splitlines():
             parts = line.split("\t", 1)
             if parts[0].endswith(suffix) or (len(parts) == 2 and parts[1] == session_id):
                 return {"status": "duplicate", "session_id": session_id, "window": parts[0]}
 
-        # First create an idle shell and mark the window before any resume text is sent.
-        _tmux("new-window", "-d", "-t", "=Orca", "-n", window_name, "/bin/sh")
-        _tmux("set-option", "-w", "-t", target, "@codex_session_id", session_id)
+        # Keep a failed preflight out of the marker/hash namespace so a retry
+        # can claim the same session without deleting a window.
+        pending_name = "scout-pending-" + uuid.uuid4().hex
+        window_id = _tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", "=Orca",
+                          "-n", pending_name, "/bin/sh")
+        if not window_id.startswith("@") or not window_id[1:].isdigit():
+            raise ClaimError("could not verify the newly created window ID")
+        target = f"=Orca:{window_id}"
         pane_id = _tmux("display-message", "-p", "-t", target, "#{pane_id}")
         if not pane_id.startswith("%"):
             raise ClaimError("could not verify the newly created pane ID")
@@ -241,8 +263,9 @@ def claim(session_id: str, session_path: str, window_base: str, command: list[st
         if not pane_pid.isdigit():
             raise ClaimError("could not verify the newly created pane PID")
         idle_command = _tmux("display-message", "-p", "-t", pane_id, "#{pane_current_command}")
-        if Path(idle_command).name not in {"sh", "dash"}:
+        if idle_command not in {"sh", "dash", "bash"}:
             raise ClaimError("new recovery pane is not the required /bin/sh; command was not sent")
+        _verify_idle_shell(pane_pid)
 
         shell_command = shlex.join(command)
         buffer_name = "scout-recovery-" + uuid.uuid4().hex
@@ -250,6 +273,8 @@ def claim(session_id: str, session_path: str, window_base: str, command: list[st
         buffered = _tmux("show-buffer", "-b", buffer_name)
         if buffered != shell_command:
             raise ClaimError("tmux buffer verification mismatch; command was not sent")
+        _tmux("rename-window", "-t", target, window_name)
+        _tmux("set-option", "-w", "-t", target, "@codex_session_id", session_id)
         _tmux("send-keys", "-t", pane_id, "C-u")
         _tmux("paste-buffer", "-t", pane_id, "-b", buffer_name, "-p", "-d")
         _tmux("send-keys", "-t", pane_id, "Enter")
