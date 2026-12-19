@@ -14,12 +14,29 @@ Start the user's request in its own interactive Codex TUI inside a new tmux wind
 - Keep the window name short and unique, such as `fix-pr20`. If it already exists, choose another short name; do not replace or reuse its pane.
 - Start the lane in the selected directory. `-w` / `--worktree` creates a worktree; use it only when the user explicitly requests a new worktree.
 
-## Launch and submit the prompt
+## Launch: tmux first, OMX second
 
-1. Start `omx --direct` in the new window so the Codex TUI stays in that window. If the user asks to suppress the launch-time update check, start it with `OMX_AUTO_UPDATE=0`; keep that setting scoped to this launch. Otherwise leave the update behavior unchanged.
-2. Load the exact user task into a fresh, named tmux buffer. Display and verify the buffer before pasting. Clear the new pane's composer with `C-u`, paste the named buffer with bracketed paste, delete the buffer, then submit with `Enter`.
-3. If buffer creation or verification fails, do not paste or submit. If Codex shows an update question, relay it to the user and wait for their answer; never choose one for them.
-4. Capture the pane after submission. Confirm that the prompt was accepted and the TUI is working on it; an empty composer alone is not proof.
+1. Create a shell-only pane in the selected directory. In an existing tmux session, use `tmux new-window -t "$TMUX_SESSION" -n "$SLUG" -c "$DIR" /bin/sh`. If no tmux session exists, create one with `tmux new-session -d -s "$TMUX_SESSION" -n "$SLUG" -c "$DIR" /bin/sh`, then attach to it. Do not start `omx` as the `new-window` or `new-session` command.
+2. Verify the pane is a shell in the exact directory. Record the current session IDs for that directory and the launch start time before starting OMX, so the new session can be distinguished from older candidates.
+3. Load only the OMX command (`omx --direct`, or `OMX_AUTO_UPDATE=0 omx --direct` when the user requested update-check suppression) into a fresh, named tmux buffer. Show and verify the buffer, clear the shell line with `C-u`, then use bracketed paste and submit with `Enter`. Do not use shell `exec`; the shell must remain the pane's parent process.
+4. If buffer creation or verification fails, do not paste or submit. If Codex shows an update question, relay it to the user and wait for their answer; never choose one for them.
+5. After Codex accepts the exact user task, capture the pane and confirm the TUI is working. Then list recent sessions with Codex Session Scout and compare them to the pre-launch snapshot. Capture the one new root session whose recorded `cwd` and start time match this launch. If zero or multiple candidates match, report the candidates and mark the session ID unresolved; never guess from a window name or prompt text.
+6. Store the confirmed ID on the tmux window with `tmux set-option -w -t "$WINDOW" @codex_session_id "$SESSION_ID"`, then verify it with `tmux show-options -w -t "$WINDOW" @codex_session_id`. Report the full ID, slug window name, and `omx resume $SESSION_ID` command.
+
+The pane is an interactive shell with OMX running in the foreground. When the Codex TUI exits, control returns to that shell and the tmux window remains available for `tmux attach`/`tmux select-window` and later resume.
+
+Use the configured Scout installation to capture the ID after launch:
+
+```sh
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list \
+  --view ops --active-within 10m --format json
+```
+
+Compare full IDs, exact `cwd`, and `started_at` against the pre-launch snapshot. Require exactly one new matching root before setting the tmux marker.
+
+## Window naming
+
+Use a short lowercase kebab-case slug based on the task or issue, such as `fix-pr20` or `autopilot-scout-13`. Keep it around 8–18 characters. Check for collisions first and append a small numeric suffix (`-2`, `-3`) if needed; do not use long hashes or replace an existing pane.
 
 Keep user task text literal when it contains `$` or shell metacharacters. Do not use `--madmax` or bypass approval/sandbox settings unless the user explicitly asks for that execution mode.
 
