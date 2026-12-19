@@ -135,7 +135,22 @@ def _validated_session_path(session_id: str, supplied: str, root: Path) -> Path:
     return resolved
 
 
-def _private_lock_dir(root: Path) -> Path:
+def _validated_cwd(supplied: str) -> Path:
+    if "\x00" in supplied:
+        raise ClaimError("NUL is not allowed in session cwd")
+    path = Path(supplied).expanduser()
+    if not path.is_absolute():
+        raise ClaimError("session cwd must be absolute")
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise ClaimError(f"session cwd cannot be resolved: {exc}") from exc
+    if not resolved.is_dir():
+        raise ClaimError("session cwd must resolve to an existing directory")
+    return resolved
+
+
+def _private_lock_dir(root: Path):
     lock_dir = root / "session-recovery-locks"
     try:
         lock_dir.mkdir(mode=0o700, exist_ok=True)
@@ -218,7 +233,8 @@ def _ensure_orca() -> None:
     _tmux("has-session", "-t", "=Orca")
 
 
-def claim(session_id: str, session_path: str, window_base: str, command: list[str]) -> dict:
+def claim(session_id: str, session_path: str, session_cwd: str,
+          window_base: str, command: list[str]) -> dict:
     try:
         canonical_id = str(uuid.UUID(session_id))
     except (ValueError, AttributeError) as exc:
@@ -234,11 +250,12 @@ def claim(session_id: str, session_path: str, window_base: str, command: list[st
         raise ClaimError("NUL is not allowed in session identity or path")
     root = _codex_root()
     _validated_session_path(session_id, session_path, root)
+    launch_cwd = _validated_cwd(session_cwd)
     fd = _locked(session_id, root)
     try:
         _ensure_orca()
         digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
-        suffix = "-" + digest
+        suffix = "-" + digest[:16]
         safe_base = "".join(c if c.isalnum() or c in "-_" else "-" for c in window_base).strip("-")
         safe_base = (safe_base or "recovery")[:35]
         window_name = safe_base + suffix
@@ -252,7 +269,7 @@ def claim(session_id: str, session_path: str, window_base: str, command: list[st
         # can claim the same session without deleting a window.
         pending_name = "scout-pending-" + uuid.uuid4().hex
         window_id = _tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", "=Orca",
-                          "-n", pending_name, "/bin/sh")
+                          "-c", str(launch_cwd), "-n", pending_name, "/bin/sh")
         if not window_id.startswith("@") or not window_id[1:].isdigit():
             raise ClaimError("could not verify the newly created window ID")
         target = f"=Orca:{window_id}"
@@ -280,8 +297,9 @@ def claim(session_id: str, session_path: str, window_base: str, command: list[st
         _tmux("send-keys", "-t", pane_id, "Enter")
         captured = _tmux("capture-pane", "-p", "-t", pane_id, "-S", "-20")
         _verify_runtime_process(pane_pid, runtime_path, session_id)
-        return {"status": "created", "session_id": session_id, "window": window_name,
-                "pane": pane_id, "command_accepted": True, "pane_evidence": captured[-500:]}
+        return {"status": "created", "session_id": session_id, "cwd": str(launch_cwd),
+                "window": window_name, "pane": pane_id, "command_accepted": True,
+                "pane_evidence": captured[-500:]}
     finally:
         os.close(fd)
 
@@ -290,13 +308,14 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session-id", required=True)
     parser.add_argument("--session-path", required=True)
+    parser.add_argument("--cwd", required=True, help="exact recorded session working directory")
     parser.add_argument("--window-name", required=True, help="readable title; sanitized and hash-suffixed")
     parser.add_argument("command", nargs=argparse.REMAINDER,
                         help="fixed runtime argv after --, with exact session ID as final positional argument")
     args = parser.parse_args(argv)
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     try:
-        result = claim(args.session_id, args.session_path, args.window_name, command)
+        result = claim(args.session_id, args.session_path, args.cwd, args.window_name, command)
         print(json.dumps(result, sort_keys=True))
         return 0 if result["status"] == "created" else 3
     except ClaimError as exc:
