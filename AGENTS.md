@@ -15,9 +15,10 @@ tmux show-buffer -b autopilot-scout-13
 tmux send-keys -t omx-review:autopilot-scout-13 C-u
 tmux paste-buffer -t omx-review:autopilot-scout-13 -b autopilot-scout-13 -p -d
 tmux send-keys -t omx-review:autopilot-scout-13 Enter
+tmux capture-pane -p -S - -t omx-review:autopilot-scout-13
 ```
 
-Keep the shell as the pane's parent and start OMX from that shell rather than as the tmux pane command. This leaves the tmux window available after OMX exits. After the TUI accepts the task, capture its exact session ID from Codex Session Scout, match it to the launch time and `cwd`, and set the window's `@codex_session_id` option. Use a short lowercase kebab-case window slug; resolve collisions with a small numeric suffix instead of a hash.
+Keep the shell as the pane's parent and start OMX from that shell rather than as the tmux pane command. This leaves the tmux window available after OMX exits. After `Enter`, inspect the captured pane and confirm the exact task is in the submitted conversation outside the composer and that the composer is clear or assistant activity is visible. If only draft text remains, an update question appears, or the evidence is ambiguous, do not claim acceptance or proceed to the session-ID marker; relay any update question verbatim and wait. Only after acceptance is proven, capture the exact session ID from Codex Session Scout, match it to the launch time and `cwd`, and set the window's `@codex_session_id` option. Use a short lowercase kebab-case window slug; resolve collisions with a small numeric suffix instead of a hash.
 
 For another issue, consistently replace the window suffix, `feat/<issue-id>` worktree, and Autopilot issue ID. The `--madmax` flag bypasses Codex approvals and sandbox; use it only when that elevated execution mode is explicitly intended. It does not authorize bypassing repository branch protections or required human reviews.
 
