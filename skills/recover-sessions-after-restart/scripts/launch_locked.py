@@ -135,10 +135,10 @@ def _validated_session_path(session_id: str, supplied: str, root: Path) -> Path:
     return resolved
 
 
-def _validated_cwd(supplied: str) -> Path:
+def _validated_cwd(supplied: str) -> str:
     if "\x00" in supplied:
         raise ClaimError("NUL is not allowed in session cwd")
-    path = Path(supplied).expanduser()
+    path = Path(supplied)
     if not path.is_absolute():
         raise ClaimError("session cwd must be absolute")
     try:
@@ -147,7 +147,7 @@ def _validated_cwd(supplied: str) -> Path:
         raise ClaimError(f"session cwd cannot be resolved: {exc}") from exc
     if not resolved.is_dir():
         raise ClaimError("session cwd must resolve to an existing directory")
-    return resolved
+    return supplied
 
 
 def _private_lock_dir(root: Path):
@@ -269,7 +269,7 @@ def claim(session_id: str, session_path: str, session_cwd: str,
         # can claim the same session without deleting a window.
         pending_name = "scout-pending-" + uuid.uuid4().hex
         window_id = _tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", "=Orca",
-                          "-c", str(launch_cwd), "-n", pending_name, "/bin/sh")
+                          "-c", launch_cwd, "-n", pending_name, "/bin/sh")
         if not window_id.startswith("@") or not window_id[1:].isdigit():
             raise ClaimError("could not verify the newly created window ID")
         target = f"=Orca:{window_id}"
@@ -297,7 +297,7 @@ def claim(session_id: str, session_path: str, session_cwd: str,
         _tmux("send-keys", "-t", pane_id, "Enter")
         captured = _tmux("capture-pane", "-p", "-t", pane_id, "-S", "-20")
         _verify_runtime_process(pane_pid, runtime_path, session_id)
-        return {"status": "created", "session_id": session_id, "cwd": str(launch_cwd),
+        return {"status": "created", "session_id": session_id, "cwd": launch_cwd,
                 "window": window_name, "pane": pane_id, "command_accepted": True,
                 "pane_evidence": captured[-500:]}
     finally:
