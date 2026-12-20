@@ -152,6 +152,8 @@ class LockedLauncherTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.codex_home = self.root / "codex"
         self.codex_home.mkdir()
+        self.cwd = self.root / "working"
+        self.cwd.mkdir()
         self.bin = self.root / "bin"
         self.bin.mkdir()
         tmux = self.bin / "tmux"
@@ -178,17 +180,50 @@ class LockedLauncherTests(unittest.TestCase):
         state.update(overrides)
         self.state.write_text(json.dumps(state))
 
-    def launch(self, sid, extra=(), path=None, label="A title; $(bad)", argv=None):
+    def launch(self, sid, extra=(), path=None, label="A title; $(bad)", argv=None, cwd=None):
         path = path or str(self.codex_home / "sessions" / f"{sid}.jsonl")
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).touch(exist_ok=True)
         return subprocess.run([sys.executable, str(HELPER), "--session-id", sid,
-                               "--session-path", path, "--window-name", label,
+                               "--session-path", path, "--window-name", label, "--cwd", cwd or str(self.cwd),
                                "--", *(argv or ["omx", "resume", sid])], env=self.env,
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def state_now(self):
         return json.loads(self.state.read_text())
+
+    def test_missing_cwd_argument_rejected_before_tmux(self):
+        sid = "00000000-0000-4000-8000-000000000001"
+        path = self.codex_home / "sessions" / f"{sid}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        result = subprocess.run([sys.executable, str(HELPER), "--session-id", sid,
+                                 "--session-path", str(path), "--window-name", "title",
+                                 "--", "omx", "resume", sid], env=self.env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--cwd", result.stderr)
+        self.assertEqual(self.state_now()["calls"], [])
+
+    def test_invalid_cwd_values_do_not_create_window(self):
+        sid = "00000000-0000-4000-8000-000000000002"
+        regular = self.root / "not-directory"
+        regular.touch()
+        for cwd in (str(self.root / "missing"), str(regular), "relative-cwd"):
+            self.reset_state()
+            result = self.launch(sid, cwd=cwd)
+            self.assertNotEqual(result.returncode, 0, cwd)
+            self.assertFalse(any(c[0] == "new-window" for c in self.state_now()["calls"]), cwd)
+
+    def test_symlink_cwd_is_preserved(self):
+        sid = "00000000-0000-4000-8000-000000000003"
+        link = self.root / "cwd-link"
+        link.symlink_to(self.cwd, target_is_directory=True)
+        result = self.launch(sid, cwd=str(link))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["cwd"], str(link))
+        call = next(c for c in self.state_now()["calls"] if c[0] == "new-window")
+        self.assertEqual(call[call.index("-c") + 1], str(link))
 
     def test_concurrent_same_id_creates_one_window(self):
         sid = "11111111-1111-4111-8111-111111111111"
@@ -281,7 +316,7 @@ class LockedLauncherTests(unittest.TestCase):
         pending = next(w for w in first["windows"] if w.get("window_id") == "@1")
         self.assertTrue(pending["name"].startswith("scout-pending-"))
         self.assertEqual(pending.get("id", ""), "")
-        self.assertFalse(pending["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()))
+        self.assertFalse(pending["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()[:16]))
         self.assertEqual(first["windows"][0], unrelated)
         self.assertFalse(any(c[0] in ("set-buffer", "show-buffer", "send-keys", "paste-buffer")
                              for c in first["calls"]))
@@ -299,7 +334,7 @@ class LockedLauncherTests(unittest.TestCase):
         self.assertEqual([c[-1] for c in handoff if c[0] == "send-keys"], ["C-u", "Enter"])
         self.assertEqual(sum(c[0] == "paste-buffer" for c in handoff), 1)
         final = next(w for w in second["windows"] if w.get("id") == sid)
-        self.assertTrue(final["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()))
+        self.assertTrue(final["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()[:16]))
 
         duplicate = self.launch(sid)
         self.assertEqual(duplicate.returncode, 3)
@@ -332,7 +367,7 @@ class LockedLauncherTests(unittest.TestCase):
         state = self.state_now()
         helper = next(w for w in state["windows"] if w.get("window_id") == "@1")
         decoy = next(w for w in state["windows"] if w.get("window_id") == "@90")
-        self.assertTrue(helper["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()))
+        self.assertTrue(helper["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()[:16]))
         self.assertEqual(helper.get("id"), sid)
         self.assertTrue(decoy["name"].startswith("scout-pending-"))
         self.assertEqual(decoy["id"], "decoy-session")
@@ -424,7 +459,7 @@ class LockedLauncherTests(unittest.TestCase):
         self.reset_state(windows=[{"name": "existing", "id": sid}])
         self.assertEqual(self.launch(sid).returncode, 3)
         safe = re.sub(r"[^A-Za-z0-9_-]", "-", "A title; $(bad)").strip("-")[:35]
-        self.reset_state(windows=[{"name": safe + "-" + digest, "id": ""}])
+        self.reset_state(windows=[{"name": safe + "-" + digest[:16], "id": ""}])
         self.assertEqual(self.launch(sid).returncode, 3)
         self.assertEqual(len(self.state_now()["windows"]), 1)
 
@@ -450,10 +485,11 @@ class LockedLauncherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         result = subprocess.run([sys.executable, str(HELPER), "--session-id", sid,
                                  "--session-path", "relative/rollout-path-id.jsonl",
-                                 "--window-name", "title", "--", "omx", "resume", sid],
+                                 "--window-name", "title", "--cwd", str(self.cwd), "--", "omx", "resume", sid],
                                 env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(result.returncode, 2)
-        self.assertEqual(self.state_now()["windows"], [])
+        self.assertEqual(json.loads(result.stderr)["reason"], "session path must be absolute")
+        self.assertEqual(self.state_now()["calls"], [])
 
     def test_directory_with_session_suffix_fails_closed(self):
         sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -559,7 +595,7 @@ class LockedLauncherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         state = self.state_now()
         self.assertEqual(len(state["windows"]), 1)
-        self.assertTrue(state["windows"][0]["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()))
+        self.assertTrue(state["windows"][0]["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()[:16]))
         self.assertEqual(state["windows"][0].get("id", ""), "")
         self.assertFalse(any(c[0] in ("send-keys", "paste-buffer") for c in state["calls"]))
         self.assertFalse(state.get("entered"))

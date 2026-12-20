@@ -16,14 +16,44 @@ Start the user's request in its own interactive Codex TUI inside a new tmux wind
 
 ## Launch: tmux first, OMX second
 
-1. Create a shell-only pane in the selected directory. In an existing tmux session, use `tmux new-window -t "$TMUX_SESSION" -n "$SLUG" -c "$DIR" /bin/sh`. If no tmux session exists, create one with `tmux new-session -d -s "$TMUX_SESSION" -n "$SLUG" -c "$DIR" /bin/sh`, then attach to it. Do not start `omx` as the `new-window` or `new-session` command.
+1. Create a shell-only pane in the selected directory and capture its exact tmux window ID. If `$TMUX_PANE` is set, derive the session from that pane. If `$TMUX_PANE` is absent while `$TMUX` is set, fail closed because reuse is requested without a reliable active pane. Only when both are absent, define a unique session name before creation. Use this fail-closed pattern with the selected `DIR` and collision-free `SLUG`:
+
+   ```sh
+   if [ -n "${TMUX_PANE:-}" ]; then
+     SESSION_NAME=$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}') || {
+       echo 'Cannot resolve the session from TMUX_PANE.' >&2; exit 1;
+     }
+     [ -n "$SESSION_NAME" ] || { echo 'Resolved session name is empty.' >&2; exit 1; }
+     WINDOW_TARGET=$(tmux new-window -t "$SESSION_NAME:" -n "$SLUG" -c "$DIR" -P -F '#{window_id}' /bin/sh) || {
+       echo 'tmux new-window failed.' >&2; exit 1;
+     }
+   elif [ -n "${TMUX:-}" ]; then
+     echo 'TMUX is set but TMUX_PANE is missing; refusing ambiguous session reuse.' >&2
+     exit 1
+   else
+     SESSION_NAME="omx-${SLUG}-$$"
+     WINDOW_TARGET=$(tmux new-session -d -s "$SESSION_NAME" -n "$SLUG" -c "$DIR" -P -F '#{window_id}' /bin/sh) || {
+       echo 'tmux new-session failed.' >&2; exit 1;
+     }
+   fi
+
+   case "$WINDOW_TARGET" in
+     @*) WINDOW_NUMBER=${WINDOW_TARGET#@} ;;
+     *) echo 'tmux returned an invalid window target.' >&2; exit 1 ;;
+   esac
+   case "$WINDOW_NUMBER" in
+     ''|*[!0-9]*) echo 'tmux returned an invalid window ID.' >&2; exit 1 ;;
+   esac
+   ```
+
+   The command substitution captures each created window ID once. Empty/invalid capture or any creation failure is fatal and must stop before marker operations. On the no-session path, attach to the explicitly named session after capture and validation. Do not start `omx` as the `new-window` or `new-session` command.
 2. Verify the pane is a shell in the exact directory. Record the current session IDs for that directory and the launch start time before starting OMX, so the new session can be distinguished from older candidates.
 3. Load only the OMX command (`omx --direct`, or `OMX_AUTO_UPDATE=0 omx --direct` when the user requested update-check suppression) into a fresh, named tmux buffer. Show and verify the buffer, clear the shell line with `C-u`, then use bracketed paste and submit with `Enter`. Do not use shell `exec`; the shell must remain the pane's parent process.
 4. If buffer creation or verification fails, do not paste or submit. If Codex shows an update question, relay its exact text to the user and wait for their answer; never choose one for them. Do not deliver the task until the update question has been resolved by the user.
 5. Deliver the exact user-provided request bytes, including any final newline, as data rather than shell source. From the controlling shell, encode the request as Base64 ASCII and pass only that encoded data to a short Python stdlib decoder (for example via a quoted data-only input); do not interpolate the request into a shell command. Decode with `base64.b64decode(..., validate=True)`, write the bytes to a temporary file, read them back, and require byte-for-byte equality plus a matching Base64 re-encoding before proceeding. Load that file into a fresh named tmux buffer with `tmux load-buffer -b "$TASK_BUFFER" "$TASK_FILE"`. Verify the named buffer with `tmux show-buffer -b "$TASK_BUFFER"`, save it to a second temporary file with `tmux save-buffer -b "$TASK_BUFFER" "$CHECK_FILE"`, and require `cmp -s "$TASK_FILE" "$CHECK_FILE"`. If any verification fails, do not paste or submit.
-6. Only after the byte checks pass, clear the target TUI composer with `tmux send-keys -t "$WINDOW" C-u`, bracketed-paste the named buffer with `tmux paste-buffer -t "$WINDOW" -b "$TASK_BUFFER" -p -d`, and submit with `tmux send-keys -t "$WINDOW" Enter`. Do not type shell commands in the foreground OMX pane. Capture the full post-submit pane scrollback (for example, `tmux capture-pane -p -S - -t "$WINDOW"`) and verify that the exact task appears in the submitted conversation outside the composer and that the composer is clear or assistant activity is visible. Composer-only text, an update prompt, byte mismatch, or ambiguous/partial evidence is not success: do not claim acceptance; relay any update question verbatim and wait, never answer it.
+6. Only after the byte checks pass, clear the target TUI composer with `tmux send-keys -t "$WINDOW_TARGET" C-u`, bracketed-paste the named buffer with `tmux paste-buffer -t "$WINDOW_TARGET" -b "$TASK_BUFFER" -p -d`, and submit with `tmux send-keys -t "$WINDOW_TARGET" Enter`. Do not type shell commands in the foreground OMX pane. Capture the full post-submit pane scrollback (for example, `tmux capture-pane -p -S - -t "$WINDOW_TARGET"`) and verify that the exact task appears in the submitted conversation outside the composer and that the composer is clear or assistant activity is visible. Composer-only text, an update prompt, byte mismatch, or ambiguous/partial evidence is not success: do not claim acceptance; relay any update question verbatim and wait, never answer it.
 7. Once the post-submit evidence proves the exact task was accepted, confirm the TUI is working. Then list recent sessions with Codex Session Scout and compare them to the pre-launch snapshot. Capture the one new root session whose recorded `cwd` and start time match this launch. If zero or multiple candidates match, report the candidates and mark the session ID unresolved; never guess from a window name or prompt text.
-8. Store the confirmed ID on the tmux window with `tmux set-option -w -t "$WINDOW" @codex_session_id "$SESSION_ID"`, then verify it with `tmux show-options -w -t "$WINDOW" @codex_session_id`. Report the full ID, slug window name, and `omx resume $SESSION_ID` command.
+8. Store the confirmed ID on the exact captured window target with `tmux set-option -w -t "$WINDOW_TARGET" @codex_session_id "$SESSION_ID"`, then verify it with `tmux show-options -w -t "$WINDOW_TARGET" @codex_session_id`. Use the same `WINDOW_TARGET` value captured from tmux's creation output for both operations; never recompute it or substitute the current window. If session lookup, creation, or capture failed, do not attempt either marker operation. Report the full ID, slug window name, and `omx resume $SESSION_ID` command.
 
 The pane is an interactive shell with OMX running in the foreground. When the Codex TUI exits, control returns to that shell and the tmux window remains available for `tmux attach`/`tmux select-window` and later resume.
 
