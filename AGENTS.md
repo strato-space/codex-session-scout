@@ -8,9 +8,16 @@ Example for `scout-13`:
 
 ```sh
 tmux new-window -t omx-review -n autopilot-scout-13 \
-  -c "$HOME/tools/codex-session-scout" \
-  "omx --xhigh --madmax --worktree=feat/scout-13 '\$oh-my-codex:autopilot scout-13. After the full chain completes, commit and push the feature branch, create a PR targeting main, merge it only after required checks and reviews pass, and verify the merge. Never bypass branch protection; if a required human approval blocks merging, report the blocker instead of claiming completion.'"
+  -c "$HOME/tools/codex-session-scout" /bin/sh
+
+tmux set-buffer -b autopilot-scout-13 -- 'omx --xhigh --madmax --worktree=feat/scout-13 "$oh-my-codex:autopilot scout-13. After the full chain completes, commit and push the feature branch, create a PR targeting main, merge it only after required checks and reviews pass, and verify the merge. Never bypass branch protection; if a required human approval blocks merging, report the blocker instead of claiming completion."'
+tmux show-buffer -b autopilot-scout-13
+tmux send-keys -t omx-review:autopilot-scout-13 C-u
+tmux paste-buffer -t omx-review:autopilot-scout-13 -b autopilot-scout-13 -p -d
+tmux send-keys -t omx-review:autopilot-scout-13 Enter
 ```
+
+Keep the shell as the pane's parent and start OMX from that shell rather than as the tmux pane command. This leaves the tmux window available after OMX exits. After the TUI accepts the task, capture its exact session ID from Codex Session Scout, match it to the launch time and `cwd`, and set the window's `@codex_session_id` option. Use a short lowercase kebab-case window slug; resolve collisions with a small numeric suffix instead of a hash.
 
 For another issue, consistently replace the window suffix, `feat/<issue-id>` worktree, and Autopilot issue ID. The `--madmax` flag bypasses Codex approvals and sandbox; use it only when that elevated execution mode is explicitly intended. It does not authorize bypassing repository branch protections or required human reviews.
 
