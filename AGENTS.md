@@ -10,7 +10,7 @@ Example for `scout-13`:
 tmux new-window -t omx-review -n autopilot-scout-13 \
   -c "$HOME/tools/codex-session-scout" /bin/sh
 
-tmux set-buffer -b autopilot-scout-13 -- 'omx --xhigh --madmax --worktree=feat/scout-13 "$oh-my-codex:autopilot scout-13. After the full chain completes, commit and push the feature branch, create a PR targeting main, merge it only after required checks and reviews pass, and verify the merge. Never bypass branch protection; if a required human approval blocks merging, report the blocker instead of claiming completion."'
+tmux set-buffer -b autopilot-scout-13 -- 'omx --xhigh --madmax --worktree=feat/scout-13 "\$oh-my-codex:autopilot scout-13. After the full chain completes, commit and push the feature branch, create a PR targeting main, merge it only after required checks and reviews pass, and verify the merge. Never bypass branch protection; if a required human approval blocks merging, report the blocker instead of claiming completion."'
 tmux show-buffer -b autopilot-scout-13
 tmux send-keys -t omx-review:autopilot-scout-13 C-u
 tmux paste-buffer -t omx-review:autopilot-scout-13 -b autopilot-scout-13 -p -d
