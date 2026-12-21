@@ -616,6 +616,10 @@ After installing `recover-sessions-after-restart`, Codex can identify eligible s
 - [`skills/codex-session-scout/SKILL.md`](./skills/codex-session-scout/SKILL.md): reusable skill definition
 - [`skills/close-session/SKILL.md`](./skills/close-session/SKILL.md): durable session close-out workflow
 - [`skills/close-session/REVIEW.md`](./skills/close-session/REVIEW.md): audit and repair rationale for the skill
+- [`skills/resume-stalled-sessions/SKILL.md`](./skills/resume-stalled-sessions/SKILL.md): inspect evidence and safely recover a stalled turn
+- [`skills/recover-sessions-after-restart/SKILL.md`](./skills/recover-sessions-after-restart/SKILL.md): find and safely relaunch eligible sessions after restart
+- [`skills/new-omx-lane/SKILL.md`](./skills/new-omx-lane/SKILL.md): start an interactive OMX task in a dedicated tmux window
+- [`skills/new-omx-lane-exec/SKILL.md`](./skills/new-omx-lane-exec/SKILL.md): run non-interactive OMX tasks in a dedicated tmux window
 
 ## Development
 
