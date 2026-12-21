@@ -82,7 +82,7 @@ The pinned operational table is `Live, Age, Status, Agent, Session, CWD, Title`;
 
 For a session-file record, `Status` is inferred from effective activity time and the last nonempty line: a timestamp within the running window with no readable `task_complete` event is `running`; a last nonempty line that parses as `task_complete` is `completed`; and activity outside the window without that event is `stale`. Effective activity time is file modification time, except zero-byte session files use `session_index.jsonl`'s `updated_at` when available. A recent zero-byte or unreadable file can therefore be labeled `running`. Every index-fallback record is labeled `stale`, even if the underlying session file exists but its record was filtered out. These labels do not directly inspect process state; `stale` does not prove a thread was stopped or cancelled.
 
-Known filter limitation: filters run before session IDs are marked as seen. `--status stale` can therefore show a file-backed session whose actual session-file record was `running` or `completed`, while `--status running` may omit such records. `--active-within` prefilters by file modification time before applying the zero-byte index timestamp fallback, so a zero-byte session with recent index activity may reappear as `stale`. For a status check, start with an unfiltered list and inspect the session with `fetch` if the result matters.
+Known filter limitation: filters run before session IDs are marked as seen. `--status stale` can therefore show a file-backed session whose actual session-file record was `running` or `completed`, while `--status running` may omit such records. `--active-within` prefilters by file modification time before applying the zero-byte index timestamp fallback, so a zero-byte session with recent index activity may reappear as `stale`. For a status check, start with the default seven-day list and inspect the session with `fetch` if the result matters; use `--all-history` only when older sessions are explicitly relevant.
 
 Filter by a title fragment or id:
 
@@ -239,7 +239,7 @@ uncertainty instead of guessing a failing event or command.
 
 ## Workflow
 
-1. Start with `list --view ops --active-within 24h` when the user wants a live operational view.
+1. Start with `list --view ops`, which defaults to the last seven days; use `--active-within DURATION` for a narrower or broader explicit window and `--all-history` only when older sessions are needed.
 2. Add `--query` or `--regex` for title/id lookups, and `--cwd` / `--cwd-regex` / `--repo` for workdir-aware filtering when the list is noisy.
 3. Add `--fulltext` or `--fulltext-regex` when you need to search session content, not just title/id metadata.
 4. Use `transcript <session-id> --format compact` to review the user's requests and the final replies recorded for them. Use `fetch <session-id>` to inspect raw events and tool results when the user asks what actions the session attempted or performed.

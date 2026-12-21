@@ -211,6 +211,43 @@ class FullTextSearchTests(unittest.TestCase):
         self.assertEqual(deleted.returncode, 0, deleted.stderr)
         self.assertEqual(json.loads(deleted.stdout), [])
 
+    def test_list_defaults_to_seven_days_with_explicit_override_and_all_history(self):
+        recent_id = "66666666-6666-4666-8666-666666666666"
+        older_id = "77777777-7777-4777-8777-777777777777"
+        archived_id = "88888888-8888-4888-8888-888888888888"
+        self.write_session(self.live, recent_id, "activity window marker")
+        older = self.write_session(self.live, older_id, "activity window marker")
+        archived = self.write_session(self.archived, archived_id, "activity window marker")
+        old_stamp = time.time() - (8 * 24 * 60 * 60)
+        archived_stamp = time.time() - (9 * 24 * 60 * 60)
+        os.utime(older, (old_stamp, old_stamp))
+        os.utime(archived, (archived_stamp, archived_stamp))
+
+        default = self.run_list("--source", "all")
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertEqual({row["id"] for row in json.loads(default.stdout)}, {recent_id})
+
+        fulltext_default = self.run_list(
+            "--source", "all", "--fulltext", "activity window marker",
+        )
+        self.assertEqual(fulltext_default.returncode, 0, fulltext_default.stderr)
+        self.assertEqual({row["id"] for row in json.loads(fulltext_default.stdout)}, {recent_id})
+
+        explicit_window = self.run_list("--source", "all", "--active-within", "30d")
+        self.assertEqual(explicit_window.returncode, 0, explicit_window.stderr)
+        self.assertEqual({row["id"] for row in json.loads(explicit_window.stdout)},
+                         {recent_id, older_id, archived_id})
+
+        all_history = self.run_list("--source", "all", "--all-history")
+        self.assertEqual(all_history.returncode, 0, all_history.stderr)
+        self.assertEqual({row["id"] for row in json.loads(all_history.stdout)},
+                         {recent_id, older_id, archived_id})
+
+        conflicting_options = self.run_list(
+            "--active-within", "30d", "--all-history",
+        )
+        self.assertEqual(conflicting_options.returncode, 2)
+
     def test_all_source_fulltext_emits_newest_first_as_matches_are_found(self):
         older_id = "12121212-1212-4212-8212-121212121212"
         newer_id = "13131313-1313-4313-8313-131313131313"
