@@ -122,10 +122,17 @@ tracker and relevant files):
 - **Pending**: work discussed or started but not done, that was not resolved later in the conversation.
 - **Decisions**: decisions taken here that a future agent must not reopen.
 
-Anything you asked the user to do (run a script or command, apply a migration, change a setting, load a credential,
-answer a question) that the conversation does not show as done goes under Unblock. If its effect is cheap to check
-(the migration exists, the variable is set by name, the file changed), check it and drop it if done; never read secret
-values to check.
+Anything you asked the user to do (run a script or command, apply a migration,
+change a setting, load a credential, answer a question) that the conversation
+does not show as done goes under Unblock only when it genuinely requires the
+user: credentials, external approvals, account actions, a product decision only
+the user can make, or a security gate the agent cannot pass. A scriptable step
+the next session can run is not an Unblock item — put the exact command in Next
+session and leave it to the next agent. Do not hand routine work back as steps
+the user must perform; ask only for what the next agent cannot pass. If an
+item's effect is cheap to check (the migration exists, the variable is set by
+name, the file changed), check it and drop it if done; never read secret values
+to check.
 
 Anything waiting on a third party (a reply, an approval, a support ticket) goes to the chosen task store with who, what was
 asked, when, and what to do once it arrives. If it has a deadline, it also goes under Unblock.
@@ -161,7 +168,11 @@ so in the close-out and recommend keeping the session instead of archiving.
 
 ## 2. Persist a handoff in every case
 
-Always create or update a durable handoff, even if nothing the session touched lives in a repo. Resolve symlinks before deciding: a file under a
+Always create or update a durable handoff, even if nothing the session touched
+lives in a repo. A handoff is not a substitute for Phase 1: if this session has
+attributable uncommitted or unpushed changes, commit and push them first (or
+report the exact reason they were left); a ticket comment does not preserve the
+work. Resolve symlinks before deciding: a file under a
 config folder (`~/.claude/scripts`, `~/.codex`) may link into a repo. Resolve it and find the owning Git root before
 choosing where project work belongs. If the installed skill is a standalone file outside Git, do not treat the
 skill installation directory as the project repo or write project handoff data there.
@@ -201,8 +212,11 @@ and fallback path; do not claim the ticket was created. Never initialize a track
 
 ### 2b. Handoff content
 
-- Durable decisions go where the repo keeps them (`AGENTS.md`, decision log, backlog notes). Ask only if it would
-  change repo rules.
+- When the user says they will start a new session, include the exact resume
+  command or first action, whether the tree is clean or which paths are
+  uncommitted, and the current blocker or next step. Without this the next
+  session has to reconstruct state from scratch.
+- Durable decisions go where the repo keeps them (`AGENTS.md`, decision log, backlog notes). Ask only if it would change repo rules.
 - When using `STATUS.md`, update it while preserving still-valid information from earlier sessions and removing
   items verified done. In a status-only project, add a Pending section with actionable items. Default layout:
 
