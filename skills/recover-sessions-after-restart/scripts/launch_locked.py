@@ -254,19 +254,26 @@ def claim(session_id: str, session_path: str, session_cwd: str,
     fd = _locked(session_id, root)
     try:
         _ensure_orca()
-        digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
-        suffix = "-" + digest[:16]
         safe_base = "".join(c if c.isalnum() or c in "-_" else "-" for c in window_base).strip("-")
         safe_base = (safe_base or "recovery")[:35]
-        window_name = safe_base + suffix
         windows = _tmux("list-windows", "-t", "=Orca", "-F", "#{window_name}\t#{@codex_session_id}")
+        occupied = set()
         for line in windows.splitlines():
             parts = line.split("\t", 1)
-            if parts[0].endswith(suffix) or (len(parts) == 2 and parts[1] == session_id):
+            occupied.add(parts[0])
+            if len(parts) == 2 and parts[1] == session_id:
                 return {"status": "duplicate", "session_id": session_id, "window": parts[0]}
 
-        # Keep a failed preflight out of the marker/hash namespace so a retry
-        # can claim the same session without deleting a window.
+        # Keep the requested readable slug when available; add the smallest
+        # numeric suffix only when another window already owns that name.
+        window_name = safe_base
+        number = 2
+        while window_name in occupied:
+            window_name = f"{safe_base}-{number}"
+            number += 1
+
+        # Keep a failed preflight in a temporary namespace so a retry can
+        # claim the same session without deleting a window.
         pending_name = "scout-pending-" + uuid.uuid4().hex
         window_id = _tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", "=Orca",
                           "-c", launch_cwd, "-n", pending_name, "/bin/sh")
@@ -309,7 +316,7 @@ def main(argv=None) -> int:
     parser.add_argument("--session-id", required=True)
     parser.add_argument("--session-path", required=True)
     parser.add_argument("--cwd", required=True, help="exact recorded session working directory")
-    parser.add_argument("--window-name", required=True, help="readable title; sanitized and hash-suffixed")
+    parser.add_argument("--window-name", required=True, help="readable title; sanitized and numbered only on conflict")
     parser.add_argument("command", nargs=argparse.REMAINDER,
                         help="fixed runtime argv after --, with exact session ID as final positional argument")
     args = parser.parse_args(argv)
