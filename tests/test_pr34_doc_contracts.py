@@ -20,6 +20,8 @@ class PR34DocumentationContractTests(unittest.TestCase):
         self.assertIn("use `Unblock` only when progress genuinely requires user-only input or action", self.close_text)
         self.assertIn("failed Phase 2 pushes or CI checks accurately", self.close_text)
         self.assertNotIn("Classify failed Phase 2 pushes or CI checks as `Unblock`", self.close_text)
+        self.assertIn("A deadline that requires a user-only action or decision also goes under", self.close_text)
+        self.assertIn("a deadline that only requires the next agent to follow up stays in the task store", self.close_text)
 
     def test_ambiguous_attribution_does_not_imply_unfinished_turn(self):
         self.assertIn("determine completion and attribution", self.scout_text)

@@ -137,7 +137,8 @@ name, the file changed), check it and drop it if done; never read secret values
 to check.
 
 Anything waiting on a third party (a reply, an approval, a support ticket) goes to the chosen task store with who, what was
-asked, when, and what to do once it arrives. If it has a deadline, it also goes under Unblock.
+asked, when, and what to do once it arrives. A deadline that requires a user-only action or decision also goes under
+Unblock; a deadline that only requires the next agent to follow up stays in the task store and Pending/Next session.
 
 Files this session produced outside any repo that the user needs (scratchpad, `/tmp`, downloads, generated reports)
 disappear or get lost: move them into the repo, or name their full path in the close-out.
