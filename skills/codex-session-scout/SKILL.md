@@ -249,17 +249,20 @@ uncertainty instead of guessing a failing event or command.
 
 ## Resuming an interrupted thread
 
-When the user asks to continue a thread, first establish whether the last turn
-finished: `transcript <id> --format compact` shows `no_final`, `interrupted`,
-`ambiguous_shared_turn`, or a missing final. Then inspect the raw log's last
-terminal event for a structured failure, including nested `payload.error` on
-`task_complete` when present; compact transcript output may not show it. This
-can distinguish a completed answer from an interrupted run caused by a network,
-usage, or limit error. If the last turn has no final answer, treat the thread as
-unfinished and resume from the last durable state (files, commits, running
-processes, checkpoints) instead of assuming the previous reply was the answer.
-Do not redo completed work: re-read the last user request and the recorded
-actions, then continue.
+When the user asks to continue a thread, determine completion and attribution
+separately. `transcript <id> --format compact` may report `no_final`,
+`interrupted`, or a missing final as evidence that completion is unfinished or
+unproven; `ambiguous_shared_turn` describes attribution and can accompany a
+renderable candidate final, so ambiguity alone does not mean the last turn
+failed or justify rerunning it. Inspect the raw log's last terminal event for a
+structured failure, including nested `payload.error` on `task_complete` when
+present; compact transcript output may not show it. This can distinguish a
+completed answer from an interrupted run caused by a network, usage, or limit
+error. If the last turn has no final answer, treat the thread as unfinished and
+resume from the last durable state (files, commits, running processes,
+checkpoints) instead of assuming the previous reply was the answer. Do not redo
+completed work: re-read the last user request and the recorded actions, then
+continue.
 
 ## Notes
 
@@ -274,7 +277,7 @@ actions, then continue.
 An installed skill is only as current as the copy or symlink Hermes points at, and a plain copy never receives the upstream repo's commits.
 
 - Resolve the path before trusting it: `ls -ld "<skill-dir>"` shows whether the entry is a symlink (leading `l` in the mode column), and `python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "<skill-dir>"` prints the real target on macOS and Linux.
-- When it is a symlink into a git clone, inspect local edits with `git -C "<repo>" status --short -- "<skill-dir-relative-to-repo>"`. Then fetch and compare commits with the configured upstream, for example `git -C "<repo>" fetch` followed by `git -C "<repo>" rev-list --left-right --count origin/<branch>...HEAD`. `0 0` means the commits match; the left number is commits origin has that the clone lacks. `rev-list` does not report uncommitted edits.
+- When it is a symlink into a git clone, inspect local edits with `git -C "<repo>" status --short -- "<skill-dir-relative-to-repo>"`. If project/network policy permits, fetch and compare commits with the configured upstream, for example `git -C "<repo>" fetch` followed by `git -C "<repo>" rev-list --left-right --count origin/<branch>...HEAD`. `fetch` uses the network and writes fetched objects and remote-tracking ref updates into the local clone; do not run it where those effects are disallowed. `0 0` means the commits match; the left number is commits origin has that the clone lacks. `rev-list` does not report uncommitted edits.
 - When it is a plain copy, diff it against the source: `diff -rq "<copy>" "<source-dir>"`. Differences inside generated caches (`__pycache__`) are noise; anything else means the copy is stale or locally patched.
 - Resolve every path quoted by docs or examples with `python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "<path>"` before running it: a documented path can point at a static snapshot that never updates while the live skill elsewhere stays current.
 

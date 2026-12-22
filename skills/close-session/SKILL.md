@@ -74,8 +74,10 @@ or other introspection to establish ownership.
    also applies when only an existing unpushed commit is present. A known no-work/no-Git no-op makes no fake commit.
    Check applicable CI/results after push. Push only under configured policy and timing/workflow gates; never push
    production or bypass required checks, branch protection, reviews, or human approval. Record actual push and CI
-   results. A blocked/deferred/unauthorized push or CI gate after a safe commit is non-blocking: record exact commit
-   ID/reason as `Unblock`, do not claim delivery, and continue across known repos.
+   results. A blocked/deferred/unauthorized push or CI gate after a safe commit is non-blocking: record the exact
+   commit ID and reason, and do not claim delivery. Put recoverable failures or scriptable retries in Pending/Next
+   session; use `Unblock` only when progress genuinely requires user-only input or action (such as credentials,
+   external approval, or a decision only the user can make). Continue across known repos when safe.
 4. If any required Phase 1 commit cannot be created—including a `git commit` operation failure before any new
    Phase 1 commit exists—stop before Phase 2, report every known repository's exact outcome, and do not roll back
    safe commits already created. This does not apply to a known-scope no-op (no applicable work or no Git), which
@@ -315,9 +317,10 @@ staging, shared-file isolation, index-preservation, and temporary-index safeguar
 repo's changes uncommitted and report path/reason; do not mix them into another repo's commit. A repo with no Phase 2
 outputs or no Git repository is a no-op; do not fabricate a commit. Track each repo path and commit ID. After creating
 each Phase 2 commit, explicitly attempt its policy-permitted push, then check applicable CI/results. Record actual
-push/CI outcomes for the final summary. Classify failed Phase 2 pushes or CI checks as `Unblock`; if learned only
-after the final Phase 2 commit, report them accurately in the final summary, not by amending or creating a third
-commit. Push only under configured policy and timing/workflow gates; never push production or bypass required checks,
+push/CI outcomes for the final summary. Record failed Phase 2 pushes or CI checks accurately: put recoverable failures
+or scriptable retries in Pending/Next session, and use `Unblock` only when a user-only action or approval is required.
+If learned only after the final Phase 2 commit, report them accurately in the final summary, not by amending or
+creating a third commit. Push only under configured policy and timing/workflow gates; never push production or bypass required checks,
 branch protection, reviews, or human approval. Report the final summary only after both phases' commit/push/CI
 outcomes are known, with each commit ID and actual result or exact blocker. If a Phase 2 push also delivers the Phase 1
 commit, report that eventual remote state and resolve the stale Phase 1 `Unblock` in the final summary; that handoff
