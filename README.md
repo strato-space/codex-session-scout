@@ -6,10 +6,6 @@ It is built for the moments when the normal picker is too slow or too visual: fi
 
 ## What It Does
 
-- Lists local Codex sessions from `~/.codex/sessions`
-- Optionally includes archived sessions from `~/.codex/archived_sessions`
-- Reads renamed thread names from `session_index.jsonl`
-- Sorts active sessions to the top using recent file activity
 - Shows compact operational views with `live age`, `age`, derived `status`, `agent_type`, and session `cwd` / repo context
 - Filters by substring or grep-style regex against thread name, preview, or session id, with dedicated cwd/repo filters for workdir-aware lookup
 - Supports full-text and regex search inside the full JSONL session stream
@@ -641,6 +637,10 @@ After installing `recover-sessions-after-restart`, Codex can identify eligible s
 - [`skills/codex-session-scout/SKILL.md`](./skills/codex-session-scout/SKILL.md): reusable skill definition
 - [`skills/close-session/SKILL.md`](./skills/close-session/SKILL.md): durable session close-out workflow
 - [`skills/close-session/REVIEW.md`](./skills/close-session/REVIEW.md): audit and repair rationale for the skill
+- [`skills/resume-stalled-sessions/SKILL.md`](./skills/resume-stalled-sessions/SKILL.md): inspect evidence and safely recover a stalled turn
+- [`skills/recover-sessions-after-restart/SKILL.md`](./skills/recover-sessions-after-restart/SKILL.md): find and safely relaunch eligible sessions after restart
+- [`skills/new-omx-lane/SKILL.md`](./skills/new-omx-lane/SKILL.md): start an interactive OMX task in a dedicated tmux window
+- [`skills/new-omx-lane-exec/SKILL.md`](./skills/new-omx-lane-exec/SKILL.md): run non-interactive OMX tasks in a dedicated tmux window
 
 ## Development
 
