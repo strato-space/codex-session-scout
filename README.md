@@ -555,12 +555,14 @@ JSON output includes `status_basis` for every session to retain that distinction
 
 ## Skills
 
-This repository includes four installable Codex skills:
+This repository includes six installable Codex skills:
 
 - `skills/codex-session-scout` — inspect local Codex sessions and transcripts.
 - `skills/close-session` — produce a durable session handoff and close-out.
 - `skills/resume-stalled-sessions` — inspect evidence and safely recover a stalled turn.
 - `skills/recover-sessions-after-restart` — find and safely relaunch eligible sessions after restart.
+- `skills/new-omx-lane` — start an interactive OMX task in a dedicated tmux window.
+- `skills/new-omx-lane-exec` — run non-interactive OMX tasks in a dedicated tmux window.
 
 Codex and dcodex both include `~/.agents/skills` as a shared skill root. Link the skills there once; per-`CODEX_HOME` copies are unnecessary.
 
@@ -571,6 +573,8 @@ ln -sfn "$PWD/skills/codex-session-scout" "$skills_dir/codex-session-scout"
 ln -sfn "$PWD/skills/close-session" "$skills_dir/close-session"
 ln -sfn "$PWD/skills/resume-stalled-sessions" "$skills_dir/resume-stalled-sessions"
 ln -sfn "$PWD/skills/recover-sessions-after-restart" "$skills_dir/recover-sessions-after-restart"
+ln -sfn "$PWD/skills/new-omx-lane" "$skills_dir/new-omx-lane"
+ln -sfn "$PWD/skills/new-omx-lane-exec" "$skills_dir/new-omx-lane-exec"
 ```
 
 Hermes does not read `~/.agents/skills`, so link the skills into its own tree when using them there:
@@ -582,6 +586,8 @@ ln -sfn "$PWD/skills/codex-session-scout" "$hermes_dir/codex-session-scout"
 ln -sfn "$PWD/skills/close-session" "$hermes_dir/close-session"
 ln -sfn "$PWD/skills/resume-stalled-sessions" "$hermes_dir/resume-stalled-sessions"
 ln -sfn "$PWD/skills/recover-sessions-after-restart" "$hermes_dir/recover-sessions-after-restart"
+ln -sfn "$PWD/skills/new-omx-lane" "$hermes_dir/new-omx-lane"
+ln -sfn "$PWD/skills/new-omx-lane-exec" "$hermes_dir/new-omx-lane-exec"
 ```
 
 After installing `codex-session-scout`, Codex can use the tool to:
@@ -610,6 +616,10 @@ After installing `recover-sessions-after-restart`, Codex can identify eligible s
 - [`skills/codex-session-scout/SKILL.md`](./skills/codex-session-scout/SKILL.md): reusable skill definition
 - [`skills/close-session/SKILL.md`](./skills/close-session/SKILL.md): durable session close-out workflow
 - [`skills/close-session/REVIEW.md`](./skills/close-session/REVIEW.md): audit and repair rationale for the skill
+- [`skills/resume-stalled-sessions/SKILL.md`](./skills/resume-stalled-sessions/SKILL.md): inspect evidence and safely recover a stalled turn
+- [`skills/recover-sessions-after-restart/SKILL.md`](./skills/recover-sessions-after-restart/SKILL.md): find and safely relaunch eligible sessions after restart
+- [`skills/new-omx-lane/SKILL.md`](./skills/new-omx-lane/SKILL.md): start an interactive OMX task in a dedicated tmux window
+- [`skills/new-omx-lane-exec/SKILL.md`](./skills/new-omx-lane-exec/SKILL.md): run non-interactive OMX tasks in a dedicated tmux window
 
 ## Development
 
