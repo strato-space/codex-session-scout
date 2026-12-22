@@ -189,9 +189,10 @@ for the sanitized benchmark and limitations.
 
 For `--source all`, full-text candidates are checked newest-first by session
 file modification time, with path as a deterministic tie-breaker, and matches
-are emitted as they are found. `list` limits candidates to the last seven days
-by default; use `--all-history` to explicitly include older candidates from the
-selected sources. These searches time out after 180 seconds by default; use
+are emitted as they are found. Full-text results are unbounded by default;
+specify `--active-within DURATION` to limit them by effective activity time.
+Source selection is independent: `--source all` includes archived sessions.
+These searches time out after 180 seconds by default; use
 `--fulltext-timeout SECONDS` to override. If a broad search times out, narrow it
 with `--cwd`, `--active-within`, `--source live`, or a more distinctive phrase.
 Use JSON format when consuming a partial result stream.
