@@ -242,10 +242,27 @@ uncertainty instead of guessing a failing event or command.
 1. Start with `list --view ops`, which defaults to the last seven days; use `--active-within DURATION` for a narrower or broader explicit window and `--all-history` only when older sessions are needed.
 2. Add `--query` or `--regex` for title/id lookups, and `--cwd` / `--cwd-regex` / `--repo` for workdir-aware filtering when the list is noisy.
 3. Add `--fulltext` or `--fulltext-regex` when you need to search session content, not just title/id metadata.
-4. Use `transcript <session-id> --format compact` to review the user's requests and the final replies recorded for them. Use `fetch <session-id>` to inspect raw events and tool results when the user asks what actions the session attempted or performed.
+4. Use `transcript <session-id> --format compact` to review the user's requests and the final replies recorded for them. Use `fetch <session-id>` to inspect raw events and tool results when the user asks what actions the session attempted or performed. On a long thread `fetch` can dump the entire JSONL — hundreds of thousands of characters, including system/developer scaffolding — and lose the useful part in truncation; prefer `transcript --format compact` for the authored exchange, and read the tail of the session JSONL (its path is in the thread metadata) for the last events or failure.
 5. Use `overview <session-id>` for the initial request/task, completed final answer, and descendant subagent statuses in one report.
 6. Use `diagnose <session-id>` for hook failures; capture a tmux pane only with an explicit pane id.
 7. For a status question, summarize relevant recent events. When the user asks to review requests and replies, return the compact transcript with its complete extracted text; do not shorten or truncate it to save space. A recorded final reply alone does not prove that the request was fulfilled or an action executed.
+
+## Resuming an interrupted thread
+
+When the user asks to continue a thread, determine completion and attribution
+separately. `transcript <id> --format compact` may report `no_final`,
+`interrupted`, or a missing final as evidence that completion is unfinished or
+unproven; `ambiguous_shared_turn` describes attribution and can accompany a
+renderable candidate final, so ambiguity alone does not mean the last turn
+failed or justify rerunning it. Inspect the raw log's last terminal event for a
+structured failure, including nested `payload.error` on `task_complete` when
+present; compact transcript output may not show it. This can distinguish a
+completed answer from an interrupted run caused by a network, usage, or limit
+error. If the last turn has no final answer, treat the thread as unfinished and
+resume from the last durable state (files, commits, running processes,
+checkpoints) instead of assuming the previous reply was the answer. Do not redo
+completed work: re-read the last user request and the recorded actions, then
+continue.
 
 ## Notes
 
@@ -254,6 +271,15 @@ uncertainty instead of guessing a failing event or command.
 - The tool reads renamed thread names from `session_index.jsonl` when available.
 - `path` remains the session log file path; `cwd` and `repo` are first-class metadata surfaces when they exist in session logs.
 - The default data sources resolve from `CODEX_HOME` or `~/.codex`; app logs use `logs_2.sqlite` under the same root.
+
+## Provenance and version check
+
+An installed skill is only as current as the copy or symlink Hermes points at, and a plain copy never receives the upstream repo's commits.
+
+- Resolve the path before trusting it: `ls -ld "<skill-dir>"` shows whether the entry is a symlink (leading `l` in the mode column), and `python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "<skill-dir>"` prints the real target on macOS and Linux.
+- When it is a symlink into a git clone, inspect local edits with `git -C "<repo>" status --short -- "<skill-dir-relative-to-repo>"`. If project/network policy permits, fetch and compare commits with the configured upstream, for example `git -C "<repo>" fetch` followed by `git -C "<repo>" rev-list --left-right --count origin/<branch>...HEAD`. `fetch` uses the network and writes fetched objects and remote-tracking ref updates into the local clone; do not run it where those effects are disallowed. `0 0` means the commits match; the left number is commits origin has that the clone lacks. `rev-list` does not report uncommitted edits.
+- When it is a plain copy, diff it against the source: `diff -rq "<copy>" "<source-dir>"`. Differences inside generated caches (`__pycache__`) are noise; anything else means the copy is stale or locally patched.
+- Resolve every path quoted by docs or examples with `python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "<path>"` before running it: a documented path can point at a static snapshot that never updates while the live skill elsewhere stays current.
 
 ## Inspect user requests and recorded final replies
 

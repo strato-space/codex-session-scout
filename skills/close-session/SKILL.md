@@ -74,8 +74,10 @@ or other introspection to establish ownership.
    also applies when only an existing unpushed commit is present. A known no-work/no-Git no-op makes no fake commit.
    Check applicable CI/results after push. Push only under configured policy and timing/workflow gates; never push
    production or bypass required checks, branch protection, reviews, or human approval. Record actual push and CI
-   results. A blocked/deferred/unauthorized push or CI gate after a safe commit is non-blocking: record exact commit
-   ID/reason as `Unblock`, do not claim delivery, and continue across known repos.
+   results. A blocked/deferred/unauthorized push or CI gate after a safe commit is non-blocking: record the exact
+   commit ID and reason, and do not claim delivery. Put recoverable failures or scriptable retries in Pending/Next
+   session; use `Unblock` only when progress genuinely requires user-only input or action (such as credentials,
+   external approval, or a decision only the user can make). Continue across known repos when safe.
 4. If any required Phase 1 commit cannot be created—including a `git commit` operation failure before any new
    Phase 1 commit exists—stop before Phase 2, report every known repository's exact outcome, and do not roll back
    safe commits already created. This does not apply to a known-scope no-op (no applicable work or no Git), which
@@ -122,13 +124,21 @@ tracker and relevant files):
 - **Pending**: work discussed or started but not done, that was not resolved later in the conversation.
 - **Decisions**: decisions taken here that a future agent must not reopen.
 
-Anything you asked the user to do (run a script or command, apply a migration, change a setting, load a credential,
-answer a question) that the conversation does not show as done goes under Unblock. If its effect is cheap to check
-(the migration exists, the variable is set by name, the file changed), check it and drop it if done; never read secret
-values to check.
+Anything you asked the user to do (run a script or command, apply a migration,
+change a setting, load a credential, answer a question) that the conversation
+does not show as done goes under Unblock only when it genuinely requires the
+user: credentials, external approvals, account actions, a product decision only
+the user can make, or a security gate the agent cannot pass. A scriptable step
+the next session can run is not an Unblock item — put the exact command in Next
+session and leave it to the next agent. Do not hand routine work back as steps
+the user must perform; ask only for what the next agent cannot pass. If an
+item's effect is cheap to check (the migration exists, the variable is set by
+name, the file changed), check it and drop it if done; never read secret values
+to check.
 
 Anything waiting on a third party (a reply, an approval, a support ticket) goes to the chosen task store with who, what was
-asked, when, and what to do once it arrives. If it has a deadline, it also goes under Unblock.
+asked, when, and what to do once it arrives. A deadline that requires a user-only action or decision also goes under
+Unblock; a deadline that only requires the next agent to follow up stays in the task store and Pending/Next session.
 
 Files this session produced outside any repo that the user needs (scratchpad, `/tmp`, downloads, generated reports)
 disappear or get lost: move them into the repo, or name their full path in the close-out.
@@ -161,7 +171,11 @@ so in the close-out and recommend keeping the session instead of archiving.
 
 ## 2. Persist a handoff in every case
 
-Always create or update a durable handoff, even if nothing the session touched lives in a repo. Resolve symlinks before deciding: a file under a
+Always create or update a durable handoff, even if nothing the session touched
+lives in a repo. A handoff is not a substitute for Phase 1: if this session has
+attributable uncommitted or unpushed changes, commit and push them first (or
+report the exact reason they were left); a ticket comment does not preserve the
+work. Resolve symlinks before deciding: a file under a
 config folder (`~/.claude/scripts`, `~/.codex`) may link into a repo. Resolve it and find the owning Git root before
 choosing where project work belongs. If the installed skill is a standalone file outside Git, do not treat the
 skill installation directory as the project repo or write project handoff data there.
@@ -201,8 +215,11 @@ and fallback path; do not claim the ticket was created. Never initialize a track
 
 ### 2b. Handoff content
 
-- Durable decisions go where the repo keeps them (`AGENTS.md`, decision log, backlog notes). Ask only if it would
-  change repo rules.
+- When the user says they will start a new session, include the exact resume
+  command or first action, whether the tree is clean or which paths are
+  uncommitted, and the current blocker or next step. Without this the next
+  session has to reconstruct state from scratch.
+- Durable decisions go where the repo keeps them (`AGENTS.md`, decision log, backlog notes). Ask only if it would change repo rules.
 - When using `STATUS.md`, update it while preserving still-valid information from earlier sessions and removing
   items verified done. In a status-only project, add a Pending section with actionable items. Default layout:
 
@@ -301,9 +318,10 @@ staging, shared-file isolation, index-preservation, and temporary-index safeguar
 repo's changes uncommitted and report path/reason; do not mix them into another repo's commit. A repo with no Phase 2
 outputs or no Git repository is a no-op; do not fabricate a commit. Track each repo path and commit ID. After creating
 each Phase 2 commit, explicitly attempt its policy-permitted push, then check applicable CI/results. Record actual
-push/CI outcomes for the final summary. Classify failed Phase 2 pushes or CI checks as `Unblock`; if learned only
-after the final Phase 2 commit, report them accurately in the final summary, not by amending or creating a third
-commit. Push only under configured policy and timing/workflow gates; never push production or bypass required checks,
+push/CI outcomes for the final summary. Record failed Phase 2 pushes or CI checks accurately: put recoverable failures
+or scriptable retries in Pending/Next session, and use `Unblock` only when a user-only action or approval is required.
+If learned only after the final Phase 2 commit, report them accurately in the final summary, not by amending or
+creating a third commit. Push only under configured policy and timing/workflow gates; never push production or bypass required checks,
 branch protection, reviews, or human approval. Report the final summary only after both phases' commit/push/CI
 outcomes are known, with each commit ID and actual result or exact blocker. If a Phase 2 push also delivers the Phase 1
 commit, report that eventual remote state and resolve the stale Phase 1 `Unblock` in the final summary; that handoff
