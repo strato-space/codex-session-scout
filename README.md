@@ -6,16 +6,16 @@ It is built for the moments when the normal picker is too slow or too visual: fi
 
 ## What It Does
 
-- Lists local Codex sessions from `~/.codex/sessions`
-- Optionally includes archived sessions from `~/.codex/archived_sessions`
-- Reads renamed thread names from `session_index.jsonl`
-- Sorts active sessions to the top using recent file activity
 - Shows compact operational views with `live age`, `age`, derived `status`, `agent_type`, and session `cwd` / repo context
 - Filters by substring or grep-style regex against thread name, preview, or session id, with dedicated cwd/repo filters for workdir-aware lookup
 - Supports full-text and regex search inside the full JSONL session stream
 - Fetches the full JSONL or JSON payload for any session id
 - Correlates hook failures with optional read-only tmux capture, OMX native-hook logs, Codex app-server warnings/errors, and stranded OMX plugin-cache live-pin locks
 - Recovers degraded sessions from `session_index.jsonl` when the backing `.jsonl` is zero-byte or metadata-empty
+- Lists local Codex sessions from `~/.codex/sessions`
+- Optionally includes archived sessions from `~/.codex/archived_sessions`
+- Reads renamed thread names from `session_index.jsonl`
+- Sorts active sessions to the top using recent file activity
 
 ## CLI Design
 
@@ -34,8 +34,13 @@ That choice is deliberate. This project exposes a shell command, not a Python im
 ## Quick Start
 
 ```bash
-uv run ./codex-session-scout list --view ops --active-within 24h
+uv run ./codex-session-scout list --view ops
 ```
+
+`list` defaults to sessions with activity in the last seven days. Use
+`--active-within DURATION` to choose another window, or `--all-history` to
+disable the age filter for the selected source. Use `--source all` separately
+when archived sessions should be included.
 
 Example output:
 
@@ -48,10 +53,17 @@ Live  Age  Status     Agent          Session                               CWD  
 
 ## Useful Commands
 
-Show the operational view for sessions with live activity in the last 24 hours:
+Show the operational view for sessions active in the default seven-day window:
+
+```bash
+uv run ./codex-session-scout list --view ops
+```
+
+Choose a shorter window or explicitly inspect all ages from the selected source:
 
 ```bash
 uv run ./codex-session-scout list --view ops --active-within 24h
+uv run ./codex-session-scout list --view ops --all-history
 ```
 
 Filter by partial thread name or id:
@@ -130,9 +142,12 @@ uv run ./codex-session-scout list --source all --fulltext 'codex-plugin-session-
 accepts grep-style regular expressions. `--source live` searches current
 sessions and `--source all` also searches archived sessions. Text, status, cwd,
 repo, and other supplied filters intersect; repeatable regex/status values keep
-their documented OR behavior. Full-text search is local and cacheless: when
-`rg` is usable, literal queries narrow candidate files; regex-only searches use
-Python's exact regex semantics over session paths. If `rg` is missing or fails,
+their documented OR behavior. Ordinary `list` defaults to sessions active
+within 7 days, while full-text list searches are unbounded unless
+`--active-within` is explicitly supplied. Full-text search is local and
+cacheless: when `rg` is usable, literal queries narrow candidate files;
+regex-only searches use Python's exact regex semantics over session paths. If
+`rg` is missing or fails,
 Scout scans literal queries with its Python matcher, which also handles zstd
 files. No persistent search index/cache is maintained, so each invocation sees
 added, changed, and deleted files. Historical synthetic benchmark runs against
@@ -174,10 +189,13 @@ for the sanitized benchmark and limitations.
 
 For `--source all`, full-text candidates are checked newest-first by session
 file modification time, with path as a deterministic tie-breaker, and matches
-are emitted as they are found. These searches time out after 180 seconds by
-default; use `--fulltext-timeout SECONDS` to override. If a broad search times
-out, narrow it with `--cwd`, `--active-within`, `--source live`, or a more
-distinctive phrase. Use JSON format when consuming a partial result stream.
+are emitted as they are found. Full-text results are unbounded by default;
+specify `--active-within DURATION` to limit them by effective activity time.
+Source selection is independent: `--source all` includes archived sessions.
+These searches time out after 180 seconds by default; use
+`--fulltext-timeout SECONDS` to override. If a broad search times out, narrow it
+with `--cwd`, `--active-within`, `--source live`, or a more distinctive phrase.
+Use JSON format when consuming a partial result stream.
 Before the first match, Scout enumerates candidate paths and modification times
 to establish this order; that deadline-bounded setup phase counts against the
 timeout, after which matching and output proceed sequentially.
@@ -219,11 +237,15 @@ The default table is pinned to the operational shape `Live, Age, Status, Agent, 
 - `completed`: for a session-file record, the last nonempty line parses as a `task_complete` event
 - `stale`: a session-file record has no recent activity and no latest `task_complete` event; every record emitted by the index fallback is also marked `stale`
 
-Use `--running-window 5m` to control when a session is considered live. Use `--active-within 24h` when you want a filter, not a status threshold.
+Use `--running-window 5m` to control when a session is considered live. The
+`list` command defaults to a seven-day activity window. Specify
+`--active-within DURATION` to override that window, or `--all-history` to disable
+the activity-age filter for the selected source. These options filter age, not
+status.
 
 The effective activity time is the file's modification time, except that a zero-byte session file uses `session_index.jsonl`'s `updated_at` when available. These are operational labels inferred from local records, not a direct check of whether a Codex process or thread is alive. A recent zero-byte or unreadable session file can be labeled `running` because no `task_complete` event can be read. `stale` does not prove that a thread was stopped, cancelled, or abandoned.
 
-Known filter limitation: filtering happens before session IDs are marked as seen. If a file-backed record is filtered out, the index fallback can emit the same ID as `stale` even though its session file exists. As a result, `--status stale` may show sessions whose file record was `running` or `completed`; `--status running` may omit those records. `--active-within` prefilters by file modification time before applying the zero-byte index timestamp fallback, so a zero-byte session with recent index activity may reappear as `stale`. For a status check, start with an unfiltered list and inspect the session with `fetch` if the result matters.
+Known filter limitation: filtering happens before session IDs are marked as seen. If a file-backed record is filtered out, the index fallback can emit the same ID as `stale` even though its session file exists. As a result, `--status stale` may show sessions whose file record was `running` or `completed`; `--status running` may omit those records. Activity-age and running-window filters use effective activity time after session metadata lookup; for a zero-byte session, this uses `session_index.jsonl`'s `updated_at` when available. Index-fallback records remain labeled `stale`, so an entry can still appear as stale when status filtering excludes its file-backed record. For a status check, start with an unfiltered list and inspect the session with `fetch` if the result matters.
 
 ## User-message transcript
 

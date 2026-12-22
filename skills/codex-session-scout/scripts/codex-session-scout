@@ -1179,14 +1179,8 @@ def collect_sessions(
             raise FullTextTimeout
         session_id_from_name = extract_id_from_filename(path.name)
         try:
-            path_stat = path.stat()
+            path.stat()
         except OSError:
-            continue
-        path_last_activity_at = datetime.fromtimestamp(path_stat.st_mtime, tz=timezone.utc)
-        path_live_seconds = (now - path_last_activity_at).total_seconds()
-        if active_within_seconds is not None and path_live_seconds > active_within_seconds:
-            continue
-        if status_filter == {"running"} and path_live_seconds > running_window_seconds:
             continue
         if indexed_candidate_ids is not None and session_id_from_name:
             if session_id_from_name in index_entries and session_id_from_name not in indexed_candidate_ids:
@@ -1195,6 +1189,11 @@ def collect_sessions(
         if not include_untitled and record["title"] == "(untitled session)":
             continue
         if not matches_query(record, query, regexes, cwd_query, cwd_regexes, repo_query, repo_regexes):
+            continue
+        live_seconds = (now - record["last_activity_at"]).total_seconds()
+        if active_within_seconds is not None and live_seconds > active_within_seconds:
+            continue
+        if status_filter == {"running"} and live_seconds > running_window_seconds:
             continue
         if fulltext_query or fulltext_regexes:
             path_resolved = path.resolve()
@@ -6145,11 +6144,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Filter by derived status. Repeatable.",
     )
-    list_parser.add_argument(
+    activity_window = list_parser.add_mutually_exclusive_group()
+    activity_window.add_argument(
         "--active-within",
         type=parse_duration,
+        default=None,
         metavar="DURATION",
-        help="Only keep sessions with live activity within the given duration, for example 15m or 24h.",
+        help="Only keep sessions with live activity within the given duration (ordinary list default: 7d; full-text default: all history).",
+    )
+    activity_window.add_argument(
+        "--all-history",
+        action="store_true",
+        help="Do not apply an activity-age filter to the selected source.",
     )
     list_parser.add_argument(
         "--running-window",
@@ -6435,6 +6441,10 @@ def run_list(args: argparse.Namespace) -> int:
             return 2
 
     now = datetime.now(timezone.utc)
+    has_fulltext_filter = bool(args.fulltext or args.fulltext_regex)
+    active_within_seconds = None if args.all_history else args.active_within
+    if active_within_seconds is None and not args.all_history and not has_fulltext_filter:
+        active_within_seconds = parse_duration("7d")
     status_filter = set(args.status) if args.status else None
     stream_all_fulltext = args.source == "all" and bool(args.fulltext or args.fulltext_regex)
     emitted = 0
@@ -6475,7 +6485,7 @@ def run_list(args: argparse.Namespace) -> int:
             now=now,
             running_window_seconds=args.running_window,
             status_filter=status_filter,
-            active_within_seconds=args.active_within,
+            active_within_seconds=active_within_seconds,
             fulltext_timeout=args.fulltext_timeout,
             on_match=emit_match if stream_all_fulltext else None,
         )
@@ -6502,11 +6512,11 @@ def run_list(args: argparse.Namespace) -> int:
     if args.status:
         allowed = set(args.status)
         records = [record for record in records if record["status"] in allowed]
-    if args.active_within is not None:
+    if active_within_seconds is not None:
         records = [
             record
             for record in records
-            if (now - record["last_activity_at"]).total_seconds() <= args.active_within
+            if (now - record["last_activity_at"]).total_seconds() <= active_within_seconds
         ]
 
     sort_records(records, args.sort)
