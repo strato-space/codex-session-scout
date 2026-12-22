@@ -316,7 +316,7 @@ class LockedLauncherTests(unittest.TestCase):
         pending = next(w for w in first["windows"] if w.get("window_id") == "@1")
         self.assertTrue(pending["name"].startswith("scout-pending-"))
         self.assertEqual(pending.get("id", ""), "")
-        self.assertFalse(pending["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()[:16]))
+        self.assertTrue(pending["name"].startswith("scout-pending-"))
         self.assertEqual(first["windows"][0], unrelated)
         self.assertFalse(any(c[0] in ("set-buffer", "show-buffer", "send-keys", "paste-buffer")
                              for c in first["calls"]))
@@ -334,7 +334,7 @@ class LockedLauncherTests(unittest.TestCase):
         self.assertEqual([c[-1] for c in handoff if c[0] == "send-keys"], ["C-u", "Enter"])
         self.assertEqual(sum(c[0] == "paste-buffer" for c in handoff), 1)
         final = next(w for w in second["windows"] if w.get("id") == sid)
-        self.assertTrue(final["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()[:16]))
+        self.assertEqual(final["name"], "A-title----bad")
 
         duplicate = self.launch(sid)
         self.assertEqual(duplicate.returncode, 3)
@@ -367,7 +367,7 @@ class LockedLauncherTests(unittest.TestCase):
         state = self.state_now()
         helper = next(w for w in state["windows"] if w.get("window_id") == "@1")
         decoy = next(w for w in state["windows"] if w.get("window_id") == "@90")
-        self.assertTrue(helper["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()[:16]))
+        self.assertEqual(helper["name"], "A-title----bad")
         self.assertEqual(helper.get("id"), sid)
         self.assertTrue(decoy["name"].startswith("scout-pending-"))
         self.assertEqual(decoy["id"], "decoy-session")
@@ -453,15 +453,34 @@ class LockedLauncherTests(unittest.TestCase):
             finally:
                 tmux_call("kill-server", check=False)
 
-    def test_marker_and_hash_suffix_prevent_duplicate(self):
+    def test_marker_prevents_duplicate_and_name_is_plain_slug_when_available(self):
         sid = "88888888-8888-4888-8888-888888888888"
-        digest = hashlib.sha256(sid.encode()).hexdigest()
         self.reset_state(windows=[{"name": "existing", "id": sid}])
         self.assertEqual(self.launch(sid).returncode, 3)
         safe = re.sub(r"[^A-Za-z0-9_-]", "-", "A title; $(bad)").strip("-")[:35]
-        self.reset_state(windows=[{"name": safe + "-" + digest[:16], "id": ""}])
-        self.assertEqual(self.launch(sid).returncode, 3)
-        self.assertEqual(len(self.state_now()["windows"]), 1)
+        self.reset_state()
+        result = self.launch(sid)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(next(w for w in self.state_now()["windows"] if w.get("id") == sid)["name"], safe)
+
+    def test_name_conflicts_receive_smallest_available_numeric_suffix(self):
+        windows = [
+            {"name": "check-beads-compat", "id": "other-session"},
+            {"name": "check-beads-compat-2", "id": "another-session"},
+        ]
+        self.reset_state(windows=windows)
+        sid = "88888888-8888-4888-8888-888888888888"
+        result = self.launch(sid, label="check-beads-compat")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        created = next(w for w in self.state_now()["windows"] if w.get("id") == sid)
+        self.assertEqual(created["name"], "check-beads-compat-3")
+
+        self.reset_state(windows=[{"name": "check-beads-compat", "id": "other-session"},
+                                  {"name": "check-beads-compat-3", "id": "third-session"}])
+        result = self.launch(sid, label="check-beads-compat")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        created = next(w for w in self.state_now()["windows"] if w.get("id") == sid)
+        self.assertEqual(created["name"], "check-beads-compat-2")
 
     def test_rollout_path_compression_variants_and_mismatch(self):
         sid = "12345678-1234-1234-1234-123456789abc"
@@ -595,15 +614,17 @@ class LockedLauncherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         state = self.state_now()
         self.assertEqual(len(state["windows"]), 1)
-        self.assertTrue(state["windows"][0]["name"].endswith("-" + hashlib.sha256(sid.encode()).hexdigest()[:16]))
+        self.assertEqual(state["windows"][0]["name"], "A-title----bad")
         self.assertEqual(state["windows"][0].get("id", ""), "")
         self.assertFalse(any(c[0] in ("send-keys", "paste-buffer") for c in state["calls"]))
         self.assertFalse(state.get("entered"))
 
-        duplicate = self.launch(sid)
-        self.assertEqual(duplicate.returncode, 3)
+        retried = self.launch(sid)
+        self.assertEqual(retried.returncode, 2, retried.stderr)
         retry_state = self.state_now()
-        self.assertEqual(len(retry_state["windows"]), 1)
+        self.assertEqual(len(retry_state["windows"]), 2)
+        self.assertEqual(next(w for w in retry_state["windows"] if w.get("window_id") == "@2")["name"],
+                         "A-title----bad-2")
         self.assertFalse(any(c[0] in ("send-keys", "paste-buffer") for c in retry_state["calls"]))
 
     def test_rename_failure_leaves_pending_without_marker_or_handoff(self):
