@@ -142,9 +142,12 @@ uv run ./codex-session-scout list --source all --fulltext 'codex-plugin-session-
 accepts grep-style regular expressions. `--source live` searches current
 sessions and `--source all` also searches archived sessions. Text, status, cwd,
 repo, and other supplied filters intersect; repeatable regex/status values keep
-their documented OR behavior. Full-text search is local and cacheless: when
-`rg` is usable, literal queries narrow candidate files; regex-only searches use
-Python's exact regex semantics over session paths. If `rg` is missing or fails,
+their documented OR behavior. Ordinary `list` defaults to sessions active
+within 7 days, while full-text list searches are unbounded unless
+`--active-within` is explicitly supplied. Full-text search is local and
+cacheless: when `rg` is usable, literal queries narrow candidate files;
+regex-only searches use Python's exact regex semantics over session paths. If
+`rg` is missing or fails,
 Scout scans literal queries with its Python matcher, which also handles zstd
 files. No persistent search index/cache is maintained, so each invocation sees
 added, changed, and deleted files. Historical synthetic benchmark runs against

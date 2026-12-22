@@ -231,7 +231,14 @@ class FullTextSearchTests(unittest.TestCase):
             "--source", "all", "--fulltext", "activity window marker",
         )
         self.assertEqual(fulltext_default.returncode, 0, fulltext_default.stderr)
-        self.assertEqual({row["id"] for row in json.loads(fulltext_default.stdout)}, {recent_id})
+        self.assertEqual({row["id"] for row in json.loads(fulltext_default.stdout)},
+                         {recent_id, older_id, archived_id})
+        regex_default = self.run_list(
+            "--source", "all", "--fulltext-regex", "activity window marker",
+        )
+        self.assertEqual(regex_default.returncode, 0, regex_default.stderr)
+        self.assertEqual({row["id"] for row in json.loads(regex_default.stdout)},
+                         {recent_id, older_id, archived_id})
 
         explicit_window = self.run_list("--source", "all", "--active-within", "30d")
         self.assertEqual(explicit_window.returncode, 0, explicit_window.stderr)
@@ -247,6 +254,30 @@ class FullTextSearchTests(unittest.TestCase):
             "--active-within", "30d", "--all-history",
         )
         self.assertEqual(conflicting_options.returncode, 2)
+
+    def test_recent_index_activity_overrides_old_zero_byte_file_mtime(self):
+        session_id = "98989898-9898-4898-8898-989898989898"
+        path = self.live / "2026" / "11" / "20" / f"rollout-{session_id}.jsonl"
+        path.parent.mkdir(parents=True)
+        path.touch()
+        old_stamp = time.time() - 30 * 24 * 60 * 60
+        os.utime(path, (old_stamp, old_stamp))
+        index_path = self.home / "session_index.jsonl"
+        index_path.write_text(json.dumps({
+            "id": session_id,
+            "thread_name": "indexed recent zero-byte session",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }) + "\n")
+
+        result = self.run_list("--source", "live", "--active-within", "7d")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({row["id"] for row in json.loads(result.stdout)}, {session_id})
+
+        status_result = self.run_list(
+            "--source", "live", "--active-within", "7d", "--status", "running",
+        )
+        self.assertEqual(status_result.returncode, 0, status_result.stderr)
+        self.assertEqual({row["id"] for row in json.loads(status_result.stdout)}, {session_id})
 
     def test_all_source_fulltext_emits_newest_first_as_matches_are_found(self):
         older_id = "12121212-1212-4212-8212-121212121212"
