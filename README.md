@@ -16,6 +16,10 @@ It is built for the moments when the normal picker is too slow or too visual: fi
 - Fetches the full JSONL or JSON payload for any session id
 - Correlates hook failures with optional read-only tmux capture, OMX native-hook logs, Codex app-server warnings/errors, and stranded OMX plugin-cache live-pin locks
 - Recovers degraded sessions from `session_index.jsonl` when the backing `.jsonl` is zero-byte or metadata-empty
+- Lists local Codex sessions from `~/.codex/sessions`
+- Optionally includes archived sessions from `~/.codex/archived_sessions`
+- Reads renamed thread names from `session_index.jsonl`
+- Sorts active sessions to the top using recent file activity
 
 ## CLI Design
 
@@ -244,7 +248,7 @@ status.
 
 The effective activity time is the file's modification time, except that a zero-byte session file uses `session_index.jsonl`'s `updated_at` when available. These are operational labels inferred from local records, not a direct check of whether a Codex process or thread is alive. A recent zero-byte or unreadable session file can be labeled `running` because no `task_complete` event can be read. `stale` does not prove that a thread was stopped, cancelled, or abandoned.
 
-Known filter limitation: filtering happens before session IDs are marked as seen. If a file-backed record is filtered out, the index fallback can emit the same ID as `stale` even though its session file exists. As a result, `--status stale` may show sessions whose file record was `running` or `completed`; `--status running` may omit those records. `--active-within` prefilters by file modification time before applying the zero-byte index timestamp fallback, so a zero-byte session with recent index activity may reappear as `stale`. For a status check, start with an unfiltered list and inspect the session with `fetch` if the result matters.
+Known filter limitation: filtering happens before session IDs are marked as seen. If a file-backed record is filtered out, the index fallback can emit the same ID as `stale` even though its session file exists. As a result, `--status stale` may show sessions whose file record was `running` or `completed`; `--status running` may omit those records. Activity-age and running-window filters use effective activity time after session metadata lookup; for a zero-byte session, this uses `session_index.jsonl`'s `updated_at` when available. Index-fallback records remain labeled `stale`, so an entry can still appear as stale when status filtering excludes its file-backed record. For a status check, start with an unfiltered list and inspect the session with `fetch` if the result matters.
 
 ## User-message transcript
 
