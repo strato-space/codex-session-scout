@@ -390,6 +390,115 @@ class RecoveryEvidenceTests(unittest.TestCase):
         self.assertEqual(report["history"][0]["relation"], "historical")
         self.assertEqual(report["latest_terminal"]["event_type"], "task_complete")
 
+    def test_error_bearing_task_complete_is_failure_and_preserves_signal(self):
+        event = ev("task_complete", error="HTTP 403\n<html>denied")
+        report = self.scan([ev("task_started"), event])
+        self.assertEqual(report["latest_work_outcome"], "failed")
+        self.assertEqual(report["latest_failure"]["raw_error"], event["payload"]["error"])
+        self.assertEqual(report["latest_failure"]["http_status"], 403)
+        decision = scout.recovery_action_decision(report)
+        self.assertEqual(decision["action"], "restore_and_continue")
+        self.assertEqual(decision["max_automatic_attempts"], 1)
+
+    def test_report_exposes_in_progress_evidence_and_action_candidate(self):
+        started = ev("task_started", "work-turn")
+        report = self.scan([started])
+        self.assertEqual(report["latest_work_outcome"], "in_progress")
+        evidence = report["latest_work_evidence"]
+        self.assertEqual((evidence["turn_id"], evidence["event_type"], evidence["line"]),
+                         ("work-turn", "task_started", 1))
+        action = report["recovery_action"]
+        self.assertEqual(action["action"], "restore_and_continue")
+        self.assertEqual(action["decision_status"], "candidate_pending_runtime_and_activity_age")
+        self.assertFalse(action["runtime_liveness_checked"])
+        self.assertEqual(action["evidence_ref"], report["session_path"] + ":1")
+
+    def test_structured_terminal_error_preserves_raw_status_and_limit_reset(self):
+        error = {"message": "HTTP/1.1 403 Forbidden; usage limit reset at 2026-12-13T02:00:00Z"}
+        report = self.scan([ev("task_started"), ev("task_complete", error=error)])
+        terminal = report["latest_terminal"]
+        self.assertEqual(terminal["raw_error"], error)
+        self.assertEqual(terminal["http_status"], 403)
+        self.assertEqual(terminal["quota_reset_at"], "2026-12-13T02:00:00Z")
+        self.assertEqual(report["recovery_action"]["action"], "restore_and_continue")
+        self.assertEqual(report["recovery_action"]["evidence"]["http_status"], 403)
+
+    def test_numeric_structured_error_status_is_preserved(self):
+        error = {"status": 403, "message": "denied"}
+        report = self.scan([ev("task_started"), ev("task_complete", error=error)])
+        self.assertEqual(report["latest_terminal"]["raw_error"], error)
+        self.assertEqual(report["latest_terminal"]["http_status"], 403)
+        self.assertEqual(report["recovery_action"]["action"], "restore_and_continue")
+
+    def test_freshness_boundary_is_explicit(self):
+        done = self.scan([ev("task_started"), ev("task_complete")])
+        fresh = scout.recovery_action_decision(done, age_hours=24)
+        stale = scout.recovery_action_decision(done, age_hours=24.01)
+        self.assertEqual(fresh["fresh_hours"], 24)
+        self.assertEqual(fresh["freshness"], "fresh")
+        self.assertIn("<= 24h", fresh["reason"])
+        self.assertEqual(stale["freshness"], "stale")
+        self.assertIn("> 24h", stale["reason"])
+
+    def test_negated_and_quoted_quota_phrases_do_not_authorize_continuation(self):
+        for error in ("not usage limit", '"usage limit"'):
+            with self.subTest(error=error):
+                report = self.scan([ev("task_started"), ev("task_failed", error=error)])
+                self.assertEqual(report["latest_work_outcome"], "failed")
+                self.assertEqual(report["recovery_action"]["action"], "restore_only")
+
+    def test_conflicting_limit_reset_markers_are_preserved_and_block_action(self):
+        error = ("usage limit reset at 2026-12-13T02:00:00Z; "
+                 "reset at 2026-12-13T03:00:00Z")
+        report = self.scan([ev("task_started"), ev("task_failed", error=error)])
+        terminal = report["latest_terminal"]
+        self.assertEqual(terminal["quota_reset_candidates"],
+                         ["2026-12-13T02:00:00Z", "2026-12-13T03:00:00Z"])
+        self.assertEqual(report["recovery_action"]["action"], "restore_only")
+        self.assertIn("conflicting", report["recovery_action"]["reason"])
+
+    def test_unknown_events_are_scoped_to_latest_turn(self):
+        older_unknown = self.scan([ev("task_started", "old"), ev("mystery", "old"),
+                                   ev("task_started", "new"), ev("task_failed", "new", error="HTTP 403")])
+        self.assertEqual(older_unknown["recovery_action"]["action"], "restore_and_continue")
+        current_unknown = self.scan([ev("task_started", "new"), ev("mystery", "new"),
+                                     ev("task_failed", "new", error="HTTP 403")])
+        self.assertEqual(current_unknown["recovery_action"]["action"], "restore_only")
+
+    def test_later_success_supersedes_older_error(self):
+        report = self.scan([ev("task_started", "old"), ev("task_failed", "old", error="HTTP 403"),
+                            ev("task_started", "new"), ev("task_complete", "new")])
+        self.assertEqual(report["latest_work_outcome"], "succeeded")
+        self.assertIsNone(report["latest_failure"])
+        self.assertEqual(scout.recovery_action_decision(report)["action"], "restore_only")
+
+    def test_in_progress_and_ambiguous_evidence_actions(self):
+        in_progress = self.scan([ev("task_started", "turn-a")])
+        self.assertEqual(in_progress["latest_work_outcome"], "in_progress")
+        self.assertEqual(scout.recovery_action_decision(in_progress)["action"], "restore_and_continue")
+        partial = self.scan([ev("task_started", "turn-a")], malformed=True)
+        self.assertEqual(scout.recovery_action_decision(partial)["action"], "restore_only")
+
+    def test_idle_closed_success_restore_only_and_live_duplicate_skip(self):
+        done = self.scan([ev("task_started"), ev("task_complete")])
+        for state in ("idle", "closed"):
+            self.assertEqual(scout.recovery_action_decision(done, session_state=state)["action"], "restore_only")
+        self.assertEqual(scout.recovery_action_decision(done, already_live=True)["action"], "skip_live")
+
+    def test_exhausted_limit_honors_reset_and_bounds_continuation(self):
+        report = self.scan([ev("task_started"), ev("task_failed", error="usage limit reset at 2026-12-13T02:00:00Z")])
+        early = scout.recovery_action_decision(report, now=datetime(2026, 12, 13, 1, 0, tzinfo=timezone.utc))
+        self.assertEqual(early["action"], "restore_only")
+        ready = scout.recovery_action_decision(report, now=datetime(2026, 12, 13, 2, 0, tzinfo=timezone.utc))
+        self.assertEqual(ready["action"], "restore_and_continue")
+        self.assertEqual(ready["max_automatic_attempts"], 1)
+
+        no_reset = self.scan([ev("task_started"), ev("task_failed", error="usage limit exhausted")])
+        self.assertEqual(scout.recovery_action_decision(no_reset)["action"], "restore_and_continue")
+        failed_attempt = scout.recovery_action_decision(report, automatic_attempt_failed=True)
+        self.assertEqual(failed_attempt["action"], "restore_only")
+        self.assertFalse(failed_attempt["automatic_retry_allowed"])
+
     def test_unidentified_new_turn_clears_previous_failure_until_identity_is_restored(self):
         uncorrelated = self.scan([ev("task_started", "old"), ev("task_failed", "old"),
                                   ev("task_started", None)])
