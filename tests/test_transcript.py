@@ -60,6 +60,258 @@ def command_result(call_id, *, cwd=None, status=None, exit_code=None, command=No
 
 
 class TranscriptTests(unittest.TestCase):
+    def test_compact_session_header_metadata_timezone_and_mode(self):
+        header = {'id': 's1', 'path': Path('/tmp/log.jsonl'), 'cwd': 'file:///tmp/project',
+                  'started_at': datetime.fromisoformat('2026-12-22T11:22:33+03:00'),
+                  'start_time_source': 'session_meta', 'origin': 'archived', 'title': 'Build',
+                  'repo': 'example/project', 'agent_type': 'executor'}
+        rendered = scout.compact_transcript([], session_header=header)
+        self.assertTrue(rendered.startswith('---SESSION\n'))
+        self.assertIn('session-id=s1', rendered)
+        self.assertIn('transcript-path=/tmp/log.jsonl', rendered)
+        self.assertIn('session-cwd=' + (scout._local_path('file:///tmp/project') or ''), rendered)
+        self.assertIn('session-started-at=2026-12-22T11:22:33+03:00', rendered)
+        self.assertIn('source-origin=archived', rendered)
+        self.assertEqual(scout.compact_transcript([], session_header=header, session_header_mode='none'), '')
+
+    def test_compact_cwd_suppression_disabled_header_and_target_visibility(self):
+        git = [{'line': 1, 'attempt': 'recorded', 'session_id': 's', 'session_cwd': '/repo',
+                'invocation_cwd': 'file:///repo', 'command_cwd': '/repo', 'repo_root': '/repo',
+                'command': 'git status', 'summary': True}]
+        beads = [{'line': 2, 'session_cwd': '/repo', 'invocation_cwd': '/repo',
+                  'command_cwd': '/repo', 'db': '/repo/.beads/beads.db', 'project_root': '/repo',
+                  'operation': 'update', 'task_id': 'T-1', 'command': 'bd update T-1'}]
+        rendered = scout.compact_transcript([], git_events=git, beads_events=beads,
+                                             session_header={'id': 's', 'cwd': '/repo', 'path': '/tmp/s'},
+                                             warnings=[])
+        self.assertNotIn('invocation-cwd=', rendered)
+        self.assertIn('repo-root=/repo', rendered)
+        self.assertIn('store=/repo/.beads/beads.db', rendered)
+        unheaded = scout.compact_transcript([], git_events=git, beads_events=beads,
+                                             session_header_mode='none', warnings=[])
+        self.assertEqual(unheaded.count('invocation-cwd=/repo'), 2)
+
+    def test_session_header_missing_metadata_and_mtime_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'zero.jsonl'
+            path.touch()
+            header = scout.read_session_header(path, 'live')
+            header['origin'] = 'live'
+            rendered = scout.compact_transcript([], session_header=header)
+        self.assertIn('session-started-at=', rendered)
+        self.assertIn('start-time-basis=file-mtime-fallback', rendered)
+        self.assertIn('session-cwd=unknown', rendered)
+        self.assertIn('repo=unknown', rendered)
+        self.assertIn('agent-type=unknown', rendered)
+
+    def test_session_header_reads_compressed_session_meta(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'compressed.jsonl.gz'
+            with gzip.open(path, 'wt') as stream:
+                stream.write(json.dumps({'type': 'session_meta', 'timestamp': '2026-12-22T10:00:00Z',
+                    'payload': {'id': 'gz-session', 'cwd': 'file:///tmp/cwd', 'timestamp': '2026-12-22T13:00:00+03:00',
+                                'title': 'Compressed', 'agent_type': 'worker'}}) + '\n')
+            header = scout.read_session_header(path, 'archived')
+        self.assertEqual(header['id'], 'gz-session')
+        self.assertEqual(header['started_at'].isoformat(), '2026-12-22T13:00:00+03:00')
+        self.assertEqual(header['start_time_source'], 'session_meta')
+        self.assertEqual(scout._local_path(header['cwd']), scout._local_path('file:///tmp/cwd'))
+
+    def test_beads_summary_multiple_stores_actor_redaction_and_status_conflict(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            repo = root / 'repo'; repo.mkdir(); (repo / '.beads').mkdir()
+            db = root / 'other' / 'tasks.db'; db.parent.mkdir()
+            path = root / 'session.jsonl'
+            events = [
+                tool_call('shell', 'c1', {'command': 'bd create --title "First task" --actor operator', 'cwd': str(repo)}),
+                command_result('c1', cwd=str(repo), status='failed', command='bd create --title "First task" --actor operator'),
+                tool_output('c1', {'status': 'failed', 'title': 'First task', 'created_by': 'operator'}),
+                tool_call('shell', 'c2', {'command': f'bd --db {db} update T-2 --status closed --title Updated', 'cwd': str(repo)}),
+                command_result('c2', cwd=str(repo), status='success', exit_code=2,
+                               command=f'bd --db {db} update T-2 --status closed --title Updated'),
+                tool_output('c2', {'status': 'success', 'changes': {'status': {'before': 'open', 'after': 'closed'}},
+                                   'comment': 'token=ghp_abcdefghijklmnopqrstuvwxyz0123456789'}),
+                tool_call('shell', 'c3', {'command': 'bd comment add T-3 --text "ordinary comment body ' + ('x' * 400) + ' token=ghp_abcdefghijklmnopqrstuvwxyz0123456789"', 'cwd': str(repo)}),
+                command_result('c3', cwd=str(repo), command='bd comment add T-3 --text "ordinary comment body ' + ('x' * 400) + ' token=ghp_abcdefghijklmnopqrstuvwxyz0123456789"'),
+                tool_call('shell', 'c4', {'command': 'bd dep add T-3 T-4', 'cwd': str(repo)}),
+                command_result('c4', cwd=str(repo), command='bd dep add T-3 T-4')]
+            path.write_text(''.join(json.dumps(e) + '\n' for e in events))
+            git, hosted, beads, warnings = scout._transcript_activity(path, 's', str(root / 'session-cwd'))
+        self.assertEqual(len(beads), 4)
+        self.assertEqual(beads[0]['operation'], 'create')
+        self.assertEqual(beads[0]['actor'], 'operator')
+        self.assertEqual(beads[0]['confirmation'], 'failed')
+        self.assertIn('status=failed', scout.compact_transcript([], beads_events=[beads[0]]))
+        self.assertEqual(Path(beads[0]['db']), (repo / '.beads' / 'beads.db').resolve())
+        self.assertEqual(beads[2]['operation'], 'comment')
+        self.assertEqual(beads[2]['task_id'], 'T-3')
+        self.assertEqual(beads[2]['attempt'], 'recorded')
+        self.assertEqual(beads[3]['operation'], 'dep-add')
+        self.assertEqual(beads[3]['task_id'], 'T-3')
+        self.assertEqual(Path(beads[1]['db']), db.resolve())
+        self.assertTrue(beads[1]['result_conflict'])
+        for mode in ('none', 'summary', 'full'):
+            rendered_mode = scout.compact_transcript([], beads_events=[beads[2]], comment_text=mode, warnings=[])
+            self.assertNotIn('ghp_abcdefghijklmnopqrstuvwxyz0123456789', rendered_mode)
+            if mode == 'none':
+                self.assertNotIn('ordinary comment body', rendered_mode)
+            else:
+                self.assertIn('ordinary comment body', rendered_mode)
+            self.assertIn('comment text omitted', rendered_mode)
+            if mode == 'summary':
+                comment_line = next(line for line in rendered_mode.splitlines() if line.startswith('  comment: '))
+                self.assertLessEqual(len(comment_line[len('  comment: '):]), 280)
+            elif mode == 'full':
+                comment_line = next(line for line in rendered_mode.splitlines() if line.startswith('  comment: '))
+                self.assertGreater(len(comment_line), 280)
+        rendered = scout.compact_transcript([], beads_events=beads, comment_text='full', warnings=warnings)
+        self.assertIn('---BEADS-COMMANDS', rendered)
+        self.assertIn('result_conflict=true', rendered)
+        self.assertIn('beads-actor=operator', rendered)
+        self.assertNotIn('ghp_abcdefghijklmnopqrstuvwxyz0123456789', rendered)
+        self.assertIn('requested-by=unknown', rendered)
+
+    def test_supported_beads_comment_forms_hide_preview_and_redact_full(self):
+        forms = [
+            ['bd', 'comment', 'T-3', 'ordinary private body token=ghp_abcdefghijklmnopqrstuvwxyz0123456789'],
+            ['bd', 'comments', 'add', 'T-3', 'ordinary private body token=ghp_abcdefghijklmnopqrstuvwxyz0123456789'],
+            ['bd', 'comment', 'add', 'T-3', '--text', 'ordinary private body token=ghp_abcdefghijklmnopqrstuvwxyz0123456789'],
+            ['bd', 'comment', '--author', 'alice', 'T-3', 'ordinary private body token=ghp_abcdefghijklmnopqrstuvwxyz0123456789'],
+            ['bd', 'comment', '-a', 'alice', 'T-3', 'ordinary private body token=ghp_abcdefghijklmnopqrstuvwxyz0123456789'],
+            ['bd', '--actor', 'operator', 'comment', 'T-3', 'ordinary private body token=ghp_abcdefghijklmnopqrstuvwxyz0123456789'],
+        ]
+        for argv in forms:
+            with self.subTest(argv=argv[:4]):
+                event = scout._beads_cli_activity(argv)
+                self.assertEqual(event['task_id'], 'T-3')
+                self.assertIn('ordinary private body', event['comment'])
+                safe = scout._beads_safe_command(argv, event['comment'])
+                self.assertNotIn('ordinary private body', safe)
+                self.assertNotIn('ghp_abcdefghijklmnopqrstuvwxyz0123456789', safe)
+                rendered = scout.compact_transcript([], beads_events=[{
+                    'line': 1, 'operation': event['operation'], 'task_id': event['task_id'],
+                    'attempt': 'recorded', 'confirmation': 'unknown', 'command': safe,
+                    'comment': event['comment'],
+                }], comment_text='none')
+                self.assertNotIn('ordinary private body', rendered)
+                for mode in ('summary', 'full'):
+                    rendered = scout.compact_transcript([], beads_events=[{
+                        'line': 1, 'operation': event['operation'], 'task_id': event['task_id'],
+                        'attempt': 'recorded', 'confirmation': 'unknown', 'command': safe,
+                        'comment': event['comment'],
+                    }], comment_text=mode)
+                    self.assertIn('ordinary private body', rendered)
+                    self.assertNotIn('ghp_abcdefghijklmnopqrstuvwxyz0123456789', rendered)
+        self.assertEqual(scout._beads_cli_activity(['bd', 'comments', 'list', 'T-3'])['mutating'], False)
+        plain_comments = scout._beads_cli_activity(['bd', 'comments', 'T-3'])
+        self.assertEqual(plain_comments['operation'], 'comments-read')
+        self.assertEqual(plain_comments['task_id'], 'T-3')
+
+    def test_beads_none_observed_unknown_coverage_and_cli_toggles(self):
+        self.assertEqual(scout.build_parser().parse_args(['transcript', 's']).beads_commands, 'summary')
+        self.assertEqual(scout.build_parser().parse_args(['transcript', 's', '--beads-commands', 'all']).beads_commands, 'all')
+        rendered = scout.compact_transcript([], beads_events=[])
+        self.assertIn('none observed', rendered)
+        self.assertIn('does not confirm Beads was not used', rendered)
+        rendered = scout.compact_transcript([], beads_events=[], beads_usage_unknown=True)
+        self.assertIn('usage=unknown', rendered)
+
+    def test_beads_none_toggle_suppresses_unknown_coverage_block(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'opaque.jsonl'
+            path.write_text('{malformed event\n' + json.dumps({'type': 'response_item', 'payload': {
+                'type': 'message', 'role': 'assistant', 'content': [{'type': 'encrypted_content', 'data': 'opaque'}]}}) + '\n')
+            git, hosted, beads, warnings = scout._transcript_activity(path, 's', None)
+        self.assertTrue(any('Beads usage unknown' in warning for warning in warnings))
+        self.assertTrue(any('opaque' in warning and 'unclassified' in warning for warning in warnings))
+        structured = scout.structured_transcript_records([], session_header={'id': 's', 'path': path},
+            beads_events=beads, coverage_warnings=warnings)
+        self.assertTrue(any(row.get('record_kind') == 'coverage_warning' and row.get('activity_family') == 'beads'
+                            for row in structured))
+        hidden = scout.compact_transcript([], beads_events=None, beads_usage_unknown=True, session_header_mode='none')
+        self.assertNotIn('---BEADS-COMMANDS', hidden)
+        self.assertNotIn('usage=unknown', hidden)
+
+    def test_unclassified_bd_command_marks_coverage_unknown(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'unclassified.jsonl'
+            cmd = 'bd unsupported-write T-9'
+            path.write_text(''.join(json.dumps(value) + '\n' for value in [
+                tool_call('shell', 'unknown-bd', {'command': cmd, 'cwd': d}),
+                command_result('unknown-bd', cwd=d, command=cmd),
+            ]))
+            git, hosted, beads, warnings = scout._transcript_activity(path, 's', None)
+        self.assertEqual(beads, [])
+        self.assertTrue(any('Unclassified Beads command' in warning for warning in warnings))
+        rendered = scout.compact_transcript([], beads_events=beads,
+            beads_usage_unknown=any('Beads usage unknown' in warning for warning in warnings), warnings=warnings)
+        self.assertIn('usage=unknown', rendered)
+        self.assertNotIn('none observed', rendered)
+        structured = scout.structured_transcript_records([], session_header={'id': 's', 'path': path},
+            beads_events=beads, coverage_warnings=warnings)
+        self.assertTrue(any(row.get('record_kind') == 'coverage_warning' and row.get('activity_family') == 'beads'
+                            and 'unclassified' in row.get('warning', '').casefold() for row in structured))
+
+    def test_json_and_jsonl_append_full_activity_cwd_despite_compact_header_suppression(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'structured.jsonl'
+            repo = Path(d) / 'repo'; repo.mkdir()
+            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            events = [
+                {'type': 'session_meta', 'payload': {'id': 'structured', 'cwd': str(repo)}},
+                user('u', 't', 'hello'),
+                tool_call('exec_command', 'g1', {'cmd': f'git -C {repo} status', 'cwd': f'file://{repo}'}),
+                command_result('g1', cwd=f'file://{repo}', command=f'git -C {repo} status'),
+                tool_call('shell', 'b1', {'command': 'bd --db /store/tasks.db update T-1', 'cwd': str(repo)}),
+                command_result('b1', cwd=str(repo), command='bd --db /store/tasks.db update T-1'),
+            ]
+            path.write_text(''.join(json.dumps(value) + '\n' for value in events))
+            with mock.patch.object(scout, 'find_session_by_id', return_value=path):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    args = scout.build_parser().parse_args(['transcript', 'structured', '--format', 'json',
+                        '--session-header', 'none', '--git-commands', 'all', '--beads-commands', 'all'])
+                    self.assertEqual(args.func(args), 0)
+            rows = json.loads(output.getvalue())
+            self.assertEqual(rows[0]['id'], 'u')
+            self.assertNotIn('record_kind', rows[0])
+            git_row = next(row for row in rows if row.get('record_kind') == 'activity_event' and row['activity_family'] == 'git')
+            beads_row = next(row for row in rows if row.get('record_kind') == 'activity_event' and row['activity_family'] == 'beads')
+            self.assertEqual(git_row['session_cwd'], str(repo.resolve()))
+            self.assertEqual(git_row['invocation_cwd'], scout._local_path(f'file://{repo}'))
+            self.assertEqual(git_row['effective_cwd'], None)
+            self.assertEqual(git_row['repo_root'], str(repo.resolve()))
+            self.assertEqual(beads_row['session_cwd'], str(repo.resolve()))
+            self.assertEqual(beads_row['invocation_cwd'], str(repo.resolve()))
+            self.assertEqual(beads_row['db'], '/store/tasks.db')
+
+            output = io.StringIO()
+            with mock.patch.object(scout, 'find_session_by_id', return_value=path), contextlib.redirect_stdout(output):
+                args = scout.build_parser().parse_args(['transcript', 'structured', '--format', 'jsonl',
+                    '--session-header', 'none', '--git-commands', 'all', '--beads-commands', 'all'])
+                self.assertEqual(args.func(args), 0)
+            jsonl_rows = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertEqual(jsonl_rows[0]['id'], 'u')
+            self.assertEqual([row['activity_family'] for row in jsonl_rows if row.get('record_kind') == 'activity_event'], ['git', 'beads'])
+            self.assertEqual(next(row for row in jsonl_rows if row.get('activity_family') == 'beads')['invocation_cwd'], str(repo.resolve()))
+
+    def test_structured_no_message_session_gets_context_and_beads_toggle_suppresses_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'no-message.jsonl'
+            path.write_text(''.join(json.dumps(value) + '\n' for value in [
+                {'type': 'session_meta', 'payload': {'id': 'empty', 'cwd': '/session/empty'}},
+                tool_call('shell', 'b1', {'command': 'bd update T-1', 'cwd': '/session/empty'}),
+                command_result('b1', cwd='/session/empty', command='bd update T-1'),
+            ]))
+            with mock.patch.object(scout, 'find_session_by_id', return_value=path), contextlib.redirect_stdout(io.StringIO()) as output:
+                args = scout.build_parser().parse_args(['transcript', 'empty', '--format', 'json', '--beads-commands', 'none'])
+                self.assertEqual(args.func(args), 0)
+            rows = json.loads(output.getvalue())
+        self.assertEqual(rows[0]['record_kind'], 'session_context')
+        self.assertEqual(rows[0]['session_cwd'], '/session/empty')
+        self.assertFalse(any(row.get('activity_family') == 'beads' for row in rows))
+
     def run_events(self, events, suffix='.jsonl'):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / ('test' + suffix)
@@ -388,7 +640,7 @@ class TranscriptTests(unittest.TestCase):
                 self.assertIn('Session ID: synthetic-valid\nDesktop: codex://threads/synthetic-valid\nResult: ok', rendered)
                 self.assertIn('synthetic valid body', rendered)
                 self.assertNotIn('synthetic resolver detail', rendered)
-                self.assertNotIn(str(path), rendered)
+                self.assertIn('transcript-path=' + str(path), rendered)
 
     def test_batch_resolver_runtime_failure_does_not_stop_later_ids(self):
         with tempfile.TemporaryDirectory() as d:
@@ -470,7 +722,7 @@ class TranscriptTests(unittest.TestCase):
                 )
                 for private in (d, 'IsADirectoryError', 'synthetic-valid', 'synthetic-message', 'synthetic body'):
                     self.assertNotIn(private, warning)
-                self.assertNotIn(d, rendered)
+                self.assertIn('transcript-path=' + str(path), rendered)
 
     def test_batch_runtime_error_loading_optional_index_keeps_valid_output(self):
         with tempfile.TemporaryDirectory() as d:
@@ -530,6 +782,8 @@ class TranscriptTests(unittest.TestCase):
             events = [
                 {'type': 'session_meta', 'payload': {'id': 'session', 'cwd': str(root_a)}},
                 user('request', 'turn-activity', 'please inspect'), final('turn-activity', 'done'),
+                tool_call('exec_command', 'call-root-a', {'cmd': f'git -C {root_a} commit --allow-empty -m other-repo', 'cwd': str(root_b)}),
+                command_result('call-root-a', cwd=f'file://{root_b}', status='completed', exit_code=0),
                 tool_call('exec_command', 'call-read', {'cmd': f'git -C {root_b} status --short', 'cwd': str(root_a)}),
                 command_result('call-read', cwd=f'file://{root_a}', status='completed', exit_code=0),
                 tool_call('exec_command', 'call-write', {'cmd': f'git -C {root_b} commit --allow-empty -m synthetic', 'cwd': str(root_a)}),
@@ -546,11 +800,14 @@ class TranscriptTests(unittest.TestCase):
                 self.assertIn('---AGENT\ndone', compact)
                 self.assertIn('---GIT-COMMANDS', compact)
                 self.assertIn('repo-root=' + str(root_b.resolve()), compact)
+                self.assertIn('repo-root=' + str(root_a.resolve()), compact)
                 self.assertIn('session-cwd=' + str(root_a.resolve()), compact)
-                self.assertIn('invocation-cwd=' + str(root_a.resolve()), compact)
+                self.assertNotIn('invocation-cwd=' + str(root_a.resolve()), compact)
+                self.assertIn('invocation-cwd=' + str(root_b.resolve()), compact)
+                self.assertIn('git -C ' + str(root_a) + ' commit', compact)
                 self.assertIn('git -C ' + str(root_b) + ' commit', compact)
                 self.assertNotIn('exit_code=0', compact)
-                self.assertEqual(compact.count('git -C '), 1)
+                self.assertEqual(compact.count('git -C '), 2)
 
                 all_output = io.StringIO()
                 with contextlib.redirect_stdout(all_output):
@@ -597,7 +854,7 @@ class TranscriptTests(unittest.TestCase):
                     args = scout.build_parser().parse_args(['transcript', 'session', '--git-commands', 'all'])
                     self.assertEqual(args.func(args), 0)
                 rendered = output.getvalue()
-                self.assertIn('command-cwd=' + str(worktree.resolve()), rendered)
+                self.assertIn('effective-cwd=' + str(worktree.resolve()), rendered)
                 self.assertIn('git-dir=' + str((worktree / '.git').resolve()), rendered)
                 self.assertIn('work-tree=' + str(worktree.resolve()), rendered)
                 self.assertIn('call-unknown', rendered)
@@ -621,8 +878,17 @@ class TranscriptTests(unittest.TestCase):
                 tool_call('mcp__codex_apps__github_update_issue', 'issue-close', {
                     'owner': 'example', 'repo': 'project', 'issue_number': 17, 'state': 'closed',
                 }),
+                tool_call('mcp__codex_apps__github_update_issue', 'issue-update', {
+                    'owner': 'example', 'repo': 'project', 'issue_number': 17, 'title': 'Updated issue',
+                }),
                 tool_call('mcp__codex_apps__github_create_pull_request', 'pr-create', {
                     'owner': 'example', 'repo': 'project', 'title': 'Synthetic PR', 'head': 'feature', 'base': 'main',
+                }),
+                tool_call('mcp__codex_apps__github_update_pull_request', 'pr-update', {
+                    'owner': 'example', 'repo': 'project', 'pull_number': 23, 'title': 'Updated PR',
+                }),
+                tool_call('mcp__codex_apps__github_update_pull_request', 'pr-close', {
+                    'owner': 'example', 'repo': 'project', 'pull_number': 23, 'state': 'closed',
                 }),
                 tool_call('mcp__codex_apps__github_add_comment_to_issue', 'issue-comment', {
                     'owner': 'example', 'repo': 'project', 'issue_number': 17,
@@ -642,8 +908,15 @@ class TranscriptTests(unittest.TestCase):
                 self.assertIn('---REPOSITORY-ACTIVITY', summary)
                 self.assertIn('artifact=issue; operation=create', summary)
                 self.assertIn('artifact=issue; operation=close', summary)
+                self.assertIn('artifact=issue; operation=update', summary)
                 self.assertIn('artifact=pull_request; operation=create', summary)
+                self.assertIn('artifact=pull_request; operation=update', summary)
+                self.assertIn('artifact=pull_request; operation=close', summary)
                 self.assertIn('object_id=17', summary)
+                issue_comment_line = next(line for line in summary.splitlines()
+                                          if 'call_id=issue-comment' in line)
+                self.assertIn('artifact=issue_comment', issue_comment_line)
+                self.assertIn('object_id=17', issue_comment_line)
                 self.assertIn('recorded-status=unknown', summary)
                 self.assertIn('author=maintainer', summary)
                 self.assertIn('comment: First comment.', summary)
@@ -853,6 +1126,12 @@ class TranscriptTests(unittest.TestCase):
                 self.assertIn('artifact=pull_request_comment; operation=comment', rendered)
                 self.assertIn('artifact=commit_comment; operation=comment', rendered)
                 self.assertIn('artifact=issue_or_pull_request_comment; operation=comment', rendered)
+                pr_comment_line = next(line for line in rendered.splitlines() if 'pr-comment' in line)
+                commit_comment_line = next(line for line in rendered.splitlines() if 'commit-comment' in line)
+                api_comment_line = next(line for line in rendered.splitlines() if 'api-comment' in line)
+                self.assertIn('object_id=23', pr_comment_line)
+                self.assertIn('object_id=abc123', commit_comment_line)
+                self.assertIn('object_id=17', api_comment_line)
                 self.assertIn('repository=project', rendered)
                 self.assertIn('url=https://github.com/example/project/issues/17', rendered)
                 self.assertIn('status=failed', rendered)

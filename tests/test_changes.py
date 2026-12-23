@@ -81,6 +81,59 @@ class SessionChangesTests(unittest.TestCase):
         path.write_text("".join(json.dumps(value) + "\n" for value in session_events(session_id, events, cwd)))
         return path
 
+    def test_entire_cli_absent_is_unavailable_without_running_commands(self):
+        with mock.patch.object(scout.shutil, 'which', return_value=None), \
+             mock.patch.object(scout.subprocess, 'run') as run:
+            report = scout._entire_audit('/selected/repo', ['local-session'])
+        self.assertEqual(report['status'], 'unavailable')
+        self.assertEqual(report['sessions'][0]['captured'], True)
+        self.assertTrue(report['sessions'][0]['unknown'])
+        self.assertIsNone(report['sessions'][0]['imported'])
+        run.assert_not_called()
+
+    def test_entire_refuses_unconfirmed_dry_run_and_requires_explicit_repo(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 's.jsonl'
+            self.write_session(path, 's', [])
+            code, out, err = self.invoke({'s': path}, 's', '--entire')
+            self.assertEqual(code, 2)
+            self.assertIn('requires an explicit --repo', err)
+            with mock.patch.object(scout.shutil, 'which', return_value='/bin/entire'), \
+                 mock.patch.object(scout, '_entire_run', return_value=(0, 'Codex import has no dry-run mode', '')) as run:
+                result = scout._entire_audit(directory, ['s'])
+            self.assertEqual(result['status'], 'unsupported')
+            self.assertTrue(result['sessions'][0]['unknown'])
+            run.assert_called_once_with('/bin/entire', ['import', 'codex', '--help'], directory, timeout=10)
+
+    def test_entire_dry_run_inventory_matches_and_age_limited_gap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            responses = {
+                ('version',): (0, 'Entire CLI v0.13.5', ''),
+                ('checkpoint', 'list', '--json', '--session', 'imported'): (0, '[{"id":"cp1","session_ids":["imported"]}]', ''),
+                ('import', 'codex', '--dry-run', '--session', 'imported'): (0, 'Would import 0 turn(s) from 1 session(s) (1 already imported).', ''),
+                ('checkpoint', 'list', '--json', '--session', 'new'): (0, '[]', ''),
+                ('import', 'codex', '--dry-run', '--session', 'new'): (0, 'Would import 12 turn(s) from 1 session(s) (0 already imported).', ''),
+                ('checkpoint', 'list', '--json', '--session', 'old'): (0, '[]', ''),
+                ('import', 'codex', '--dry-run', '--session', 'old'): (0, 'Would import 0 turn(s) from 0 session(s) (0 already imported).', ''),
+            }
+            def fake_run(binary, arguments, repo, timeout=30):
+                key = tuple(arguments)
+                if key == ('import', 'codex', '--help'):
+                    return 0, 'Flags: --dry-run Report what would be imported without writing', ''
+                return responses[key]
+            with mock.patch.object(scout.shutil, 'which', return_value='/bin/entire'), \
+                 mock.patch.object(scout, '_entire_run', side_effect=fake_run):
+                report = scout._entire_audit(directory, ['imported', 'new', 'old'])
+        self.assertEqual(report['status'], 'available')
+        imported, eligible, unknown = report['sessions']
+        self.assertTrue(imported['imported']); self.assertFalse(imported['eligible'])
+        self.assertTrue(eligible['eligible']); self.assertFalse(eligible['imported'])
+        self.assertTrue(eligible['unlinked'])
+        self.assertTrue(unknown['unknown']); self.assertIsNone(unknown['missing'])
+        self.assertEqual(report['source_counts']['local_captured'], 3)
+        self.assertEqual(report['source_counts']['dry_run_eligible_turns'], 12)
+        self.assertTrue(any('age limit' in message for message in report['coverage']))
+
     def test_exact_session_trailers_link_many_sessions_and_multiple_commits(self):
         with tempfile.TemporaryDirectory() as directory:
             root = create_repo(directory)

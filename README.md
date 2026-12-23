@@ -173,8 +173,8 @@ commands fail clearly and scan-based search remains available. See
 for the sanitized benchmark and limitations.
 
 For `--source all`, full-text candidates are checked newest-first by session
-file modification time, with path as a deterministic tie-breaker, and matches
-are emitted as they are found. These searches time out after 180 seconds by
+file modification time; equal modification times are ordered by ascending path.
+Matches are emitted as they are found. These searches time out after 180 seconds by
 default; use `--fulltext-timeout SECONDS` to override. If a broad search times
 out, narrow it with `--cwd`, `--active-within`, `--source live`, or a more
 distinctive phrase. Use JSON format when consuming a partial result stream.
@@ -235,6 +235,8 @@ Git / hosted repository activity:
 ./codex-session-scout transcript SESSION_ID --message MESSAGE_ID --message OTHER_ID --format json
 ./codex-session-scout transcript SESSION_ID --format compact
 ./codex-session-scout transcript SESSION_ID --git-commands all --repository-activity none
+./codex-session-scout transcript SESSION_ID --beads-commands all
+./codex-session-scout transcript SESSION_ID --session-header none
 ./codex-session-scout transcript SESSION_ID --comment-text full
 ./codex-session-scout transcript SESSION_ID OTHER_SESSION_ID
 ```
@@ -247,9 +249,17 @@ recorded events and tool results when execution matters, and interpret that
 evidence separately.
 
 Compact is the default output for one or more session IDs; `--compact` is an
-equivalent shortcut. Explicit `--format json` and `--format jsonl` keep their
-machine-readable transcript records unchanged. Those formats include the message
-ID, source line, timestamp, turn ID, text, and association status; `--message`
+equivalent shortcut. Explicit `--format json` and `--format jsonl` preserve the
+existing dialogue-record objects and outer list/line-stream forms, then append
+typed `record_kind=activity_event` rows for recorded Git, hosted repository, and
+Beads activity, plus `record_kind=coverage_warning` rows when event coverage is
+incomplete or opaque. Each warning identifies an activity family when known.
+Activity rows retain full structured session/invocation/effective
+cwd, target identity, source references, actor, and result fields even when
+compact cwd suppression or `--session-header none` is active. When there are no
+dialogue records, a `record_kind=session_context` row preserves session cwd and
+source provenance. The formats include the message ID, source line, timestamp,
+turn ID, text, and association status; `--message`
 selects exact IDs and includes the available final answer text. IDs use the
 original user item ID when available; `line:N` is a stable append-only fallback.
 IDs are scoped to the session. A message with attachments may have empty text:
@@ -294,6 +304,34 @@ hosted comment. Partial or absent evidence remains unknown; identity is never
 filled from prose, time proximity, the current repository, or an unverified
 command. Unsupported shell syntax and GitHub API calls are left unclassified.
 
+`--beads-commands {none,summary,all}` defaults to `summary` and emits a separate
+`---BEADS-COMMANDS` block for recognized recorded `bd` state-changing commands;
+`all` also includes recognized reads. Store identity uses recorded `bd --db` or
+an invocation/command cwd under a `.beads` directory, never the session cwd by
+itself. Events preserve requester, executing tool, and recorded Beads actor as
+separate fields and do not claim a mutation succeeded from command text alone.
+If no commands are observed, output says “none observed” rather than “not used”;
+malformed or unreadable evidence marks usage unknown. Beads comment text shares
+the hosted `--comment-text` redaction and preview controls.
+
+Compact transcripts start with `---SESSION`, showing explicit `session-id`,
+`transcript-path`, `session-cwd`, timezone-qualified `session-started-at`, and
+recorded title/repository/agent/source-origin metadata.
+`--session-header {none,summary}` defaults to `summary` and affects compact output only. Start
+times come from `session_meta` when recorded; otherwise the header labels a
+file-mtime fallback (or `unknown`). A file mtime is not presented as the true
+session start, and the process cwd is never used to fill missing session cwd.
+Recorded `file://` cwd values are normalized to local paths.
+
+For Git and Beads event rows, `invocation-cwd` is omitted when its normalized
+absolute path equals the header's `session-cwd`; it is printed when different,
+unknown, or when `--session-header none` is selected. Missing invocation cwd is
+shown as `unknown` with a coverage warning, never copied from session cwd.
+Unambiguous shell `cd`/`pushd` changes are separate `effective-cwd` values;
+Git target overrides and resolved repo/store identity remain independently
+visible even when invocation cwd is omitted. Complex shell expressions are not
+used to infer a cwd.
+
 `--comment-text {none,summary,full}` defaults to `summary`: comment bodies are
 shown as bounded previews, hidden, or shown in full only when requested. All
 modes redact credential-like values, including explicit `full`. Issue/PR title
@@ -306,8 +344,8 @@ with `result_conflict=true`; evidence is never normalized.
 
 Compact dialogue retains complete extracted text without display truncation and
 labels ambiguous answers as candidates; missing/interrupted status stays in the
-agent marker. JSON and JSONL formats keep their existing behavior and do not add
-the compact activity sections.
+agent marker. JSON and JSONL use typed activity rows rather than compact activity
+blocks; family `none` options suppress their structured rows too.
 
 ## Link sessions to local commits
 
@@ -318,6 +356,7 @@ local commit evidence:
 ./codex-session-scout changes SESSION_ID
 ./codex-session-scout changes SESSION_ID OTHER_SESSION_ID --format json
 ./codex-session-scout changes SESSION_ID --commit FULL_OR_ABBREVIATED_SHA --repo /path/to/repo
+./codex-session-scout changes SESSION_ID --repo /path/to/repo --entire
 ```
 
 Each linked commit reports its resolved repository root, exact SHA, subject,
@@ -343,6 +382,15 @@ mutate repositories, or upload data. It reports diff-stat, not a full patch.
 Git inspection subprocesses disable optional locks and lazy promisor fetches,
 and disallow all transports; missing promisor objects therefore remain unknown
 with an incomplete-coverage warning instead of causing a remote fetch.
+
+Optional `--entire` requires an explicit `--repo`. It reads only the selected
+repository's filtered Entire checkpoint inventory and invokes
+`entire import codex --dry-run --session ID` only after installed CLI help
+confirms that dry-run reports without writing. Entire's Codex import is
+experimental and may change; unsupported/missing CLI, inventory errors, and
+no-match results are reported as unknown rather than exhaustive missing or
+unlinked claims. The dry-run currently has a limited session age window. Scout
+never runs the actual import, attach, resume, push, checkout, or switch commands.
 
 With multiple explicitly supplied session IDs, the default is compact titled
 sections in argument order; duplicate IDs are retained. Each section includes

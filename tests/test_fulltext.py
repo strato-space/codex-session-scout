@@ -230,6 +230,29 @@ class FullTextSearchTests(unittest.TestCase):
         self.assertEqual(seen, [newer_id, older_id])
         self.assertEqual([row["id"] for row in records], seen)
 
+    def test_all_source_fulltext_uses_ascending_path_for_equal_mtimes(self):
+        first_id = "10101010-1010-4010-8010-101010101010"
+        second_id = "20202020-2020-4020-8020-202020202020"
+        first = self.write_session(self.archived, first_id, "tie marker")
+        second = self.write_session(self.live, second_id, "tie marker")
+        same_stamp = time.time() - 3600
+        os.utime(first, (same_stamp, same_stamp))
+        os.utime(second, (same_stamp, same_stamp))
+
+        seen = []
+        SCOUT.collect_sessions(
+            source="all", include_untitled=True, query=None, regexes=[], cwd_query=None,
+            cwd_regexes=[], repo_query=None, repo_regexes=[], fulltext_query="tie marker",
+            fulltext_regexes=[], now=self.NOW, running_window_seconds=300,
+            fulltext_timeout=180, on_match=lambda row: seen.append(row["id"]),
+        )
+
+        self.assertEqual(seen, [first_id, second_id])
+        candidates = list(SCOUT.iter_newest_first_session_paths(
+            [("archived", self.archived), ("live", self.live)], deadline=None,
+        ))
+        self.assertEqual([str(path) for _, path in candidates], sorted((str(first), str(second))))
+
     def test_all_source_timeout_preserves_streamed_results_and_advises_narrowing(self):
         parser = SCOUT.build_parser()
         match_id = "14141414-1414-4414-8414-141414141414"
