@@ -288,6 +288,8 @@ uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcri
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --message MESSAGE_ID --format json
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --format compact
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --git-commands all --repository-activity none
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --beads-commands all
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --session-header none
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --comment-text none
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID OTHER_SESSION_ID
 ```
@@ -300,6 +302,7 @@ Use the read-only `changes` view for exact session/commit evidence:
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout changes SESSION_ID
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout changes SESSION_ID OTHER_SESSION_ID --format json
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout changes SESSION_ID --commit FULL_OR_ABBREVIATED_SHA --repo /path/to/repo
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout changes SESSION_ID --repo /path/to/repo --entire
 ```
 
 `direct` links require a recognized exact session trailer in local commit history
@@ -318,6 +321,13 @@ logged command runs, repo mutates, or data uploads. The view gives diff-stat, no
 a full patch. Git inspections disable lazy promisor fetches and all Git
 transports; missing objects remain unknown with an incomplete-coverage gap.
 Missing or ambiguous evidence remains unknown with a gap.
+Optional `--entire` requires explicit `--repo`. It reads filtered Entire
+checkpoint inventory and uses `entire import codex --dry-run --session ID` only
+when installed help confirms non-writing behavior. Entire's Codex import is
+experimental and may change; unsupported/absent CLI, errors, and no-match
+results remain unknown, including because dry-run has a limited session age
+window. Scout never invokes import without `--dry-run`, attach, resume, push,
+checkout, or switch operations.
 
 Use `overview` when the user wants the first/final pair for a main session and
 its direct or nested subagents in one result:
@@ -480,8 +490,15 @@ attachment, which the transcript reader does not extract. Malformed event counts
 go to stderr.
 
 Omitted `--format` defaults to compact; `--compact` is an explicit alias. Use
-`--format json` or `--format jsonl` to preserve the established machine-readable
-transcript-record schema. Compact prints `---USER` / `---AGENT`, followed by
+`--format json` or `--format jsonl` to preserve dialogue-record objects and the
+outer list/line-stream form while appending typed `record_kind=activity_event`
+rows for Git, hosted repository, and Beads activity, plus typed
+`record_kind=coverage_warning` rows for incomplete/opaque coverage with a family
+label when known. Activity rows preserve full
+session/invocation/effective cwd, target identity, source refs, actor, and result
+fields independent of compact cwd suppression. An empty-dialogue session gets a
+`record_kind=session_context` row for session cwd/source provenance. Family
+`none` settings suppress those activity rows. Compact prints `---USER` / `---AGENT`, followed by
 separate `---GIT-COMMANDS` and `---REPOSITORY-ACTIVITY` blocks when evidence is
 recorded. Use `--git-commands {none,summary,all}` (default `summary`) for no
 Git activity, known state-changing Git invocations, or all recognized Git
@@ -490,6 +507,26 @@ for hosted issue, pull-request, and comment events from recorded GitHub
 connector calls or supported `gh` CLI commands; `all` also includes recognized
 reads. `--comment-text {none,summary,full}` hides, previews, or explicitly shows
 comment text; credential-like values remain redacted in every mode.
+`--beads-commands {none,summary,all}` (default `summary`) emits recorded Beads
+task commands separately in `---BEADS-COMMANDS`; `all` additionally includes
+recognized read-only commands. Store/project identity is resolved only from an
+explicit `bd --db` or the recorded invocation/command cwd under `.beads`, not
+from session cwd alone. Requesting speaker, executing tool, and recorded Beads
+actor remain distinct. “None observed” is not proof of “not used”; incomplete
+or opaque logs report usage unknown with a coverage warning.
+Compact transcript output begins with `---SESSION`;
+`--session-header {none,summary}` (default `summary`) hides or includes this compact-only metadata.
+It uses explicit session ID, transcript path, session cwd, start time/basis,
+recorded title/repository/agent type, and live/archive origin fields. Recorded
+session metadata timestamps are timezone-qualified; when unavailable, a labeled
+file-mtime fallback or `unknown` is shown. The process cwd is never substituted
+for missing session cwd, and recorded `file://` paths are normalized locally.
+For Git and Beads event rows, normalized `invocation-cwd` is omitted when it
+matches the header's `session-cwd`; different or unknown invocation cwd is shown,
+and `--session-header none` makes every event show invocation cwd. Missing cwd
+is `unknown` with a coverage warning, not copied from the session. A simple,
+unambiguous shell `cd`/`pushd` is separately labeled `effective-cwd`; explicit
+Git/Beads target overrides remain visible independently of this suppression.
 Git actors are distinct: `requested-by` is the recorded requesting speaker,
 `executor` is the recorded tool, and `recorded-git-author` appears only when
 author metadata is present in recorded output; missing actors display `unknown`.

@@ -169,7 +169,7 @@ def looks_like_local_path(value: object) -> bool:
     if not isinstance(value, str):
         return False
     value = value.strip()
-    return value.startswith("/") and len(value) > 1
+    return (value.startswith("/") and len(value) > 1) or value.startswith("file://")
 
 
 def find_path_hint(node: object) -> str:
@@ -666,7 +666,7 @@ def run_search(args) -> int:
 def iter_newest_first_session_paths(
     source_roots: list[tuple[str, Path]], deadline: float | None, on_error=None,
 ):
-    """Enumerate and heap-order candidate sessions with periodic deadline checks."""
+    """Order candidates by descending file mtime, then ascending path on ties."""
     candidates = []
     suffixes = (".jsonl", ".jsonl.gz", ".jsonl.zst")
     visited = 0
@@ -957,6 +957,8 @@ def build_index_only_record(session_id: str, entry: dict[str, str]) -> dict | No
         "preview": "",
         "cwd": "",
         "repo": "",
+        "title": "",
+        "start_time_source": None,
         "agent_type": "",
         "agent_nickname": "",
         "source": "index",
@@ -1677,7 +1679,7 @@ def _shell_invocation(command: object) -> tuple[str | None, list[str], str | Non
         argv = []
         # A leading simple `cd DIR && git ...` is sufficiently explicit to
         # preserve the command-level cwd. Do not parse shell pipelines or lists.
-        match = re.fullmatch(r"\s*(?:cd|pushd)\s+(?P<dir>[^;&|]+?)\s*&&\s*(?P<cmd>(?:git|gh)(?:\s+.*)?)\s*", text)
+        match = re.fullmatch(r"\s*(?:cd|pushd)\s+(?P<dir>[^;&|]+?)\s*&&\s*(?P<cmd>(?:git|gh|bd)(?:\s+.*)?)\s*", text)
         if match:
             try:
                 path_parts = shlex.split(match.group("dir"))
@@ -1696,7 +1698,7 @@ def _shell_invocation(command: object) -> tuple[str | None, list[str], str | Non
             return text, [], None
     else:
         return None, [], None
-    if not argv or Path(argv[0]).name not in {"git", "gh"}:
+    if not argv or Path(argv[0]).name not in {"git", "gh", "bd"}:
         return text, [], None
     return text, argv, None
 
@@ -2008,6 +2010,136 @@ def _github_cli_activity(argv: list[str]) -> dict | None:
     return None
 
 
+def _beads_cli_activity(argv: list[str]) -> dict | None:
+    """Classify recorded `bd` commands without executing or inferring their effects."""
+    if not argv or Path(argv[0]).name != "bd":
+        return None
+    args = argv[1:]
+    db = None
+    for i, value in enumerate(args):
+        if value == "--db" and i + 1 < len(args):
+            db = args[i + 1]
+        elif value.startswith("--db="):
+            db = value.split("=", 1)[1]
+    positional = _beads_positionals(argv)
+    operation = positional[0] if positional else "unknown"
+    if operation == "comments":
+        if len(positional) > 1 and positional[1] == "add":
+            operation = "comment"
+            task_index = 2
+        elif len(positional) > 1 and positional[1] in {"list", "show"}:
+            operation = "comments-read"
+            task_index = 2
+        elif len(positional) > 1:
+            operation = "comments-read"
+            task_index = 1
+        else:
+            return None
+    else:
+        task_index = 1
+        if operation == "comment" and len(positional) > 1 and positional[1] == "add":
+            operation = "comment-add"
+            task_index = 2
+        elif operation == "comment":
+            task_index = 1
+    if operation in {"dep", "dependency", "label"} and len(positional) > 1:
+        operation = operation + "-" + positional[1]
+        task_index = 2
+    task = positional[task_index] if len(positional) > task_index and not operation.startswith(("create", "list", "ready", "show", "search", "sync", "doctor")) else None
+    mutating_ops = {"create", "update", "close", "reopen", "comment", "comment-add", "dep", "dependency", "label", "priority", "assign", "owner", "status"}
+    compound_mutations = {"dep-add", "dep-remove", "dependency-add", "dependency-remove", "label-add", "label-remove"}
+    if operation not in mutating_ops and operation not in compound_mutations and operation not in {"list", "ready", "show", "search", "sync", "doctor", "comments-read"}:
+        return None
+    mutating = operation in mutating_ops or operation in {"dep-add", "dep-remove", "dependency-add", "dependency-remove", "label-add", "label-remove"}
+    normalized_operation = "comment" if operation == "comment-add" else operation
+    return {"operation": normalized_operation, "task_id": task, "db": db,
+            "mutating": mutating, "command": argv, "comment": _beads_comment_argument(argv, operation)}
+
+
+def _beads_comment_argument(argv: list[str], operation: str | None = None) -> str | None:
+    """Extract only explicit comment text arguments from a recorded bd invocation."""
+    for index, value in enumerate(argv):
+        if value in {"--text", "--comment", "--body", "--message", "-m"} and index + 1 < len(argv):
+            return argv[index + 1]
+        if value.startswith(("--text=", "--comment=", "--body=", "--message=")):
+            return value.split("=", 1)[1]
+    if operation in {"comment", "comment-add"}:
+        positional = _beads_positionals(argv)
+        if "comments" in positional:
+            index = positional.index("comments") + 3
+        else:
+            index = positional.index("comment") + (3 if positional[positional.index("comment") + 1:positional.index("comment") + 2] == ["add"] else 2)
+        return positional[index] if len(positional) > index else None
+    return None
+
+
+def _beads_positionals(argv: list[str]) -> list[str]:
+    """Remove recognized option/value pairs so global and command options don't become IDs."""
+    value_options = {"--db", "--actor", "--author", "-a", "--text", "--comment", "--body", "--message", "-m"}
+    positional = []
+    index = 1
+    while index < len(argv):
+        value = argv[index]
+        if value in value_options:
+            index += 2
+            continue
+        if value.startswith(tuple(option + "=" for option in value_options)):
+            index += 1
+            continue
+        if not value.startswith("-"):
+            positional.append(value)
+        index += 1
+    return positional
+
+
+def _beads_safe_command(argv: list[str], comment_text: str | None) -> str:
+    """Render a recorded command with comment bodies removed and credentials redacted."""
+    tokens = list(argv)
+    comment_index = next((index for index, value in enumerate(tokens) if value in {"comment", "comments"}), None)
+    if comment_index is not None:
+        positional_after = 0
+        index = comment_index + 1
+        while index < len(tokens):
+            value = tokens[index]
+            if value in {"--author", "-a", "--actor", "--db"}:
+                index += 2
+                continue
+            if value in {"--text", "--comment", "--body", "--message", "-m"}:
+                if index + 1 < len(tokens):
+                    tokens[index + 1] = "[comment text omitted]"
+                index += 2
+                continue
+            if value.startswith(("--text=", "--comment=", "--body=", "--message=")):
+                tokens[index] = value.split("=", 1)[0] + "=[comment text omitted]"
+            elif not value.startswith("-"):
+                positional_after += 1
+                # First positional after verb is task ID; following positional text is comment content.
+                if (tokens[comment_index] == "comment" and positional_after >= 2) or (tokens[comment_index] == "comments" and positional_after >= 3):
+                    tokens[index] = "[comment text omitted]"
+            index += 1
+    return redact_log_detail(shlex.join(tokens))
+
+
+def _beads_project_identity(invocation_cwd: str | None, command_cwd: str | None, db: str | None) -> tuple[str | None, str | None]:
+    """Resolve only explicit bd database paths or a .beads ancestor of event cwd."""
+    from pathlib import Path
+    base = Path(command_cwd or invocation_cwd).expanduser() if (command_cwd or invocation_cwd) else None
+    if db:
+        path = Path(db).expanduser()
+        if not path.is_absolute():
+            if base is None:
+                return str(path), None
+            path = base / path
+        return str(path.resolve(strict=False)), str(path.resolve(strict=False).parent)
+    if base is None:
+        return None, None
+    base = base.resolve(strict=False)
+    for candidate in (base, *base.parents):
+        if (candidate / ".beads").exists():
+            return str(candidate / ".beads" / "beads.db"), str(candidate)
+    return None, None
+
+
 def _explicit_result_status(values: list[object]) -> str | None:
     statuses = []
     for value in values:
@@ -2074,16 +2206,20 @@ def _recorded_git_author(values: list[object], verb: str | None = None,
 
 
 def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
-                         include_all_hosted: bool = False) -> tuple[list[dict], list[dict], list[str]]:
+                         include_all_hosted: bool = False, include_all_beads: bool = False) -> tuple[list[dict], list[dict], list[dict], list[str]]:
     """Project only explicitly recorded root-session Git and GitHub tool events."""
     groups: dict[str, dict] = {}
     warnings = []
+    beads_coverage_unknown = False
     try:
         with open_transcript_text(path) as stream:
             for line_number, line in enumerate(stream, 1):
+                if "encrypted_content" in line:
+                    beads_coverage_unknown = True
                 try:
                     event = json.loads(line)
                 except (ValueError, TypeError):
+                    beads_coverage_unknown = True
                     continue
                 if not isinstance(event, dict):
                     continue
@@ -2133,9 +2269,9 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
                         )
                     })
     except (OSError, EOFError, subprocess.SubprocessError) as exc:
-        return [], [], [f"Activity evidence unavailable: {redact_log_detail(exc, 200)}"]
+        return [], [], [], [f"Activity evidence unavailable: {redact_log_detail(exc, 200)}; Beads usage is unknown."]
 
-    git_events, hosted_events = [], []
+    git_events, hosted_events, beads_events = [], [], []
     git_root_cache = {}
     for trace in groups.values():
         cross_turn_reuse = len(trace["turn_ids"]) > 1
@@ -2164,6 +2300,12 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
         raw_command, argv, raw_command_cwd = _shell_invocation(command)
         git = _git_details(argv, invocation_cwd, raw_command_cwd, git_root_cache) if argv else None
         hosted_cli = _github_cli_activity(argv) if argv else None
+        beads_cli = _beads_cli_activity(argv) if argv else None
+        bd_attempt = bool((argv and Path(argv[0]).name == "bd") or
+                          (isinstance(raw_command, str) and re.search(r"(?:^|[;&|]\s*)(?:[^\s;&|]+/)?bd(?:\s|$)", raw_command)))
+        if bd_attempt and beads_cli is None:
+            beads_coverage_unknown = True
+            warnings.append(f"Unclassified Beads command at {trace['call_id'] or 'line:'+str(min(trace['lines']))}; Beads coverage is incomplete.")
         results = [] if cross_turn_reuse else trace["function_outputs"] + trace["command_executions"]
         serialized_outputs = [] if cross_turn_reuse else [json.dumps(value, sort_keys=True, ensure_ascii=False, default=str) for value in trace["function_outputs"]]
         output_conflict = len(set(serialized_outputs)) > 1
@@ -2183,6 +2325,42 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
             cross_turn_reuse or len(unique_codes) > 1 or len(unique_statuses) > 1 or output_conflict
             or (code is not None and ((code == 0 and status_failed) or (code != 0 and status_success)))
         )
+        if beads_cli and (beads_cli["mutating"] or include_all_beads):
+            db, project_root = _beads_project_identity(invocation_cwd, _local_path(raw_command_cwd, invocation_cwd) if raw_command_cwd else None, beads_cli.get("db"))
+            output_values = [] if output_conflict or cross_turn_reuse else trace["function_outputs"] + [item.get("aggregated_output") for item in trace["command_executions"]]
+            title = actor = comment = None
+            changed = {}
+            for value in output_values:
+                parsed = value
+                if isinstance(value, str):
+                    try: parsed = json.loads(value)
+                    except (ValueError, TypeError): parsed = None
+                if isinstance(parsed, dict):
+                    title = title or parsed.get("title")
+                    actor = actor or parsed.get("actor") or parsed.get("created_by")
+                    comment = comment or parsed.get("comment") or parsed.get("text")
+                    if isinstance(parsed.get("changes"), dict): changed.update(parsed["changes"])
+            title = title or args.get("title")
+            actor = actor or args.get("actor") or args.get("created_by")
+            comment = comment or args.get("comment") or args.get("text") or beads_cli.get("comment")
+            beads_events.append({"timestamp": trace["source_refs"][0].get("timestamp"), "session_id": session_id,
+                "line": min(trace["lines"]), "event_id": trace["source_refs"][0].get("event_id"), "call_id": trace["call_id"],
+                "command": _beads_safe_command(argv, comment) if beads_cli["operation"] == "comment" else redact_log_detail(raw_command),
+                "attempt": "recorded", "session_cwd": session_cwd, "invocation_cwd": invocation_cwd,
+                "command_cwd": _local_path(raw_command_cwd, invocation_cwd) if raw_command_cwd else invocation_cwd,
+                "effective_cwd": _local_path(raw_command_cwd, invocation_cwd) if raw_command_cwd else None,
+                "db": db, "project_root": project_root, "operation": beads_cli["operation"], "task_id": beads_cli["task_id"],
+                "title": title, "changed": changed, "comment": comment, "actor": actor,
+                "requested_by": trace["requested_by"] or "unknown", "executor": tool_name or "unknown",
+                "exit_code": code, "status": status, "result_conflict": result_conflict,
+                "recorded_exit_codes": unique_codes, "recorded_statuses": unique_statuses,
+                "confirmation": "unknown" if cross_turn_reuse or result_conflict or (code is None and not status) else ("failed" if (code not in (None, 0) or status_failed) else "recorded-result")})
+            if not db:
+                warnings.append(f"Beads call {trace['call_id'] or 'line:'+str(min(trace['lines']))} has no resolvable store/project from recorded event cwd or --db; identity is unknown.")
+            if not invocation_cwd:
+                warnings.append(f"Beads call {trace['call_id'] or 'line:'+str(min(trace['lines']))} has unknown invocation cwd.")
+            if beads_cli.get("operation") == "comment" and comment is None:
+                warnings.append(f"Beads comment call {trace['call_id'] or 'line:'+str(min(trace['lines']))} has no recorded comment body.")
         if git:
             git_events.append({
                 "timestamp": trace["source_refs"][0].get("timestamp"), "session_id": session_id,
@@ -2191,6 +2369,7 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
                 "line": min(trace["lines"]), "source_refs": trace["source_refs"],
                 "command": redact_log_detail(raw_command), "session_cwd": session_cwd,
                 "invocation_cwd": git["invocation_cwd"], "command_cwd": git["command_cwd"],
+                "effective_cwd": _local_path(raw_command_cwd, invocation_cwd) if raw_command_cwd else None,
                 "explicit_git_c": git["explicit_git_c"], "explicit_git_dir": git["explicit_git_dir"],
                 "explicit_work_tree": git["explicit_work_tree"], "target": git["target"],
                 "repo_root": git["repo_root"], "verb": git["verb"], "summary": git["summary"],
@@ -2204,6 +2383,8 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
                 warnings.append(f"Git call {trace['call_id'] or 'line:'+str(min(trace['lines']))} has no recorded invocation cwd; target repository remains unknown.")
             elif not git["repo_root"]:
                 warnings.append(f"Git call {trace['call_id'] or 'line:'+str(min(trace['lines']))} repository root could not be resolved from recorded local evidence.")
+            if not git["invocation_cwd"]:
+                warnings.append(f"Git call {trace['call_id'] or 'line:'+str(min(trace['lines']))} has unknown invocation cwd.")
 
         action_name = _connector_name(tool_name)
         action = _GITHUB_TOOL_ACTIONS.get(action_name) if action_name else None
@@ -2290,7 +2471,9 @@ def _transcript_activity(path: Path, session_id: str, session_cwd: str | None,
                 "exit_code": code,
                 "confirmation": "unknown" if cross_turn_reuse else ("recorded-url" if ((hosted_cli.get("url") if hosted_cli else None) or result_url) else "unknown"),
             })
-    return git_events, hosted_events, warnings
+    if beads_coverage_unknown:
+        warnings.append("Beads usage unknown: transcript activity coverage is incomplete, opaque, or unclassified; some Beads evidence may be unavailable.")
+    return git_events, hosted_events, beads_events, warnings
 
 
 _COMMIT_SHA_RE = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])")
@@ -2604,8 +2787,109 @@ def _commit_trailer_links(root: str, session_ids: set[str], limit: int = 5000) -
     return matches, warning
 
 
+_ENTIRE_DRY_RUN_RE = re.compile(
+    r"Would import\s+(\d+)\s+turn\(s\)\s+from\s+(\d+)\s+session\(s\)\s+\((\d+)\s+already imported\)",
+    re.IGNORECASE,
+)
+
+
+def _entire_run(binary: str, args: list[str], repo: str, timeout: int = 30) -> tuple[int, str, str]:
+    """Run only an explicitly read-only Entire command in the selected repo."""
+    try:
+        result = subprocess.run([binary, *args], cwd=repo, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=timeout, check=False)
+        return result.returncode, result.stdout, result.stderr
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, "", str(exc)
+
+
+def _entire_audit(repo: str, session_ids: list[str], captured_ids: set[str] | None = None) -> dict:
+    """Compare selected local session IDs only through Entire's read-only list and dry-run interfaces."""
+    binary = shutil.which("entire")
+    captured_ids = set(session_ids) if captured_ids is None else captured_ids
+    result = {"status": "unknown", "repo": repo, "version": None,
+              "source_counts": {"local_captured": len(captured_ids), "checkpoint_inventory_records": 0,
+                                "dry_run_eligible_sessions": 0, "dry_run_eligible_turns": 0,
+                                "dry_run_already_imported": 0}, "sessions": [], "coverage": []}
+    if not binary:
+        result["status"] = "unavailable"
+        result["coverage"].append("Entire CLI not installed; import/inventory state is unknown.")
+        result["sessions"] = [{"session_id": sid, "captured": sid in captured_ids, "imported": None,
+                               "eligible": None, "unlinked": None, "missing": None, "unknown": True,
+                               "evidence": "Entire CLI unavailable"} for sid in session_ids]
+        return result
+    code, help_text, error = _entire_run(binary, ["import", "codex", "--help"], repo, timeout=10)
+    if code != 0 or "--dry-run" not in help_text or "without writing" not in help_text.casefold():
+        result["status"] = "unsupported"
+        result["coverage"].append("Installed Entire version does not confirm the supported non-writing Codex dry-run; no import command was run.")
+        if error: result["coverage"].append(redact_log_detail(error, 300))
+        result["sessions"] = [{"session_id": sid, "captured": sid in captured_ids, "imported": None,
+                               "eligible": None, "unlinked": None, "missing": None, "unknown": True,
+                               "evidence": "Codex dry-run unsupported or unconfirmed"} for sid in session_ids]
+        return result
+    version_code, version_text, _ = _entire_run(binary, ["version"], repo, timeout=10)
+    if version_code == 0:
+        result["version"] = redact_log_detail(version_text.strip(), 160)
+    result["status"] = "available"
+    for session_id in session_ids:
+        check_code, inventory_text, check_error = _entire_run(
+            binary, ["checkpoint", "list", "--json", "--session", session_id], repo, timeout=20)
+        checkpoint_matches = []
+        if check_code == 0:
+            try:
+                records = json.loads(inventory_text)
+                if isinstance(records, list):
+                    result["source_counts"]["checkpoint_inventory_records"] += len(records)
+                    for record in records:
+                        if not isinstance(record, dict): continue
+                        linked_ids = record.get("session_ids") or ([record.get("session_id")] if record.get("session_id") else [])
+                        if session_id in {str(value) for value in linked_ids}:
+                            checkpoint_matches.append(record)
+            except (TypeError, ValueError):
+                check_error = "checkpoint inventory was not valid JSON"
+        else:
+            check_error = check_error or f"checkpoint inventory exited {check_code}"
+        dry_code, dry_text, dry_error = _entire_run(
+            binary, ["import", "codex", "--dry-run", "--session", session_id], repo, timeout=30)
+        match = _ENTIRE_DRY_RUN_RE.search(dry_text) if dry_code == 0 else None
+        if match:
+            turns, candidate_sessions, imported_count = (int(value) for value in match.groups())
+            result["source_counts"]["dry_run_eligible_sessions"] += candidate_sessions
+            result["source_counts"]["dry_run_eligible_turns"] += turns
+            result["source_counts"]["dry_run_already_imported"] += imported_count
+            imported = bool(checkpoint_matches or imported_count)
+            eligible = bool(candidate_sessions and turns)
+            evidence = f"dry-run: {turns} turns, {candidate_sessions} session(s), {imported_count} already imported"
+            unknown = False
+            if not checkpoint_matches and candidate_sessions == 0:
+                imported = None
+                eligible = None
+                unknown = True
+        else:
+            imported = True if checkpoint_matches else None
+            eligible = None
+            evidence = "dry-run result unavailable or unparseable"
+            unknown = True
+            if dry_error: result["coverage"].append(f"{session_id}: {redact_log_detail(dry_error, 300)}")
+            elif dry_code: result["coverage"].append(f"{session_id}: dry-run exited {dry_code}")
+            if check_error: result["coverage"].append(f"{session_id}: {redact_log_detail(check_error, 300)}")
+        if not checkpoint_matches and match and int(match.group(2)) == 0:
+            # Entire only considers recent Codex sessions; absence is not proof of missing history.
+            unknown = True
+            result["coverage"].append(f"{session_id}: no matching checkpoint; Entire dry-run has an age limit, so missing/unlinked status is unknown.")
+        result["sessions"].append({"session_id": session_id, "captured": session_id in captured_ids,
+            "imported": imported, "eligible": eligible,
+            "unlinked": (True if eligible and imported is False else (False if imported is True else None)),
+            "missing": None, "unknown": unknown,
+            "checkpoint_count": len(checkpoint_matches), "evidence": evidence})
+    return result
+
+
 def run_changes(args: argparse.Namespace) -> int:
     session_ids = args.session_id
+    if getattr(args, "entire", False) and not args.repo:
+        print("changes: --entire requires an explicit --repo; no repository is inferred for Entire.", file=sys.stderr)
+        return 2
     for sha in args.commit:
         if not re.fullmatch(r"(?i)[0-9a-f]{7,40}", sha):
             print(f"changes: invalid commit ID {sha!r}; expected 7-40 hexadecimal characters", file=sys.stderr)
@@ -2752,6 +3036,9 @@ def run_changes(args: argparse.Namespace) -> int:
             session["association"] = "linked"
 
     report = {"sessions": sessions, "scope": "read-only local Git history; no association by time, prose, or session cwd"}
+    if getattr(args, "entire", False) and selected_root:
+        report["entire"] = _entire_audit(selected_root, session_ids,
+            captured_ids={session["session_id"] for session in sessions if session.get("path")})
     if args.format == "json":
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
@@ -2780,14 +3067,64 @@ def run_changes(args: argparse.Namespace) -> int:
                 print(f"  GAP {redact_log_detail(gap, 500)}")
             if not session.get("evidence") and not session.get("links"):
                 print("  No exact commit linkage evidence recorded.")
+        if "entire" in report:
+            entire = report["entire"]
+            print(f"ENTIRE [{entire['status']}] repo={redact_log_detail(entire.get('repo') or 'unknown', 500)} version={redact_log_detail(entire.get('version') or 'unknown', 160)}")
+            counts = entire["source_counts"]
+            print("  source-counts=" + ", ".join(f"{key}={value}" for key, value in counts.items()))
+            for item in entire.get("sessions", []):
+                print(f"  {redact_log_detail(item['session_id'], 120)} captured={item['captured']} imported={item['imported']} eligible={item['eligible']} unlinked={item['unlinked']} missing={item['missing']} unknown={item['unknown']} evidence={redact_log_detail(item['evidence'], 300)}")
+            for warning in entire.get("coverage", []):
+                print("  COVERAGE " + redact_log_detail(warning, 500))
     return 1 if errors else 0
 
 
 def compact_transcript(records: list[dict], *, git_events: list[dict] | None = None,
                        hosted_events: list[dict] | None = None,
+                       beads_events: list[dict] | None = None, beads_usage_unknown: bool = False,
+                       session_header: dict | None = None, session_header_mode: str = "summary",
                        comment_text: str = "summary", warnings: list[str] | None = None) -> str:
     """Render dialogue and optionally sourced activity in separate blocks."""
     blocks = []
+    if session_header_mode != "none":
+        header = session_header or {}
+        started = header.get("started_at")
+        time_basis = header.get("start_time_source") or "unknown"
+        if started is None and header.get("path"):
+            try:
+                started = datetime.fromtimestamp(Path(header["path"]).stat().st_mtime, tz=timezone.utc)
+                time_basis = "file-mtime-fallback"
+            except OSError:
+                started = None
+        if isinstance(started, datetime):
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+                time_basis = time_basis + "-assumed-UTC"
+            started_text = started.isoformat()
+        else:
+            started_text = "unknown"
+        path = str(header.get("path") or "unknown")
+        cwd = _local_path(header.get("cwd")) or "unknown"
+        origin = header.get("origin") or "unknown"
+        fields = [f"session-id={redact_log_detail(header.get('id') or 'unknown', 200)}",
+                  f"transcript-path={redact_log_detail(path, 1000)}",
+                  f"session-cwd={redact_log_detail(cwd, 1000)}",
+                  f"session-started-at={redact_log_detail(started_text, 120)}",
+                  f"start-time-basis={redact_log_detail(time_basis, 120)}",
+                  f"source-origin={redact_log_detail(origin, 100)}"]
+        for key in ("title", "repo", "agent_type"):
+            fields.append(f"{key.replace('_', '-') }={redact_log_detail(header.get(key) or 'unknown', 500)}")
+        blocks.append("---SESSION\n" + "\n".join(fields))
+    def compact_cwd_fields(item: dict) -> list[str]:
+        session_cwd = _local_path(item.get("session_cwd"))
+        invocation_cwd = _local_path(item.get("invocation_cwd"))
+        show_invocation = session_header_mode == "none" or not session_cwd or not invocation_cwd or session_cwd != invocation_cwd
+        fields = [f"session-cwd={redact_log_detail(session_cwd or 'unknown', 500)}"]
+        if show_invocation:
+            fields.append(f"invocation-cwd={redact_log_detail(invocation_cwd or 'unknown', 500)}")
+        if item.get("effective_cwd"):
+            fields.append(f"effective-cwd={redact_log_detail(_local_path(item['effective_cwd']) or 'unknown', 500)}")
+        return fields
     for record in records:
         status = record["association"]
         user_text = record["text"] or "[No extracted text; attachment may be present.]"
@@ -2846,10 +3183,8 @@ def compact_transcript(records: list[dict], *, git_events: list[dict] | None = N
                 fields.append("result=unknown")
             if item.get("result_conflict"):
                 fields.append("result_conflict=true")
-            fields.extend([f"session-cwd={redact_log_detail(item.get('session_cwd') or 'unknown', 500)}",
-                           f"invocation-cwd={redact_log_detail(item.get('invocation_cwd') or 'unknown', 500)}",
-                           f"command-cwd={redact_log_detail(item.get('command_cwd') or 'unknown', 500)}",
-                           f"repo-root={redact_log_detail(item.get('repo_root') or 'unknown', 500)}"])
+            fields.extend(compact_cwd_fields(item))
+            fields.append(f"repo-root={redact_log_detail(item.get('repo_root') or 'unknown', 500)}")
             for key, label in (("explicit_git_c", "git-C"), ("explicit_git_dir", "git-dir"), ("explicit_work_tree", "work-tree")):
                 if item.get(key):
                     fields.append(f"{label}={redact_log_detail(item[key], 500)}")
@@ -2896,9 +3231,74 @@ def compact_transcript(records: list[dict], *, git_events: list[dict] | None = N
                 text = redact_log_detail(body, 280) if comment_text == "summary" else redact_log_detail(body, 1000000000)
                 rendered.append(f"  comment: {text}")
         blocks.append("\n".join(rendered))
+    if beads_events is not None:
+        rendered = ["---BEADS-COMMANDS"]
+        if beads_usage_unknown:
+            rendered.append("- usage=unknown; coverage is incomplete or opaque")
+        elif not beads_events:
+            rendered.append("- none observed in readable local transcript; this does not confirm Beads was not used")
+        for item in beads_events or []:
+            fields = [f"line={item['line']}"]
+            for key, label in (("timestamp", "timestamp"), ("call_id", "call-id"), ("event_id", "event-id")):
+                if item.get(key): fields.append(f"{label}={redact_log_detail(item[key], 150)}")
+            fields.extend([f"store={redact_log_detail(item.get('db') or 'unknown', 500)}",
+                           f"project={redact_log_detail(item.get('project_root') or 'unknown', 500)}"])
+            fields.extend(compact_cwd_fields(item))
+            fields.extend([
+                           f"operation={redact_log_detail(item.get('operation') or 'unknown', 120)}",
+                           f"task={redact_log_detail(item.get('task_id') or 'unknown', 160)}",
+                           f"attempt={redact_log_detail(item.get('attempt') or 'unknown', 100)}",
+                           f"confirmation={item.get('confirmation') or 'unknown'}"])
+            statuses = item.get("recorded_statuses") or []
+            if len(statuses) > 1: fields.append("recorded-statuses=" + ",".join(redact_log_detail(s, 100) for s in statuses))
+            elif item.get("status") and (item.get("result_conflict") or item["status"].casefold() not in {"success", "succeeded", "completed", "complete"}): fields.append(f"status={redact_log_detail(item['status'], 100)}")
+            codes = item.get("recorded_exit_codes") or []
+            if len(codes) > 1: fields.append("recorded-exit-codes=" + ",".join(map(str, codes)))
+            elif item.get("exit_code") is not None and (item["exit_code"] != 0 or item.get("result_conflict")): fields.append(f"exit_code={item['exit_code']}")
+            if item.get("result_conflict"): fields.append("result_conflict=true")
+            rendered.append(f"- [{'; '.join(fields)}] requested-by={redact_log_detail(item.get('requested_by') or 'unknown', 120)} executor={redact_log_detail(item.get('executor') or 'unknown', 120)} beads-actor={redact_log_detail(item.get('actor') or 'unknown', 120)}")
+            if item.get("title"): rendered.append(f"  title: {redact_log_detail(item['title'], 300)}")
+            if item.get("changed"): rendered.append(f"  changed: {redact_log_detail(json.dumps(item['changed'], ensure_ascii=False), 1000)}")
+            comment = item.get("comment")
+            if comment is not None and comment_text != "none": rendered.append("  comment: " + (redact_log_detail(comment, 280) if comment_text == "summary" else redact_log_detail(comment, 1000000000)))
+            rendered.append(f"  command: {redact_log_detail(item['command'])}")
+        blocks.append("\n".join(rendered))
     if warnings:
         blocks.append("---COVERAGE-WARNINGS\n" + "\n".join(f"- {warning}" for warning in warnings))
     return "\n\n".join(blocks)
+
+
+def structured_transcript_records(records: list[dict], *, session_header: dict,
+                                  git_events: list[dict] | None = None,
+                                  hosted_events: list[dict] | None = None,
+                                  beads_events: list[dict] | None = None,
+                                  coverage_warnings: list[str] | None = None,
+                                  comment_text: str = "summary") -> list[dict]:
+    """Keep dialogue records intact and append typed activity rows with full cwd context."""
+    output = list(records)
+    if not output:
+        output.append({"record_kind": "session_context", "session_id": session_header.get("id"),
+                       "transcript_path": str(session_header.get("path") or "unknown"),
+                       "session_cwd": _local_path(session_header.get("cwd")),
+                       "source_origin": session_header.get("origin") or "unknown"})
+    for family, events in (("git", git_events or []), ("repository", hosted_events or []), ("beads", beads_events or [])):
+        for event in events:
+            item = dict(event)
+            if family == "repository" and item.get("comment_body") is not None:
+                item["comment_body"] = (None if comment_text == "none" else
+                    redact_log_detail(item["comment_body"], 280 if comment_text == "summary" else 1000000000))
+            if family == "beads" and item.get("comment") is not None:
+                item["comment"] = (None if comment_text == "none" else
+                    redact_log_detail(item["comment"], 280 if comment_text == "summary" else 1000000000))
+            output.append({"record_kind": "activity_event", "activity_family": family, **item})
+    for warning in coverage_warnings or []:
+        folded = warning.casefold()
+        family = ("beads" if "beads" in folded or "bd command" in folded else
+                  "git" if "git call" in folded or "git evidence" in folded else
+                  "repository" if "github" in folded or "repository" in folded else "unknown")
+        output.append({"record_kind": "coverage_warning", "activity_family": family,
+                       "warning": warning})
+    return output
 
 
 def agent_message_text(content: object) -> tuple[str, bool]:
@@ -3113,8 +3513,11 @@ def read_session_header(path: Path, source_name: str) -> dict:
                 header["agent_path"] = extract_agent_path(payload)
                 header["multi_agent_version"] = str(payload.get("multi_agent_version") or "")
                 header["started_at"] = parse_iso(payload.get("timestamp") or obj.get("timestamp") or "")
+                if header["started_at"] is not None:
+                    header["start_time_source"] = "session_meta"
                 header["cwd"] = find_path_hint(payload)
                 header["repo"] = derive_repo_hint(header["cwd"], payload.get("git"))
+                header["title"] = str(payload.get("title") or payload.get("thread_name") or payload.get("name") or "")
                 break
     except (OSError, EOFError, subprocess.SubprocessError):
         pass
@@ -4859,12 +5262,23 @@ def run_transcript(args: argparse.Namespace) -> int:
         # Fast overview: finals are retrieved only when messages are selected.
         records = [{k: v for k, v in record.items() if k != "final_answers"} for record in records]
     if args.format == "compact":
-        git_events, hosted_events, activity_warnings = _transcript_activity(
-            path, args.session_id, _local_path(read_session_header(path, args.source).get("cwd")),
+        session_header = read_session_header(path, args.source)
+        session_header["id"] = args.session_id
+        session_header["cwd"] = _local_path(session_header.get("cwd")) or ""
+        session_header["origin"] = "archived" if any(parent.name == "archived_sessions" for parent in path.parents) else "live"
+        if not session_header.get("title"):
+            try:
+                session_header["title"] = load_session_index_entries(build_source_roots(args.source)).get(args.session_id, {}).get("thread_name", "")
+            except (OSError, EOFError, subprocess.SubprocessError, RuntimeError):
+                session_header["title"] = ""
+        git_events, hosted_events, beads_events, activity_warnings = _transcript_activity(
+            path, args.session_id, session_header.get("cwd"),
             include_all_hosted=getattr(args, "repository_activity", "summary") == "all",
+            include_all_beads=getattr(args, "beads_commands", "summary") == "all",
         )
         git_mode = getattr(args, "git_commands", "summary")
         repo_mode = getattr(args, "repository_activity", "summary")
+        beads_mode = getattr(args, "beads_commands", "summary")
         if git_mode == "none":
             git_events = []
         elif git_mode == "summary":
@@ -4873,15 +5287,57 @@ def run_transcript(args: argparse.Namespace) -> int:
             hosted_events = []
         elif repo_mode == "summary":
             hosted_events = [event for event in hosted_events if event["operation"] != "fetch" and event["operation"] != "search"]
-        rendered = compact_transcript(records, git_events=git_events, hosted_events=hosted_events,
+        if beads_mode == "none": beads_events = None
+        rendered = compact_transcript(records, git_events=git_events, hosted_events=hosted_events, beads_events=beads_events,
+                                      beads_usage_unknown=any("Beads usage unknown" in warning for warning in activity_warnings),
+                                      session_header=session_header,
+                                      session_header_mode=getattr(args, "session_header", "summary"),
                                       comment_text=getattr(args, "comment_text", "summary"),
-                                      warnings=activity_warnings if git_mode != "none" or repo_mode != "none" else None)
+                                      warnings=activity_warnings if git_mode != "none" or repo_mode != "none" or beads_mode != "none" else None)
         if rendered:
             print(rendered)
     elif args.format == "json":
-        print(json.dumps(records, ensure_ascii=False, indent=2))
+        header = read_session_header(path, args.source)
+        header["id"] = args.session_id
+        header["cwd"] = _local_path(header.get("cwd")) or None
+        header["origin"] = "archived" if any(parent.name == "archived_sessions" for parent in path.parents) else "live"
+        git_events, hosted_events, beads_events, activity_warnings = _transcript_activity(
+            path, args.session_id, header.get("cwd"),
+            include_all_hosted=getattr(args, "repository_activity", "summary") == "all",
+            include_all_beads=getattr(args, "beads_commands", "summary") == "all")
+        if getattr(args, "git_commands", "summary") == "none": git_events = []
+        elif getattr(args, "git_commands", "summary") == "summary": git_events = [e for e in git_events if e["summary"]]
+        if getattr(args, "repository_activity", "summary") == "none": hosted_events = []
+        elif getattr(args, "repository_activity", "summary") == "summary": hosted_events = [e for e in hosted_events if e["operation"] not in ("fetch", "search")]
+        if getattr(args, "beads_commands", "summary") == "none": beads_events = []
+        if getattr(args, "beads_commands", "summary") == "none":
+            activity_warnings = [w for w in activity_warnings if "beads" not in w.casefold() and "bd command" not in w.casefold()]
+        structured = structured_transcript_records(records, session_header=header, git_events=git_events,
+            hosted_events=hosted_events, beads_events=beads_events,
+            coverage_warnings=activity_warnings,
+            comment_text=getattr(args, "comment_text", "summary"))
+        print(json.dumps(structured, ensure_ascii=False, indent=2))
     else:
-        for record in records:
+        header = read_session_header(path, args.source)
+        header["id"] = args.session_id
+        header["cwd"] = _local_path(header.get("cwd")) or None
+        header["origin"] = "archived" if any(parent.name == "archived_sessions" for parent in path.parents) else "live"
+        git_events, hosted_events, beads_events, activity_warnings = _transcript_activity(
+            path, args.session_id, header.get("cwd"),
+            include_all_hosted=getattr(args, "repository_activity", "summary") == "all",
+            include_all_beads=getattr(args, "beads_commands", "summary") == "all")
+        if getattr(args, "git_commands", "summary") == "none": git_events = []
+        elif getattr(args, "git_commands", "summary") == "summary": git_events = [e for e in git_events if e["summary"]]
+        if getattr(args, "repository_activity", "summary") == "none": hosted_events = []
+        elif getattr(args, "repository_activity", "summary") == "summary": hosted_events = [e for e in hosted_events if e["operation"] not in ("fetch", "search")]
+        if getattr(args, "beads_commands", "summary") == "none": beads_events = []
+        if getattr(args, "beads_commands", "summary") == "none":
+            activity_warnings = [w for w in activity_warnings if "beads" not in w.casefold() and "bd command" not in w.casefold()]
+        structured = structured_transcript_records(records, session_header=header, git_events=git_events,
+            hosted_events=hosted_events, beads_events=beads_events,
+            coverage_warnings=activity_warnings,
+            comment_text=getattr(args, "comment_text", "summary"))
+        for record in structured:
             print(json.dumps(record, ensure_ascii=False))
     return 0
 
@@ -4921,12 +5377,18 @@ def run_batch_transcript(args: argparse.Namespace, session_ids: list[str]) -> in
                         records = [record for record in records if record["id"] in requested]
                 if status == "ok":
                     header = read_session_header(path, args.source)
-                    git_events, hosted_events, activity_warnings = _transcript_activity(
+                    header["id"] = session_id
+                    header["cwd"] = _local_path(header.get("cwd")) or ""
+                    header["origin"] = "archived" if any(parent.name == "archived_sessions" for parent in path.parents) else "live"
+                    header["title"] = header.get("title") or title
+                    git_events, hosted_events, beads_events, activity_warnings = _transcript_activity(
                         path, session_id, _local_path(header.get("cwd")),
                         include_all_hosted=getattr(args, "repository_activity", "summary") == "all",
+                        include_all_beads=getattr(args, "beads_commands", "summary") == "all",
                     )
                     git_mode = getattr(args, "git_commands", "summary")
                     repo_mode = getattr(args, "repository_activity", "summary")
+                    beads_mode = getattr(args, "beads_commands", "summary")
                     if git_mode == "none":
                         git_events = []
                     elif git_mode == "summary":
@@ -4935,9 +5397,13 @@ def run_batch_transcript(args: argparse.Namespace, session_ids: list[str]) -> in
                         hosted_events = []
                     elif repo_mode == "summary":
                         hosted_events = [event for event in hosted_events if event["operation"] not in ("fetch", "search")]
-                    rendered = compact_transcript(records, git_events=git_events, hosted_events=hosted_events,
+                    if beads_mode == "none": beads_events = None
+                    rendered = compact_transcript(records, git_events=git_events, hosted_events=hosted_events, beads_events=beads_events,
+                                                  beads_usage_unknown=any("Beads usage unknown" in warning for warning in activity_warnings),
+                                                  session_header=header,
+                                                  session_header_mode=getattr(args, "session_header", "summary"),
                                                   comment_text=getattr(args, "comment_text", "summary"),
-                                                  warnings=activity_warnings if git_mode != "none" or repo_mode != "none" else None)
+                                                  warnings=activity_warnings if git_mode != "none" or repo_mode != "none" or beads_mode != "none" else None)
         except (OSError, EOFError, subprocess.SubprocessError, RuntimeError, ValueError, TypeError):
             status = "unreadable"
         failed = failed or status != "ok"
@@ -6309,11 +6775,15 @@ def build_parser() -> argparse.ArgumentParser:
     transcript_parser.add_argument("--compact", action="store_true",
                                    help="Shortcut for --format compact; compact is already the default.")
     transcript_parser.add_argument("--git-commands", choices=("none", "summary", "all"), default="summary",
-                                   help="Compact local Git activity: none, state-changing summary (default), or all recorded Git invocations.")
+                                   help="Compact local Git activity: none, state-changing summary (default), or all recorded invocations; omit invocation-cwd when it matches session-cwd.")
     transcript_parser.add_argument("--repository-activity", choices=("none", "summary", "all"), default="summary",
                                    help="Compact recorded GitHub repository activity: none, state-changing summary (default), or all recognized reads and writes.")
+    transcript_parser.add_argument("--beads-commands", choices=("none", "summary", "all"), default="summary",
+                                   help="Compact recorded Beads commands: none, state-changing summary (default), or all reads/writes; omit invocation-cwd when it matches session-cwd.")
+    transcript_parser.add_argument("--session-header", choices=("none", "summary"), default="summary",
+                                   help="Compact session metadata header: none or summary (default); none shows invocation cwd on each command.")
     transcript_parser.add_argument("--comment-text", choices=("none", "summary", "full"), default="summary",
-                                   help="Hosted (and future Beads) comment body: none, redacted bounded preview (default), or full redacted text.")
+                                   help="Hosted and Beads comment body: none, redacted bounded preview (default), or full redacted text.")
     transcript_parser.set_defaults(func=run_transcript)
 
     changes_parser = subparsers.add_parser(
@@ -6326,6 +6796,8 @@ def build_parser() -> argparse.ArgumentParser:
     changes_parser.add_argument("--commit", action="append", default=[], metavar="SHA",
                                 help="Add a user-selected commit link; repeatable. Only exact hexadecimal IDs are accepted.")
     changes_parser.add_argument("--repo", help="Explicit local Git repository for user-selected commits; never inferred from session cwd.")
+    changes_parser.add_argument("--entire", action="store_true",
+                                help="Compare selected session IDs with read-only Entire checkpoint inventory and confirmed `entire import codex --dry-run`; requires explicit --repo and never imports.")
     changes_parser.add_argument("--format", choices=("text", "json"), default="text")
     changes_parser.set_defaults(func=run_changes)
 
