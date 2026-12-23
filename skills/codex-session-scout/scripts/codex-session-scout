@@ -1181,14 +1181,8 @@ def collect_sessions(
             raise FullTextTimeout
         session_id_from_name = extract_id_from_filename(path.name)
         try:
-            path_stat = path.stat()
+            path.stat()
         except OSError:
-            continue
-        path_last_activity_at = datetime.fromtimestamp(path_stat.st_mtime, tz=timezone.utc)
-        path_live_seconds = (now - path_last_activity_at).total_seconds()
-        if active_within_seconds is not None and path_live_seconds > active_within_seconds:
-            continue
-        if status_filter == {"running"} and path_live_seconds > running_window_seconds:
             continue
         if indexed_candidate_ids is not None and session_id_from_name:
             if session_id_from_name in index_entries and session_id_from_name not in indexed_candidate_ids:
@@ -1197,6 +1191,11 @@ def collect_sessions(
         if not include_untitled and record["title"] == "(untitled session)":
             continue
         if not matches_query(record, query, regexes, cwd_query, cwd_regexes, repo_query, repo_regexes):
+            continue
+        live_seconds = (now - record["last_activity_at"]).total_seconds()
+        if active_within_seconds is not None and live_seconds > active_within_seconds:
+            continue
+        if status_filter == {"running"} and live_seconds > running_window_seconds:
             continue
         if fulltext_query or fulltext_regexes:
             path_resolved = path.resolve()
@@ -6611,11 +6610,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Filter by derived status. Repeatable.",
     )
-    list_parser.add_argument(
+    activity_window = list_parser.add_mutually_exclusive_group()
+    activity_window.add_argument(
         "--active-within",
         type=parse_duration,
+        default=None,
         metavar="DURATION",
-        help="Only keep sessions with live activity within the given duration, for example 15m or 24h.",
+        help="Only keep sessions with live activity within the given duration (ordinary list default: 7d; full-text default: all history).",
+    )
+    activity_window.add_argument(
+        "--all-history",
+        action="store_true",
+        help="Do not apply an activity-age filter to the selected source.",
     )
     list_parser.add_argument(
         "--running-window",
@@ -6907,6 +6913,10 @@ def run_list(args: argparse.Namespace) -> int:
             return 2
 
     now = datetime.now(timezone.utc)
+    has_fulltext_filter = bool(args.fulltext or args.fulltext_regex)
+    active_within_seconds = None if args.all_history else args.active_within
+    if active_within_seconds is None and not args.all_history and not has_fulltext_filter:
+        active_within_seconds = parse_duration("7d")
     status_filter = set(args.status) if args.status else None
     stream_all_fulltext = args.source == "all" and bool(args.fulltext or args.fulltext_regex)
     emitted = 0
@@ -6947,7 +6957,7 @@ def run_list(args: argparse.Namespace) -> int:
             now=now,
             running_window_seconds=args.running_window,
             status_filter=status_filter,
-            active_within_seconds=args.active_within,
+            active_within_seconds=active_within_seconds,
             fulltext_timeout=args.fulltext_timeout,
             on_match=emit_match if stream_all_fulltext else None,
         )
@@ -6974,11 +6984,11 @@ def run_list(args: argparse.Namespace) -> int:
     if args.status:
         allowed = set(args.status)
         records = [record for record in records if record["status"] in allowed]
-    if args.active_within is not None:
+    if active_within_seconds is not None:
         records = [
             record
             for record in records
-            if (now - record["last_activity_at"]).total_seconds() <= args.active_within
+            if (now - record["last_activity_at"]).total_seconds() <= active_within_seconds
         ]
 
     sort_records(records, args.sort)
@@ -7083,6 +7093,17 @@ def _recovery_turn_id(payload: dict) -> str | None:
     return turn.strip() if isinstance(turn, str) and turn.strip() else None
 
 
+def _recovery_error_text(raw_error: object) -> str:
+    """Return searchable text from structured errors without replacing raw evidence."""
+    if isinstance(raw_error, str):
+        return raw_error
+    if isinstance(raw_error, dict):
+        return "\n".join(_recovery_error_text(value) for value in raw_error.values())
+    if isinstance(raw_error, (list, tuple)):
+        return "\n".join(_recovery_error_text(value) for value in raw_error)
+    return "" if raw_error is None else str(raw_error)
+
+
 def recovery_evidence(path: Path, session_id: str) -> dict:
     """Scan recognized local turn terminals without inferring provider causes."""
     records: list[dict] = []
@@ -7117,11 +7138,35 @@ def recovery_evidence(path: Path, session_id: str) -> dict:
                 turn_id = _recovery_turn_id(payload)
                 if event_type in _RECOVERY_TURN_STARTS:
                     # A missing id invalidates current attribution rather than promoting the prior turn.
-                    current_turn = turn_id
-                    latest_turn = turn_id
+                    raw_session = raw.get("session_id")
+                    identity_matches = not raw_session or raw_session == session_id
+                    current_turn = turn_id if identity_matches else None
+                    latest_turn = turn_id if identity_matches else None
+                    if raw_session and not identity_matches:
+                        warnings.append(f"Record at line {line_number} names a different session; it is unassigned.")
+                    turn_for_record = turn_id if identity_matches else None
+                    records.append({
+                        "session_id": session_id, "session_path": str(path),
+                        "turn_id": turn_for_record,
+                        "relation": "unassigned" if not turn_for_record else "current",
+                        "source": "session_log", "line": line_number,
+                        "timestamp": raw.get("timestamp"), "event_type": event_type,
+                        "cause": "unknown", "raw_error": payload.get("error"),
+                        "http_status": None, "quota_reset_at": None, "raw_event": raw,
+                    })
                     continue
                 if event_type not in _KNOWN_RECOVERY_EVENT_TYPES:
                     unrecognized.add(event_type)
+                    raw_session = raw.get("session_id")
+                    unknown_turn = turn_id or current_turn
+                    matches = not raw_session or raw_session == session_id
+                    records.append({"session_id": session_id, "session_path": str(path),
+                                    "turn_id": unknown_turn if matches else None,
+                                    "relation": "unassigned", "source": "session_log",
+                                    "line": line_number, "timestamp": raw.get("timestamp"),
+                                    "event_type": event_type, "cause": "unknown",
+                                    "raw_error": payload.get("error"), "http_status": None,
+                                    "quota_reset_at": None, "raw_event": raw})
                 if event_type not in _RECOVERY_TERMINALS:
                     continue
                 if not turn_id:
@@ -7133,6 +7178,15 @@ def recovery_evidence(path: Path, session_id: str) -> dict:
                 turn_for_record = turn_id if identity_matches else None
                 relation = ("unassigned" if not turn_for_record or not latest_turn
                             else ("current" if turn_for_record == latest_turn else "historical"))
+                raw_error = payload.get("error")
+                error_text = _recovery_error_text(raw_error)
+                status_match = _HTTP_STATUS_LINE.search(error_text)
+                structured_status = (raw_error.get("status", raw_error.get("status_code"))
+                                     if isinstance(raw_error, dict) else None)
+                if not isinstance(structured_status, int) or isinstance(structured_status, bool):
+                    structured_status = None
+                reset_matches = list(_RESET_MARKER.finditer(error_text))
+                reset_match = reset_matches[0] if reset_matches else None
                 records.append({
                     "session_id": session_id,
                     "session_path": str(path),
@@ -7143,6 +7197,11 @@ def recovery_evidence(path: Path, session_id: str) -> dict:
                     "timestamp": raw.get("timestamp"),
                     "event_type": event_type,
                     "cause": "unknown",
+                    # Preserve terminal payload errors verbatim, including task_complete.
+                    "raw_error": payload.get("error"),
+                    "http_status": int(status_match.group("status")) if status_match else structured_status,
+                    "quota_reset_at": reset_match.group("value") if reset_match else None,
+                    "quota_reset_candidates": [match.group("value") for match in reset_matches],
                     "raw_event": raw,
                 })
                 if event_type in _RECOVERY_TERMINALS:
@@ -7164,9 +7223,18 @@ def recovery_evidence(path: Path, session_id: str) -> dict:
         else:
             record["relation"] = "unassigned"
     latest_terminal = next((record for record in reversed(records)
-                            if latest_turn and record["turn_id"] == latest_turn and record["relation"] == "current"), None)
-    latest_failure = latest_terminal if latest_terminal and latest_terminal["event_type"] in {"task_failed", "turn_aborted", "task_aborted"} else None
-    return {
+                            if latest_turn and record["turn_id"] == latest_turn and record["relation"] == "current"
+                            and record["event_type"] in _RECOVERY_TERMINALS), None)
+    latest_failure = latest_terminal if latest_terminal and (
+        latest_terminal["event_type"] in {"task_failed", "turn_aborted", "task_aborted"}
+        or latest_terminal.get("raw_error") not in (None, "", False)
+    ) else None
+    latest_work_outcome = ("in_progress" if latest_turn and not latest_terminal else
+                           "failed" if latest_failure else "succeeded" if latest_terminal else "unknown")
+    latest_work_evidence = latest_terminal or next((record for record in reversed(records)
+                                                      if record.get("turn_id") == latest_turn
+                                                      and record.get("event_type") in _RECOVERY_TURN_STARTS), None)
+    report = {
         "session_id": session_id,
         "session_path": str(path),
         "coverage": {
@@ -7181,8 +7249,84 @@ def recovery_evidence(path: Path, session_id: str) -> dict:
         "latest_turn_id": latest_turn,
         "latest_terminal": latest_terminal,
         "latest_failure": latest_failure,
+        "latest_work_outcome": latest_work_outcome,
+        "latest_work_evidence": latest_work_evidence,
         "history": records,
     }
+    # Runtime liveness and freshness are not properties of the log scan.
+    # Expose an evidence-derived candidate and label the unresolved dimensions.
+    action_candidate = recovery_action_decision(report)
+    report["recovery_action"] = {**action_candidate,
+                                 "decision_status": "candidate_pending_runtime_and_activity_age",
+                                 "runtime_liveness_checked": False,
+                                 "activity_age_hours": None,
+                                 "evidence_ref": (f"{latest_work_evidence['session_path']}:{latest_work_evidence['line']}"
+                                                  if latest_work_evidence else None)}
+    return report
+
+
+def recovery_action_decision(evidence: dict, *, now: datetime | None = None,
+                             session_state: str = "unknown", age_hours: float | None = None,
+                             fresh_hours: float = 24, already_live: bool = False,
+                             automatic_attempt_failed: bool = False) -> dict:
+    """Separate runtime state, latest work outcome, and safe recovery action."""
+    base = {"session_id": evidence.get("session_id"), "session_state": session_state,
+            "latest_work_outcome": evidence.get("latest_work_outcome", "unknown"),
+            "latest_work_evidence": evidence.get("latest_work_evidence"),
+            "fresh_hours": fresh_hours}
+    def result(action, reason, **extra):
+        return {**base, "action": action, "reason": reason, **extra}
+    if already_live:
+        return result("skip_live", "Exact runtime is already live; do not launch another runtime.")
+    if automatic_attempt_failed:
+        return result("restore_only", "The single automatic continuation attempt failed; preserve/report the failure and stop retries in this recovery pass.",
+                      automatic_retry_allowed=False)
+    if evidence.get("coverage", {}).get("status") != "complete":
+        return result("restore_only", "Evidence coverage is incomplete; work outcome is unresolved.")
+    latest_turn = evidence.get("latest_turn_id")
+    current_unknown = any(record.get("relation") == "current" and record.get("turn_id") == latest_turn
+                          and record.get("event_type") not in _KNOWN_RECOVERY_EVENT_TYPES
+                          for record in evidence.get("history", []))
+    if current_unknown:
+        return result("restore_only", "Unrecognized event types could contain a newer or conflicting outcome.")
+    outcome = evidence.get("latest_work_outcome")
+    terminal = evidence.get("latest_terminal")
+    if outcome == "in_progress":
+        return result("restore_and_continue", "Latest turn has no terminal outcome; continue unfinished work, never replay the original prompt.",
+                      continuation="resume_or_continue_or_goal_resume", max_automatic_attempts=1)
+    if outcome == "failed" and terminal:
+        raw_error = terminal.get("raw_error")
+        error_text = _recovery_error_text(raw_error)
+        status = terminal.get("http_status")
+        limit_matches = list(_QUOTA_PHRASE.finditer(error_text))
+        positive_limit_matches = [match for match in limit_matches if not _negative_or_quoted(error_text, match)]
+        limit = bool(positive_limit_matches)
+        reset = terminal.get("quota_reset_at")
+        reset_candidates = terminal.get("quota_reset_candidates") or ([reset] if reset else [])
+        transient_block = status == 403 or limit
+        if transient_block:
+            reset_time = parse_iso(reset) if reset else None
+            now = now or datetime.now(timezone.utc)
+            if limit and len(reset_candidates) > 1:
+                return result("restore_only", "Multiple reset markers make limit timing conflicting and unresolved.",
+                              retry_after_candidates=reset_candidates, evidence=terminal)
+            if limit and reset_time and (now.tzinfo is None or now < reset_time):
+                return result("restore_only", "Recorded limit reset time has not been reached.",
+                              retry_after=reset, evidence=terminal)
+            return result("restore_and_continue", "Latest work has evidence-backed HTTP 403 or exhausted-limit failure.",
+                          continuation="resume_or_continue_or_goal_resume", max_automatic_attempts=1,
+                          evidence=terminal, retry_after=reset,
+                          reset_status=("valid_and_elapsed" if reset_time else "missing_or_unresolved"))
+        return result("restore_only", "Latest work failed, but evidence does not establish an automatically continuable 403/limit condition.", evidence=terminal)
+    if outcome == "succeeded":
+        if age_hours is not None and age_hours <= fresh_hours:
+            return result("restore_only", f"Latest work succeeded and is fresh (age <= {fresh_hours}h); send no work-triggering command.", freshness="fresh")
+        if age_hours is not None and age_hours > fresh_hours:
+            return result("restore_only", f"Latest work succeeded but is stale (age > {fresh_hours}h); do not replay or continue it.", freshness="stale")
+        if session_state in {"idle", "closed"}:
+            return result("restore_only", "Latest work succeeded and session is idle/closed; send no work-triggering command.")
+        return result("restore_only", "Latest work succeeded; age/runtime evidence is insufficient and no continuation is authorized.")
+    return result("restore_only", "Conflicting or insufficient evidence; restore only and report unresolved outcome.")
 
 
 def _negative_or_quoted(text: str, match: re.Match) -> bool:
