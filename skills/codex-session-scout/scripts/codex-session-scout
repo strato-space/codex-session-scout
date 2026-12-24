@@ -128,20 +128,44 @@ def parse_duration(value: str) -> int:
 
 def parse_columns(value: str) -> tuple[str, ...]:
     columns = []
+    invalid = []
     for raw in value.split(","):
         column = raw.strip().lower()
         if not column:
             continue
         if column not in VALID_COLUMNS:
-            allowed = ", ".join(VALID_COLUMNS)
-            raise argparse.ArgumentTypeError(
-                f"Invalid column {column!r}. Allowed columns: {allowed}."
-            )
+            if column not in invalid:
+                invalid.append(column)
+            continue
         if column not in columns:
             columns.append(column)
+    if invalid:
+        allowed = ", ".join(VALID_COLUMNS)
+        message = f"Invalid column(s): {', '.join(invalid)}. Valid columns: {allowed}."
+        if columns:
+            message += f"\nTry: {_corrected_columns_command(value, columns)}"
+        else:
+            message += "\nTry: codex-session-scout list --view ops"
+        raise argparse.ArgumentTypeError(message)
     if not columns:
-        raise argparse.ArgumentTypeError("At least one column is required.")
+        raise argparse.ArgumentTypeError(
+            "At least one column is required. Choose from: " + ", ".join(VALID_COLUMNS) +
+            ". Example: codex-session-scout list --columns id,title"
+        )
     return tuple(columns)
+
+
+def _corrected_columns_command(original_value: str, columns: list[str]) -> str:
+    argv = sys.argv[1:]
+    corrected = ",".join(columns)
+    for index, token in enumerate(argv):
+        if token == "--columns" and index + 1 < len(argv) and argv[index + 1] == original_value:
+            argv[index + 1] = corrected
+            return shlex.join(["codex-session-scout", *argv])
+        if token.startswith("--columns=") and token.partition("=")[2] == original_value:
+            argv[index] = f"--columns={corrected}"
+            return shlex.join(["codex-session-scout", *argv])
+    return f"codex-session-scout list --columns {corrected}"
 
 
 def extract_id_from_filename(name: str) -> str:
@@ -6509,6 +6533,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="codex-session-scout",
         description="Inspect local Codex session logs and live rollout activity.",
+        epilog=(
+            "Examples:\n"
+            "  codex-session-scout list --view ops\n"
+            "  codex-session-scout list --query worker --columns id,title\n"
+            "List columns: live, age, status, agent_type, id, cwd, repo, path, title."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--version",
@@ -6545,6 +6576,15 @@ def build_parser() -> argparse.ArgumentParser:
     list_parser = subparsers.add_parser(
         "list",
         help="List sessions with explicit filtering, sorting, and column selection.",
+        description="List local Codex sessions. Use --view for a preset or --columns for a custom set.",
+        epilog=(
+            "Examples:\n"
+            "  codex-session-scout list --view ops\n"
+            "  codex-session-scout list --query worker --columns id,title\n"
+            "  codex-session-scout list --source all --status running --view paths\n"
+            "Valid --columns: live, age, status, agent_type, id, cwd, repo, path, title."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     list_parser.add_argument(
         "--source",
