@@ -167,10 +167,18 @@ which is already full: if the harness has subagents, hand the transcript to one 
 list only (requests to the user, pending work, unblock items, decisions, each with where it appears), reading in
 chunks. Without subagents, read it in chunks yourself and keep only the items, not the text. If it cannot be read, say so in the close-out and leave transcript-derived findings incomplete.
 
-## 2. Persist a handoff in every case
+## 2. Persist only unfinished work
 
-Always create or update a durable handoff, even if nothing the session touched
-lives in a repo. A handoff is not a substitute for Phase 1: if this session has
+Decide whether unfinished work, an unresolved decision, or a blocker needs a
+durable handoff. If none remain and all tracked work is closed, do not create or
+update a tracker item, `STATUS.md`, or handoff file; report completion only in
+the final response. Beads stores only actionable work that is not complete. Do
+not create a handoff-only bead, add a comment to an already closed bead, or
+reopen closed work just to record a session summary. A comment on an open issue
+is allowed when it records the evidence or details needed to close that issue;
+write it before or as part of closing the issue.
+
+A handoff is not a substitute for Phase 1: if this session has
 attributable uncommitted or unpushed changes, commit and push them first (or
 report the exact reason they were left); a ticket comment does not preserve the
 work. Resolve symlinks before deciding: a file under a
@@ -189,27 +197,37 @@ The cases below can overlap. Choose in this order: explicit user or project inst
 project tracker; an existing project `STATUS.md`; a new `STATUS.md` in the affected repo; otherwise a local handoff
 file. If the selected configured destination is unavailable, use the fallback described below and report the gap.
 
-- **Beads or another issue tracker configured for the project:** use that tracker's established workflow for both
-  handoff and actionable follow-up, including improvements supported by session introspection. Verify that the
-  tracker belongs to this project and is accessible. For Beads, verify its project context (for example `.beads/`
-  and a working `bd` context); the executable alone is insufficient. For another tracker, use its configured
-  project, issue types, permissions, and available integration or CLI; do not use Beads-specific commands or assume
-  that `.beads/` is required. Create or update a handoff issue with the
-  context needed to resume, and link or create separate actionable follow-up issues where useful. If `STATUS.md`
-  is also maintained, update its concise status and link the issues.
+- **Beads configured for the project:** verify the project context (for example
+  `.beads/` and a working `bd` context); the executable alone is insufficient.
+  Use Beads only for concrete, actionable unfinished work. Update an existing
+  open issue or create a new open issue when needed. A closing comment with the
+  required result or evidence is allowed while the issue is open or as part of
+  the closing operation; do not add comments after it is closed. If no
+  unfinished Beads work remains, skip later Beads writes, including comments on
+  closed issues. Preserve any unresolved context privately only when the next
+  session needs it.
+- **Another issue tracker configured for the project:** use its established
+  workflow and configured project, issue types, permissions, and integration.
+  Create or update issues only for actionable unfinished work; do not add
+  completion-only comments to closed items. Comments that supply necessary
+  closure evidence are allowed before or as part of closing an open issue. If
+  `STATUS.md` is also maintained, update its concise status and link the open
+  issues.
 - **Only a project `STATUS.md` is used:** update that file with the full handoff, including pending work and a
   next-session prompt. Do not require a separate backlog merely to hold that work.
 - **Repo without a configured ticket system or existing status:** create `STATUS.md` at the repo root with the full
   handoff. Use an established backlog as well if the repo already has one; do not initialize Beads automatically.
 - **No repo:** use an existing project `STATUS.md` or configured ticket system if available. If Beads is explicitly
-  configured and accessible for this no-repo context, store the handoff and actionable follow-up there; apply the
-  no-Git adaptation in Project instructions and Landing the Plane. Otherwise create a uniquely named Markdown
-  handoff under `~/.codex/handoffs/` with the date and session ID when known, without overwriting another handoff.
-  Include its absolute path or ticket identifier in the close-out.
+  configured and accessible for this no-repo context, record only actionable unfinished work there; apply the
+  no-Git adaptation in Project instructions and Landing the Plane. If no unfinished work remains, make no handoff
+  file or tracker update. If unfinished work needs preserving and no configured destination is available, create a
+  uniquely named Markdown handoff under `~/.codex/handoffs/` with the date and session ID when known, without
+  overwriting another handoff. Include its absolute path or ticket identifier in the close-out.
 
-If a configured store is unavailable or its configuration is uncertain, preserve the handoff in an existing local
-`STATUS.md`, or in a uniquely named file under `~/.codex/handoffs/` if none exists. Report the failed destination
-and fallback path; do not claim the ticket was created. Never initialize a tracker to resolve uncertainty.
+If an unfinished handoff is needed but a configured store is unavailable or its configuration is uncertain, preserve
+it in an existing local `STATUS.md`, or in a uniquely named file under `~/.codex/handoffs/` if none exists. Report
+the failed destination and fallback path; do not claim the ticket was created. Never initialize a tracker to resolve
+uncertainty.
 
 ### 2b. Handoff content
 
