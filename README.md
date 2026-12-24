@@ -673,7 +673,7 @@ After installing `close-session`, Codex can use it to:
 
 - inspect the current session with `codex-session-scout` before writing the handoff
 - preserve open work, decisions, tests, and unblock items in a durable location
-- commit session-owned changes when safe and recommend whether to archive the session
+- commit session-owned changes when safe
 
 After installing `resume-stalled-sessions`, Codex can inspect pane/scrollback and Scout evidence before choosing a bounded stalled-turn recovery action.
 

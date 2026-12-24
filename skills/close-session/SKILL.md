@@ -1,14 +1,14 @@
 ---
 name: close-session
 description: >-
-  Close the current session with a durable handoff in a ticket system, STATUS.md, repository, or local file; preserve open work and decisions, commit this session's changes when safe, and recommend archiving. Use when the user says "close-session", "close the session", "wrap up", "cerrá la sesión", "cerramos" or similar. Lighter than a release checklist: no release brief, no push to production.
+  Close the current session with a durable handoff in a ticket system, STATUS.md, repository, or local file; preserve open work and decisions, commit this session's changes when safe. Use when the user says "close-session", "close the session", "wrap up", "cerrá la sesión", "cerramos" or similar. Lighter than a release checklist: no release brief, no push to production.
 ---
 
 # close-session
 
 Goal: preserve the session's relevant outcomes and open work so the user can resume without rereading the conversation.
 Report any gaps in the evidence or handoff. Describe outcomes; if
-the harness has a better native way to do a step (its own close-out box, task list, archive action), use it.
+the harness has a better native handoff or task-list mechanism, use it.
 
 **User overrides win.** If the user's instructions (CLAUDE.md, AGENTS.md or similar) define STATUS.md section names, a
 priority marker, a language, a git policy or a status page, use theirs. Defaults below apply only where they say
@@ -48,8 +48,7 @@ applicable Beads close-out steps or to claim a push occurred.
 
 ## Phase 1. Pre-introspection session-change commit
 
-Before any session introspection, handoff, task-store/status/backlog update, archive recommendation, or status-page
-refresh, decide whether this session has safely attributable changes to preserve. Use only context already available
+Before any session introspection, handoff, task-store/status/backlog update, or status-page refresh, decide whether this session has safely attributable changes to preserve. Use only context already available
 at close-out entry and current repository/index state; do not use Scout fetches, transcripts, retrospective review,
 or other introspection to establish ownership.
 
@@ -87,7 +86,7 @@ or other introspection to establish ownership.
 
 Phase 2 begins only after the Phase 1 decision is complete. It owns the entire existing Inspect-through-Refresh
 workflow below: all Scout/session/transcript-derived material, handoff and task-store writes, status/backlog changes,
-loose-thread decisions, archive recommendations, and refresh outputs are Phase 2 work and must never enter the
+loose-thread decisions and refresh outputs are Phase 2 work and must never enter the
 Phase 1 commit.
 
 ## 1. Inspect this session and find what is still open
@@ -156,7 +155,7 @@ with your recommendation first among backlog, Unblock and drop, and put as many 
 there are more threads than fit, ask another round. If an answer opens a doubt (the user wants it but it is unclear
 what exactly), ask a follow-up before filing it: a vague backlog item is as useless as a lost one. File what the user
 keeps, drop the rest, and update the handoff after the user answers. If the harness has no question UI, ask the same
-concise question in chat. While awaiting an answer, retain the saved handoff and recommend keeping the session. If
+concise question in chat. While awaiting an answer, retain the saved handoff. If
 there are no loose threads, do not ask.
 
 **If the conversation was compacted, or the context is above roughly 80% full** (the close-out itself could trigger a
@@ -166,8 +165,7 @@ harness's own way to read or search the session's transcript; in Claude Code CLI
 `~/.claude/projects/<project>/`, in Codex the rollout under `~/.codex/sessions/`. Do not load it into your own context,
 which is already full: if the harness has subagents, hand the transcript to one on a cheaper model and ask it for the
 list only (requests to the user, pending work, unblock items, decisions, each with where it appears), reading in
-chunks. Without subagents, read it in chunks yourself and keep only the items, not the text. If it cannot be read, say
-so in the close-out and recommend keeping the session instead of archiving.
+chunks. Without subagents, read it in chunks yourself and keep only the items, not the text. If it cannot be read, say so in the close-out and leave transcript-derived findings incomplete.
 
 ## 2. Persist a handoff in every case
 
@@ -255,52 +253,16 @@ status page splits items on those markers.
 The summary is 3 to 5 lines by default: what was done (one line), what to test, what to unblock, and anything to
 review. Use the user's language, no headers. Exceed that line budget only when needed to report every affected
 repository's Phase 1 and Phase 2 commit ID and actual push result or exact blocker; never omit a repository outcome
-to fit the limit. Steps 4 and 5 add at most one line each (the archive recommendation, the page refresh).
+to fit the limit. The status-page refresh adds at most one line.
 
-Do not print the final summary until Phase 2 repository commit/push/CI outcomes and the final current-session Archive/Keep
-recommendation are known. Before the final Phase 2 commit, ensure all then-known test and Unblock items—including
+Do not print the final summary until Phase 2 repository commit/push/CI outcomes and any required post-merge skill update are known. Before the final Phase 2 commit, ensure all then-known test and Unblock items—including
 Phase 1 push blockers—are represented in the chosen durable handoff. If missing, add them before committing Phase 2;
 never drop them from the summary to make them match. Phase 2 commit/push outcomes learned only after that final
 Phase 2 commit/push may be reported accurately in the final summary without another handoff commit. Do not amend
 that commit or create a third commit solely to record those later outcomes. Include the handoff path or ticket
-identifier. If persistence fails, report the gap and recommend keeping the session.
+identifier. If persistence fails, report the gap and the available recovery path.
 
-## 4. Archive recommendation
-
-First check what this session left running, by looking, not from memory: background shells and dev servers it
-started (and the ports it used), scheduled wakeups, loops or cron jobs it created, subagents or side sessions still
-working, worktrees with work not merged anywhere. Stop what is this session's own and no longer needed; anything that
-must stay (a scheduled job, a side session) goes in the close-out. Never stop something another session started:
-mention it in one line.
-
-Also inspect Codex chats in the current project whose last activity is more than seven days old. Use the last
-activity/update time, not the chat's creation date. Review the available summary and status, and inspect the handoff
-only as needed to determine whether the work is complete. Archive an eligible chat without asking again when its work
-is complete or its remaining work is durably handed off, and nothing belonging to it is running or uncommitted. Keep
-and report chats that are active, unfinished without a handoff, uncommitted, or unclear. Do not apply this cleanup to
-unrelated projects or ChatGPT conversations. This standing age-based rule does not replace the confirmation below
-for archiving the current session.
-
-The current-session decision below is provisional until Phase 2 Git completion. Do not ask for or execute the
-current-session archive action here; defer final Archive/Keep evaluation and question until after all Phase 2
-repository commit/push attempts. Continue to inspect/stop owned processes and review/archive
-eligible old chats as specified above.
-
-Recommend archiving or keeping the session, in one line with the reason:
-- **Archive** when all open work is durably recorded in an appropriate accessible place, the necessary context can
-  be recovered, nothing belonging to this session is running or uncommitted, and no session commits remain unpushed
-  outside a production repo. Identify the handoff location in the close-out. If no durable handoff exists, recommend
-  keeping the session.
-- **Keep** when this session’s work is still running, uncommitted or unpushed outside a production repo, or its next
-  step depends on context not captured in the handoff (say what). Mention other sessions’ work without stopping it.
-
-After Phase 2 Git completion, first recompute this current-session recommendation using actual per-repository
-commit and push state, resolving any stale `Unblock` if a later push delivered an earlier commit. Then compose and
-print the final summary including that recommendation, and only afterward ask once, with the final recommendation as
-the default answer (use the harness's question or button UI when it has one). Archive the current session only after
-the user says yes; never archive before Phase 2 repository operations and the final summary are complete. On yes, archive through the harness if it can; otherwise say it is safe to archive by hand.
-
-## 5. Refresh the status page
+## 4. Refresh the status page
 
 Only if `STATUS.md` changed and the user's instructions name a status page and how to refresh it. Run exactly the
 steps they give and nothing else. When they say the page reads from a database and a script prints the write to
@@ -312,8 +274,15 @@ Without such instructions, skip this step.
 
 ## Phase 2 Git completion
 
-After all Phase 2 outputs, including Refresh, process each affected Git repository independently. Where Phase 2
-outputs exist, create at most one distinct commit per repo containing only that repo's Phase 2 outputs. Apply Phase 1
+When Beads was updated in this close-out, complete this sync sequence before staging the Phase 2 outputs:
+
+1. In the verified Beads project context, inspect `bd sync --help` and `bd config get conflict.strategy` so the commands and effective strategy match the installed CLI and project configuration. Run `bd sync` to export/synchronize the updated Beads state. Verify the resulting JSONL and sync status. If Beads was not updated, skip this sequence.
+2. If a JSONL conflict occurs, inspect the conflicting issue records and effective strategy. Use `bd sync --resolve` only when the configured strategy is known to preserve both sides. If the strategy is unset, prefers `ours` or `theirs`, or is unknown, do not auto-resolve. Use `bd sync --resolve --manual` only when each decision can be made from issue evidence; otherwise stop and record the affected issue IDs and the decision needed. Never claim sync success while conflicts remain.
+3. Compare the Beads JSONL before and after sync and stage only this close-out's verified issue updates. Preserve unrelated/pre-existing issue records and index state. If session-owned records cannot be isolated safely, leave them uncommitted and report the path/reason. Push only under the project’s policy. If changes are on a feature branch or a protected branch requires review, use the approved PR workflow to land them on `main`; never bypass required checks, reviews, or branch protection.
+4. After the merge is verified, fetch `origin/main` and confirm the affected Beads issue IDs/data are present in that ref. A feature-branch push alone is not sufficient. If the merge or the data in `origin/main` cannot be verified, stop this sequence and report the pending action.
+5. Locate the canonical `main` worktree from `git worktree list --porcelain`. Continue only when exactly one intended worktree is identified, it is checked out on `main`, and `git -C <main-worktree> status --porcelain` is empty. Do not stash, reset, or overwrite a dirty or ambiguous worktree. In the clean main worktree run `git -C <main-worktree> pull --ff-only origin main`, then run `bd sync --import` there. Verify the import with `bd sync --status` and `bd show <affected-issue-id>` (or the installed CLI’s documented equivalent). If the worktree is missing/dirty/ambiguous, the pull is not fast-forwardable, or import/verification fails, preserve local work and report the exact recovery step; do not claim the main checkout is current.
+
+Where Phase 2 outputs exist, create at most one distinct commit per repo containing only that repo's Phase 2 outputs. Apply Phase 1
 staging, shared-file isolation, index-preservation, and temporary-index safeguards. If isolation fails, leave that
 repo's changes uncommitted and report path/reason; do not mix them into another repo's commit. A repo with no Phase 2
 outputs or no Git repository is a no-op; do not fabricate a commit. Track each repo path and commit ID. After creating
@@ -326,3 +295,9 @@ branch protection, reviews, or human approval. Report the final summary only aft
 outcomes are known, with each commit ID and actual result or exact blocker. If a Phase 2 push also delivers the Phase 1
 commit, report that eventual remote state and resolve the stale Phase 1 `Unblock` in the final summary; that handoff
 entry is historical as of capture time and must not be amended or updated via a third commit.
+
+When this close-out changed a repository-owned skill, wait until its PR is merged and verify the merged source on
+`origin/main`. Then run the user-directed `npx skills update -g` and verify the installed skill reflects that source.
+Do not run the global update before the repository merge. Report the actual command result and any install failure.
+
+Only then report the final summary with the actual repository, sync, CI, and install outcomes.
