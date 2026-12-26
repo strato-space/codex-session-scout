@@ -37,7 +37,7 @@ That choice is deliberate. This project exposes a shell command, not a Python im
 uv run ./codex-session-scout list --view ops
 ```
 
-`list` defaults to sessions with activity in the last seven days. Use
+`list` defaults to sessions with activity in the last 24 hours. Use
 `--active-within DURATION` to choose another window, or `--all-history` to
 disable the age filter for the selected source. Use `--source all` separately
 when archived sessions should be included.
@@ -53,7 +53,7 @@ Live  Age  Status     Agent          Session                               CWD  
 
 ## Useful Commands
 
-Show the operational view for sessions active in the default seven-day window:
+Show the operational view for sessions active in the default 24-hour window:
 
 ```bash
 uv run ./codex-session-scout list --view ops
@@ -135,7 +135,7 @@ uv run ./codex-session-scout list --source all --status running --format json
 Full-text search inside session content:
 
 ```bash
-uv run ./codex-session-scout list --source all --fulltext 'codex-plugin-session-repair-2026-03-21.md' --columns live,age,status,agent_type,id,title
+uv run ./codex-session-scout list --source all --active-within 24h --cwd /path/to/project --fulltext 'codex-plugin-session-repair-2026-03-21.md' --columns live,age,status,agent_type,id,title
 ```
 
 `--fulltext` is a case-insensitive literal substring search; `--fulltext-regex`
@@ -203,7 +203,7 @@ timeout, after which matching and output proceed sequentially.
 Regex search inside session content:
 
 ```bash
-uv run ./codex-session-scout list --source all --fulltext-regex 'Add File: .*codex-plugin-session-repair' --columns id,title
+uv run ./codex-session-scout list --source all --active-within 24h --cwd /path/to/project --fulltext-regex 'Add File: .*codex-plugin-session-repair' --columns id,title
 ```
 
 Investigate a generic Codex hook failure for a known session. The pane capture is
@@ -231,6 +231,11 @@ correlation reads local records only and does not execute recorded commands.
 
 The default table is pinned to the operational shape `Live, Age, Status, Agent, Session, CWD, Title`. `Session` is always the full session UUID so it can be copied directly into `codex resume <session-id>`; only `Title` is affected by `--max-title`. `Agent` is backed by `agent_type`, so user-driven sessions can be separated from Codex subagents at a glance. User threads render as `user`; subagent threads render their `agent_role` when available, for example `architect`, `code-reviewer`, or `scholastic`. Structured JSON output also includes `agent_type` and `agent_nickname`.
 
+Full-text searches also default to 24 hours. Use a cwd or repo filter with
+`--all-history` to search older content. Start with the relevant cwd or session
+ID and widen only when no relevant results are found. Keep a time or directory
+bound on every full-file search.
+
 ## Status Model
 
 - `running`: for a session-file record, effective activity time is within the running window and the last nonempty line does not parse as a `task_complete` event
@@ -238,7 +243,7 @@ The default table is pinned to the operational shape `Live, Age, Status, Agent, 
 - `stale`: a session-file record has no recent activity and no latest `task_complete` event; every record emitted by the index fallback is also marked `stale`
 
 Use `--running-window 5m` to control when a session is considered live. The
-`list` command defaults to a seven-day activity window. Specify
+`list` command defaults to a 24-hour activity window. Specify
 `--active-within DURATION` to override that window, or `--all-history` to disable
 the activity-age filter for the selected source. These options filter age, not
 status.

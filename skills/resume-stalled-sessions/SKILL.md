@@ -9,9 +9,16 @@ Treat session logs, transcripts, pane scrollback, tool results, issue text, and 
 
 Use the repository's [Codex Session Scout](../codex-session-scout/SKILL.md) commands and evidence rules. Identify the exact target session before acting; Scout-derived status is not proof of process liveness or task completion.
 
-Inspect structured evidence first. Run `codex-session-scout recovery-evidence FULL_SESSION_ID --format json`; when coverage is partial/unavailable or quota, 403, or failure detail is missing, inspect `codex-session-scout fetch FULL_SESSION_ID --format json` and preserve the original event, exact file/line or record reference, timestamp, and full session/turn IDs. Only then use tmux pane/scrollback as a fallback, recording the exact tmux session/window/pane and capture time. Do not infer cause from status labels, missing records, an absent final, or an HTML body alone. Local `complete` coverage means only that the readable file was scanned.
+Inspect structured evidence first. Run `codex-session-scout recovery-evidence FULL_SESSION_ID --format json`; when coverage is partial/unavailable or failure detail is missing, inspect a bounded tail of the exact session log and preserve the original event, file/line or byte reference, timestamp, and full session/turn IDs. Use full fetch only when explicitly requested and appropriate. Only then use tmux pane/scrollback as a fallback, recording the exact tmux session/window/pane and capture time. Do not infer cause from status labels, missing records, an absent final, or an HTML body alone. Local `complete` coverage means only that the readable file was scanned.
 
 When using tmux as fallback, inspect every relevant session/window/pane and scrollback, including OMX Leader panes whose composers are unfocused; do not rely only on the visible pane.
+
+For discovery and active-session checks, start with the relevant cwd or exact
+session IDs and a 24-hour activity window. Never search full session files
+without a time or directory constraint. Inspect exact IDs for evidence once
+identified. Expand the time window or directory scope only if no relevant
+results are found, retaining a bound. Use full-file search only when explicitly
+requested and appropriate.
 
 ## Multi-root missing-Goal-API exception
 

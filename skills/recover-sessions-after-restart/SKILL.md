@@ -7,13 +7,20 @@ description: Find post-restart Codex sessions, group child threads under their r
 
 Use this skill after a restart. Scout labels come from logs and do not prove that a session is live or that its Codex Goal is complete.
 
+For discovery and active-session checks, start with the relevant cwd or exact
+session IDs and a 24-hour activity window. Never search full session files
+without a time or directory constraint. Inspect exact IDs for evidence once
+identified. Expand the time window or directory scope only if no relevant
+results are found, retaining a bound. Use full-file search only when explicitly
+requested and appropriate.
+
 ## Find roots and show candidates
 
 1. Discover sessions with Codex Session Scout:
    ~~~sh
-   uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --view ops --active-within 24h --format json
+   uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --view ops --active-within 24h --cwd /relevant/project --format json
    ~~~
-   For each possible root, keep the full ID, session path, recorded cwd, runtime, and latest task/turn status. Run recovery-evidence FULL_ID --format json. If evidence is partial or a failure detail is missing, inspect fetch FULL_ID --format json.
+   For each possible root, keep the full ID, session path, recorded cwd, runtime, and latest task/turn status. Run recovery-evidence FULL_ID --format json. If evidence is partial or a failure detail is missing, inspect a bounded tail of the exact session log. Use full fetch only when explicitly requested and appropriate.
 
 2. Group children under the real root. Use forked_from_id, history_base.thread_id, thread_source, exact parent-thread metadata, or the matching Team ID and leader invocation. Side chats and workers are not independent recovery candidates. If the root cannot be established, mark the record unresolved and do not open it.
 
