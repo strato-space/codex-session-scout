@@ -82,7 +82,7 @@ The pinned operational table is `Live, Age, Status, Agent, Session, CWD, Title`;
 
 For a session-file record, `Status` is inferred from effective activity time and the last nonempty line: a timestamp within the running window with no readable `task_complete` event is `running`; a last nonempty line that parses as `task_complete` is `completed`; and activity outside the window without that event is `stale`. Effective activity time is file modification time, except zero-byte session files use `session_index.jsonl`'s `updated_at` when available. A recent zero-byte or unreadable file can therefore be labeled `running`. Every index-fallback record is labeled `stale`, even if the underlying session file exists but its record was filtered out. These labels do not directly inspect process state; `stale` does not prove a thread was stopped or cancelled.
 
-Known filter limitation: filters run before session IDs are marked as seen. `--status stale` can therefore show a file-backed session whose actual session-file record was `running` or `completed`, while `--status running` may omit such records. Activity-age and running-window filters use effective activity time after session metadata lookup; for a zero-byte session, this uses `session_index.jsonl`'s `updated_at` when available. Index-fallback records remain labeled `stale`, so an entry can still appear as stale when status filtering excludes its file-backed record. For a status check, start with the default seven-day list and inspect the session with `fetch` if the result matters; use `--all-history` only when older sessions are explicitly relevant.
+Known filter limitation: filters run before session IDs are marked as seen. `--status stale` can therefore show a file-backed session whose actual session-file record was `running` or `completed`, while `--status running` may omit such records. Activity-age and running-window filters use effective activity time after session metadata lookup; for a zero-byte session, this uses `session_index.jsonl`'s `updated_at` when available. Index-fallback records remain labeled `stale`, so an entry can still appear as stale when status filtering excludes its file-backed record. For a status check, start with the default 24-hour list and inspect the session with `fetch` if the result matters; use `--all-history` only when older sessions are explicitly relevant.
 
 Filter by a title fragment or id:
 
@@ -103,10 +103,18 @@ uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --v
 uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --columns live,age,status,agent_type,id,cwd,repo,title --repo strato-space/copilot
 ```
 
-Use full-text matching across raw session JSONL:
+For session discovery, recovery, and active-session checks, start with the
+relevant exact session IDs or cwd and the last 24 hours. Never run an unbounded
+full-file search without a time or directory constraint. Prefer metadata
+filters before full-text reads. Expand the time window or directory scope only
+when no relevant results are found, retaining a time or directory bound.
+Use full-file search only when explicitly requested and appropriate; keep it
+scoped even then.
+
+Use full-text matching across raw session JSONL within that scope:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --source all --fulltext 'codex-plugin-session-repair-2026-03-21.md' --columns id,title
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --source all --active-within 24h --cwd /path/to/project --fulltext 'codex-plugin-session-repair-2026-03-21.md' --columns id,title
 ```
 
 Use a distinctive URL, identifier, or phrase to locate candidate sessions,
@@ -114,17 +122,16 @@ then inspect a match with `transcript`, `conversation`, or `fetch` depending on
 whether you need the authored exchange, child-tree evidence, or raw events:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --source all --fulltext 'https://github.com/openai/codex/issues/28058' --columns id,title
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --source live --fulltext 'scout-9' --status completed --columns id,title
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --source all --active-within 24h --cwd /path/to/project --fulltext 'https://github.com/openai/codex/issues/28058' --columns id,title
+uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --source live --active-within 24h --cwd /path/to/project --fulltext 'scout-9' --status completed --columns id,title
 ```
 
 `--fulltext` is a case-insensitive literal substring; `--fulltext-regex` is
 grep-style regex. `--source live` excludes archives and `--source all` includes
 them. Full-text and supplied metadata/status filters intersect; repeated
-values in a repeatable filter dimension are ORed. When `rg` is usable, literal
-queries narrow candidate files; regex-only searches use Python's exact regex
-semantics over session paths. If `rg` is missing or fails, Scout scans literal
-queries with its Python matcher, which also handles zstd files. There is no
+values in a repeatable filter dimension are ORed. Scoped searches apply
+activity and metadata filters before reading full session content. The Python
+matcher handles plain, gzip, and zstd session files. There is no
 persistent search index/cache; additions, edits, and deletions are visible on
 the next invocation. Historical synthetic benchmark runs against the pinned
 previous implementation measured 9.48×–13.52× and 3.96×–5.23×. The latest
@@ -199,7 +206,7 @@ raw event/excerpt, timestamp, and exact file/line or record reference. The
 command does not infer a provider error schema or classify a cause from a
 status code; recovery skills own the conservative action gate. A quota reset
 notice and HTTP 403 HTML response are distinct observations, and unknown cause
-stays unknown. The public `recovery-evidence` CLI reports local evidence only;
+stays unknown. Recovery evidence reads at most a 4 MiB window from plain logs. Large compressed logs use a bounded prefix and cannot establish the latest turn. Partial coverage is reported explicitly; tail line numbers are relative to the window. The public `recovery-evidence` CLI reports local evidence only;
 it does not run the action gate or retry-history check, and no public
 action-gate command is provided. Operators manually apply the recovery policy
 to explicitly enumerated, demonstrably readable/searched histories. Any
@@ -239,9 +246,9 @@ uncertainty instead of guessing a failing event or command.
 
 ## Workflow
 
-1. Start with `list --view ops`, which defaults to the last seven days; use `--active-within DURATION` for a narrower or broader explicit window and `--all-history` only when older sessions are needed.
+1. Start with `list --view ops`, which defaults to the last 24 hours; use `--active-within DURATION` for a narrower or broader explicit window and `--all-history` only when older sessions are needed.
 2. Add `--query` or `--regex` for title/id lookups, and `--cwd` / `--cwd-regex` / `--repo` for workdir-aware filtering when the list is noisy.
-3. Add `--fulltext` or `--fulltext-regex` when you need to search session content, not just title/id metadata.
+3. Use `--fulltext` or `--fulltext-regex` only for an explicitly requested content search, with a time or directory bound.
 4. Use `transcript <session-id> --format compact` to review the user's requests and the final replies recorded for them. Use `fetch <session-id>` to inspect raw events and tool results when the user asks what actions the session attempted or performed. On a long thread `fetch` can dump the entire JSONL — hundreds of thousands of characters, including system/developer scaffolding — and lose the useful part in truncation; prefer `transcript --format compact` for the authored exchange, and read the tail of the session JSONL (its path is in the thread metadata) for the last events or failure.
 5. Use `overview <session-id>` for the initial request/task, completed final answer, and descendant subagent statuses in one report.
 6. Use `diagnose <session-id>` for hook failures; capture a tmux pane only with an explicit pane id.

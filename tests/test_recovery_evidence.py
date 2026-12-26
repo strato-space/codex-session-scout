@@ -58,6 +58,18 @@ class RecoveryEvidenceTests(unittest.TestCase):
             prior_histories=prior or [], prior_history_search_complete=searched, **kwargs,
         )
 
+    def test_large_recovery_log_uses_partial_tail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "session.jsonl"
+            path.write_text('{"padding":"' + 'x' * 1000 + '"}\n' +
+                            json.dumps(ev("task_started")) + "\n" +
+                            json.dumps(ev("task_failed")) + "\n")
+            with mock.patch.object(scout, "RECOVERY_READ_LIMIT", 400):
+                report = scout.recovery_evidence(path, "target-session")
+            self.assertEqual(report["coverage"]["status"], "partial")
+            self.assertEqual(report["latest_turn_id"], "turn-a")
+            self.assertEqual(report["latest_failure"]["line_basis"], "tail_relative")
+
     def test_quota_reset_forms_preserve_reset(self):
         for excerpt in (
             "usage limit reset at 2026-12-13T02:00:00Z",

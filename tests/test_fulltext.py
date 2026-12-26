@@ -211,7 +211,7 @@ class FullTextSearchTests(unittest.TestCase):
         self.assertEqual(deleted.returncode, 0, deleted.stderr)
         self.assertEqual(json.loads(deleted.stdout), [])
 
-    def test_list_defaults_to_seven_days_with_explicit_override_and_all_history(self):
+    def test_list_and_fulltext_default_to_24h_with_explicit_override(self):
         recent_id = "66666666-6666-4666-8666-666666666666"
         older_id = "77777777-7777-4777-8777-777777777777"
         archived_id = "88888888-8888-4888-8888-888888888888"
@@ -232,12 +232,21 @@ class FullTextSearchTests(unittest.TestCase):
         )
         self.assertEqual(fulltext_default.returncode, 0, fulltext_default.stderr)
         self.assertEqual({row["id"] for row in json.loads(fulltext_default.stdout)},
-                         {recent_id, older_id, archived_id})
+                         {recent_id})
         regex_default = self.run_list(
             "--source", "all", "--fulltext-regex", "activity window marker",
         )
         self.assertEqual(regex_default.returncode, 0, regex_default.stderr)
         self.assertEqual({row["id"] for row in json.loads(regex_default.stdout)},
+                         {recent_id})
+
+        unscoped = self.run_list("--source", "all", "--all-history", "--fulltext", "activity window marker")
+        self.assertEqual(unscoped.returncode, 2)
+        self.assertIn("requires a cwd or repo filter", unscoped.stderr)
+        scoped = self.run_list("--source", "all", "--all-history", "--cwd", str(self.project),
+                               "--fulltext", "activity window marker")
+        self.assertEqual(scoped.returncode, 0, scoped.stderr)
+        self.assertEqual({row["id"] for row in json.loads(scoped.stdout)},
                          {recent_id, older_id, archived_id})
 
         explicit_window = self.run_list("--source", "all", "--active-within", "30d")

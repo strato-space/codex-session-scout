@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import gzip
 import json
 import os
@@ -23,7 +24,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "2.7.0"
+__version__ = "2.7.1"
 
 _DEFAULT_CODEX_HOME = os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
 DEFAULT_SESSIONS_DIR = str(Path(_DEFAULT_CODEX_HOME) / "sessions")
@@ -1175,8 +1176,11 @@ def collect_sessions(
     index_entries = load_session_index_entries(source_roots, deadline=deadline)
     # All-source full-text searches must not wait for a corpus-wide matcher:
     # enumerate local session paths, then exact-check them one at a time.
-    # Live-only searches retain the ripgrep candidate-narrowing fast path.
-    if bounded_all_search:
+    # Scoped searches apply metadata filters before reading full content.
+    if bounded_all_search or active_within_seconds is not None or any(
+        (cwd_query, cwd_regexes, repo_query, repo_regexes)
+    ):
+        # Apply activity and metadata filters before reading full session content.
         rg_matches = None
     else:
         rg_matches = rg_file_matches(source_roots, fulltext_query, fulltext_regexes)
@@ -1205,9 +1209,18 @@ def collect_sessions(
             raise FullTextTimeout
         session_id_from_name = extract_id_from_filename(path.name)
         try:
-            path.stat()
+            file_stat = path.stat()
         except OSError:
             continue
+        if active_within_seconds is not None:
+            activity_stamp = file_stat.st_mtime
+            if file_stat.st_size == 0:
+                entry = index_entries.get(session_id_from_name, {})
+                updated = parse_iso(entry.get("updated_at") or "")
+                if updated is not None:
+                    activity_stamp = updated.timestamp()
+            if now.timestamp() - activity_stamp > active_within_seconds:
+                continue
         if indexed_candidate_ids is not None and session_id_from_name:
             if session_id_from_name in index_entries and session_id_from_name not in indexed_candidate_ids:
                 continue
@@ -6656,7 +6669,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=parse_duration,
         default=None,
         metavar="DURATION",
-        help="Only keep sessions with live activity within the given duration (ordinary list default: 7d; full-text default: all history).",
+        help="Only keep sessions with live activity within the given duration (default: 24h).",
     )
     activity_window.add_argument(
         "--all-history",
@@ -6954,9 +6967,14 @@ def run_list(args: argparse.Namespace) -> int:
 
     now = datetime.now(timezone.utc)
     has_fulltext_filter = bool(args.fulltext or args.fulltext_regex)
+    if has_fulltext_filter and args.all_history and not any(
+        (args.cwd, args.cwd_regex, args.repo, args.repo_regex)
+    ):
+        print("Full-text search with --all-history requires a cwd or repo filter.", file=sys.stderr)
+        return 2
     active_within_seconds = None if args.all_history else args.active_within
-    if active_within_seconds is None and not args.all_history and not has_fulltext_filter:
-        active_within_seconds = parse_duration("7d")
+    if active_within_seconds is None and not args.all_history:
+        active_within_seconds = parse_duration("24h")
     status_filter = set(args.status) if args.status else None
     stream_all_fulltext = args.source == "all" and bool(args.fulltext or args.fulltext_regex)
     emitted = 0
@@ -7144,6 +7162,29 @@ def _recovery_error_text(raw_error: object) -> str:
     return "" if raw_error is None else str(raw_error)
 
 
+RECOVERY_READ_LIMIT = 4 * 1024 * 1024
+
+
+@contextmanager
+def recovery_lines(path: Path):
+    """Read a bounded local window. Line numbers in a tail window are relative."""
+    if path.name.endswith((".jsonl.gz", ".jsonl.zst")):
+        # Compressed streams cannot be randomly accessed without decompression.
+        with open_session_text(path) as stream:
+            content = stream.read(RECOVERY_READ_LIMIT + 1)
+        truncated = len(content) > RECOVERY_READ_LIMIT
+        yield io.StringIO(content[:RECOVERY_READ_LIMIT]), truncated, "file_start"
+        return
+    with path.open("rb") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        truncated = size > RECOVERY_READ_LIMIT
+        stream.seek(max(0, size - RECOVERY_READ_LIMIT))
+        if truncated:
+            stream.readline()
+        with io.TextIOWrapper(stream, encoding="utf-8", errors="replace") as text:
+            yield text, truncated, "tail_relative" if truncated else "file_start"
+
+
 def recovery_evidence(path: Path, session_id: str) -> dict:
     """Scan recognized local turn terminals without inferring provider causes."""
     records: list[dict] = []
@@ -7154,8 +7195,10 @@ def recovery_evidence(path: Path, session_id: str) -> dict:
     latest_turn = None
     current_turn = None
     read_error = None
+    truncated = False
+    line_basis = "file_start"
     try:
-        with open_transcript_text(path) as stream:
+        with recovery_lines(path) as (stream, truncated, line_basis):
             for line_number, line in enumerate(stream, 1):
                 if not line.strip():
                     continue
@@ -7252,10 +7295,17 @@ def recovery_evidence(path: Path, session_id: str) -> dict:
 
     if read_error:
         coverage_status = "unavailable"
-    elif malformed:
+    elif malformed or truncated:
         coverage_status = "partial"
     else:
         coverage_status = "complete"
+    if truncated:
+        warnings.append("Recovery read limit reached; coverage is partial.")
+        if line_basis == "file_start":
+            # The compressed prefix cannot establish the latest turn.
+            latest_turn = None
+        for record in records:
+            record["line_basis"] = line_basis
     # Re-evaluate current/historical after the final recognized turn boundary.
     for record in records:
         if record["turn_id"] and latest_turn:

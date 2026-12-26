@@ -1,3 +1,10 @@
+## v2.7.1
+
+### FIXED
+- Default session lists and full-text searches to 24 hours. Require a cwd or repo filter for all-history full-text searches.
+- Guide recovery and active-session discovery to narrow by ID or cwd first and retain bounds when widening.
+- Align plugin manifest versions with the CLI at 2.7.1.
+
 ## 2026-11-29 v2.7.0
 
 ### FEATURE IMPLEMENTED
