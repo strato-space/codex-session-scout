@@ -1,0 +1,9 @@
+{
+  "name": "codex-session-scout",
+  "version": "0.1.0",
+  "description": "Skills for inspecting local Codex session history, live activity and event streams: session scout, session recovery, stalled-turn resume, OMX lane starter, close-session handoff.",
+  "author": {
+    "name": "Strato Space"
+  },
+  "skills": "./skills"
+}
