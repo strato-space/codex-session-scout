@@ -50,11 +50,23 @@ Immediately before submitting the launch, recheck the selected slug for window, 
 
 Load `SLUG=<selected-slug>; OMX_AUTO_UPDATE=0 omx --worktree="$SLUG"` into the launch buffer, substituting the validated lowercase kebab-case slug for `<selected-slug>`. Verify the buffer before submitting it. If an update question appears, relay its exact text and wait; do not answer it. Do not submit the task until the update question is resolved.
 
+#### Review Codex hooks before submitting
+
+If Codex asks to review new or changed hooks, open `/hooks` (or choose Review hooks at startup). Inspect each pending hook's source and command. Trust only hooks from the installed, expected oh-my-codex plugin after checking the plugin identity, resolved plugin root, hook definition, and referenced script. A display name or a path containing `omx` alone is insufficient. Leave user, project, Orca, and other plugin hooks untrusted unless the user separately authorizes them.
+
+Use the per-hook review controls to trust the verified OMX hooks. Use `t` / Trust all only when every pending hook has been verified as OMX or the user explicitly authorizes all pending hooks for this launch. Do not edit Codex trust hashes or use `--dangerously-bypass-hook-trust`. If a hook's origin or script cannot be verified, leave it untrusted and report the blocker if it is required. Reopen `/hooks` to confirm the intended hooks are active before submitting. If tool calls still report `plugin contents changed; hook approval required`, review the current definitions again before continuing.
+
+For Codex composer input, send the text and submit key separately. Allow 250 ms as a conservative settling interval after typing or bracketed paste, then send `C-m` in a separate tmux call. Capture the pane and verify that the command or prompt was submitted. If the exact text remains in the composer, recheck readiness and send one more isolated `C-m` after a short delay. Do not repeat Enter blindly when a menu, dialog, queued input, or assistant activity is visible. Apply this to `/hooks` as well as the task prompt. The delay is not a guarantee of submission.
+
+If a verified hook is shown as trusted but tool calls still report changed plugin contents, the running Codex process may hold an older snapshot. Before submitting the task, exit the idle TUI and resume the exact confirmed session in the same worktree and shell environment. Review hooks again at startup and verify a harmless tool call. Never interrupt active work or guess the session ID; report the blocker if safe recovery cannot be established.
+
 Build the prompt payload exactly, including its final newline. Encode it as Base64, decode with Python `base64.b64decode(..., validate=True)`, and verify byte-for-byte equality and matching re-encoding. Load it into a fresh named tmux buffer, verify using `show-buffer`, save it and compare with `cmp -s`. Only then clear the composer, paste and submit the task.
 
 Capture full pane scrollback. Confirm the exact task is visible as a submitted message (not only in the composer) and the composer is clear or assistant activity is visible. If evidence is ambiguous, do not claim acceptance. Confirm the TUI is working.
 
 ### `--exec`: batch run
+
+Before starting the batch, confirm the required OMX hooks are trusted for their current definitions. If review is needed, use the Codex hook review UI first. If that cannot be done safely, stop and report the blocker; do not bypass hook trust.
 
 Use `omx exec` with the same named worktree, send the prompt through stdin, and include `--json`. OMX runs in the worktree root. If `DIR` names a subdirectory, use the corresponding path in the new worktree with `--cd`. With `SLUG` set in the pane shell as described above:
 
