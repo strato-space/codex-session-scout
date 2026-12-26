@@ -12,7 +12,7 @@ Run the user's task in a dedicated tmux window. Default to the interactive Codex
 1. Inspect immediate children of `~/tools`; identify the relevant Git repository from its root and remote. Do not use Codex Session Scout to locate repositories. If the task names a directory inside the repository, use it as `DIR`; otherwise use the repository root. Confirm and report `DIR`.
 2. Check repository status and run `git -C "$REPO_DIR" pull`. Preserve local edits. Stop if the pull cannot complete safely.
 3. If Beads is configured, search for a matching issue and verify/reuse it. Create one only if none matches. Send `ISSUE_ID: title`, a blank line, then the user's unchanged task. Without a tracker, send only the unchanged task. Stop if registration is blocked.
-4. Choose a unique short lowercase kebab-case window slug (8–18 characters); append `-2`, `-3` on collision. Never replace, reuse, or interrupt an existing window or process. Use `--worktree` only when explicitly requested.
+4. Choose a unique short lowercase kebab-case window slug (8–18 characters), and use the exact same `SLUG` as the worktree name by default. Check existing tmux window names, local branches, and `git -C "$REPO_DIR" worktree list --porcelain` before creating the window. Also check the expected path `"${REPO_DIR}.omx-worktrees/launch-${SLUG}"` for an existing file, directory, or symlink. On any collision, choose the next numeric suffix (`-2`, `-3`) and repeat all checks. Never replace, reuse, remove, or interrupt an existing window, worktree, branch, or process. If a collision appears after selection or OMX reports an existing worktree, stop and choose a fresh slug before launching again; leave the existing worktree untouched.
 
 ## Create the tmux window
 
@@ -40,15 +40,15 @@ LAST_WINDOW_TARGET=$(tmux display-message -p -t "$SESSION_NAME:\$" '#{window_id}
 [ "$LAST_WINDOW_TARGET" = "$WINDOW_TARGET" ] || exit 1
 ```
 
-Verify the pane is a shell in `DIR`. Before starting OMX, record the launch time and Scout session IDs for that exact `cwd`. Scout is for matching sessions to windows, not repository discovery.
+Verify the pane is a shell in `DIR`. Before starting OMX, record the launch time and Scout session IDs for the expected worktree `cwd` (`"${REPO_DIR}.omx-worktrees/launch-${SLUG}"` for the TUI). Scout is for matching sessions to windows, not repository discovery.
 
 ## Run the selected mode
 
-Always scope the documented update-check suppression to the command with `OMX_AUTO_UPDATE=0`. Do not use `--direct`, `OMX_LAUNCH_POLICY=direct`, or shell `exec`; keep the shell as the pane's parent. Load commands into a fresh named tmux buffer, verify the buffer before pasting, clear the target line, bracketed-paste, and submit. Treat prompt text as data, not shell source. For long prompts, use a restrictive-permission temporary file. Do not paste or submit if buffer verification fails.
+Immediately before submitting the launch, recheck the selected slug for window, branch, and worktree collisions, excluding the newly created `WINDOW_TARGET` from the window check. If any exist, stop and select a fresh slug. OMX can reuse an existing worktree, so never launch against one. Set `SLUG` to the selected window slug in the new pane shell using the verified launch buffer, since shell variables are not inherited from the controller. Always scope the documented update-check suppression to the command with `OMX_AUTO_UPDATE=0`. Do not use `--direct`, `OMX_LAUNCH_POLICY=direct`, or shell `exec`; keep the shell as the pane's parent. Load commands into a fresh named tmux buffer, verify the buffer before pasting, clear the target line, bracketed-paste, and submit. Treat prompt text as data, not shell source. For long prompts, use a restrictive-permission temporary file. Do not paste or submit if buffer verification fails.
 
 ### Default: interactive TUI
 
-Load only `OMX_AUTO_UPDATE=0 omx` into the launch buffer. If an update question appears, relay its exact text and wait; do not answer it. Do not submit the task until the update question is resolved.
+Load `SLUG=<selected-slug>; OMX_AUTO_UPDATE=0 omx --worktree="$SLUG"` into the launch buffer, substituting the validated lowercase kebab-case slug for `<selected-slug>`. Verify the buffer before submitting it. If an update question appears, relay its exact text and wait; do not answer it. Do not submit the task until the update question is resolved.
 
 Build the prompt payload exactly, including its final newline. Encode it as Base64, decode with Python `base64.b64decode(..., validate=True)`, and verify byte-for-byte equality and matching re-encoding. Load it into a fresh named tmux buffer, verify using `show-buffer`, save it and compare with `cmp -s`. Only then clear the composer, paste and submit the task.
 
@@ -56,15 +56,15 @@ Capture full pane scrollback. Confirm the exact task is visible as a submitted m
 
 ### `--exec`: batch run
 
-Use `omx exec`, not bare `omx`; pass `DIR` using `--cd`, send the prompt through stdin, and include `--json`. For example:
+Use `omx exec` with the same named worktree, send the prompt through stdin, and include `--json`. OMX runs in the worktree root. If `DIR` names a subdirectory, use the corresponding path in the new worktree with `--cd`. With `SLUG` set in the pane shell as described above:
 
 ```sh
-OMX_AUTO_UPDATE=0 omx exec --cd "$DIR" --json - < "$PROMPT_FILE"
+OMX_AUTO_UPDATE=0 omx exec --worktree="$SLUG" --json - < "$PROMPT_FILE"
 status=$?
 printf '\n[omx-exit-status=%s]\n' "$status"
 ```
 
-Load and verify this exact command in a fresh tmux buffer before pasting/submitting. Capture the `thread.started` event and exact `thread_id`, final message, and exit status. If the JSON event is absent, use pre/post Scout comparison. Verify the ID with Scout by exact `cwd` and launch time. If the run needs a human-only decision, stop and report the blocker; do not invent an answer or claim completion.
+Load and verify this exact command in a fresh tmux buffer before pasting/submitting. Capture the `thread.started` event and exact `thread_id`, final message, and exit status. If the JSON event is absent, use pre/post Scout comparison. Verify the ID with Scout by exact worktree `cwd` and launch time. If the run needs a human-only decision, stop and report the blocker; do not invent an answer or claim completion.
 
 ## Verify and report session identity
 
@@ -75,7 +75,7 @@ uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list \
   --view ops --active-within 10m --format json
 ```
 
-Compare full IDs, exact `cwd`, and start time to the pre-launch snapshot. Require exactly one new matching root. If zero or multiple candidates match, report them and leave the ID unresolved. Only with a confirmed ID, set and verify the marker on the exact captured window:
+Compare full IDs, the exact worktree `cwd`, and start time to the pre-launch snapshot. Require exactly one new matching root. If zero or multiple candidates match, report them and leave the ID unresolved. Only with a confirmed ID, set and verify the marker on the exact captured window:
 
 ```sh
 tmux set-option -w -t "$WINDOW_TARGET" @codex_session_id "$SESSION_ID"
