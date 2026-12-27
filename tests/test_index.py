@@ -3,10 +3,15 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -57,6 +62,20 @@ class LocalIndexTests(unittest.TestCase):
         parsed = SCOUT.build_parser().parse_args([*args, "--index-file", str(self.db)])
         return parsed.func(parsed)
 
+    def captured_search(self, *args):
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stdout, \
+             patch("sys.stderr", new_callable=__import__("io").StringIO) as stderr:
+            code = self.invoke("search", *args)
+            output = stdout.getvalue()
+            return code, json.loads(output) if output.strip() else [], stderr.getvalue()
+
+    def captured_list(self, *args):
+        parsed = SCOUT.build_parser().parse_args(["list", *args, "--index-file", str(self.db), "--format", "json"])
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as stdout, \
+             patch("sys.stderr", new_callable=__import__("io").StringIO) as stderr:
+            code = parsed.func(parsed)
+            return code, json.loads(stdout.getvalue()), stderr.getvalue()
+
     def test_explicit_incremental_update_filters_and_clear(self):
         # Search and legacy scan do not create an index.
         self.assertEqual(self.invoke("search", "unique"), 2)
@@ -104,6 +123,429 @@ class LocalIndexTests(unittest.TestCase):
             self.invoke("search", "unique session needle phrase", "--source", "sessions")
             self.assertEqual(json.loads(stream.getvalue()), [])
 
+    def test_metadata_filtered_list_uses_candidates_and_verifies_full_snapshot(self):
+        other = self.sessions / "other.jsonl"
+        other.write_text("".join(json.dumps(row) + "\n" for row in [
+            {"type": "session_meta", "payload": {"id": "sanitized-session-2", "cwd": str(self.root / "elsewhere")}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "outside"}},
+        ]), encoding="utf-8")
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+        original_info = SCOUT.session_info
+        calls = []
+        def counted_info(*args, **kwargs):
+            calls.append(args[0])
+            return original_info(*args, **kwargs)
+        with patch.object(SCOUT, "session_info", side_effect=counted_info):
+            code, records, diagnostic = self.captured_list("--cwd", self.repo.name)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["id"] for row in records], ["sanitized-session-1"])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("metadata index used", diagnostic)
+        self.assertIn("stats", diagnostic)
+        calls.clear()
+        with patch.object(SCOUT, "session_info", side_effect=counted_info):
+            code, repeated, diagnostic = self.captured_list("--cwd", self.repo.name)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["id"] for row in repeated], ["sanitized-session-1"])
+        self.assertEqual(len(calls), 1)
+        code, repo_records, diagnostic = self.captured_list("--repo", self.repo.name)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["id"] for row in repo_records], ["sanitized-session-1"])
+        self.assertIn("metadata index used", diagnostic)
+
+        # A non-hit file changes to a hit. Full file manifest validation must force raw scanning.
+        other.write_text("".join(json.dumps(row) + "\n" for row in [
+            {"type": "session_meta", "payload": {"id": "sanitized-session-2", "cwd": str(self.repo)}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "now inside"}},
+        ]), encoding="utf-8")
+        calls.clear()
+        with patch.object(SCOUT, "session_info", side_effect=counted_info):
+            code, records, diagnostic = self.captured_list("--cwd", self.repo.name)
+        self.assertEqual(code, 0)
+        self.assertEqual({row["id"] for row in records}, {"sanitized-session-1", "sanitized-session-2"})
+        self.assertEqual(len(calls), 2)
+        self.assertIn("freshness changed; raw metadata scan used", diagnostic)
+
+    def test_metadata_update_reads_headers_without_creating_or_indexing_docs(self):
+        with patch.object(SCOUT, "_index_source_file", side_effect=AssertionError("metadata refresh must not read/index bodies")):
+            self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+        db = sqlite3.connect(self.db)
+        try:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertIn("session_metadata", tables)
+            self.assertIn("metadata_coverage", tables)
+            self.assertNotIn("docs", tables)
+            self.assertNotIn("sources", tables)
+        finally:
+            db.close()
+        code, records, diagnostic = self.captured_list("--cwd", self.repo.name)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["id"] for row in records], ["sanitized-session-1"])
+        self.assertIn("metadata index used", diagnostic)
+
+    def test_metadata_update_marks_header_read_race_partial_and_list_falls_back(self):
+        new_cwd = self.root / "new-cwd"
+        new_cwd.mkdir()
+        original_read = SCOUT._read_session_header_metadata
+        changed = []
+
+        def rewrite_after_header(path):
+            result = original_read(path)
+            if Path(path) == self.session and not changed:
+                changed.append(True)
+                self.session.write_text("".join(json.dumps(row) + "\n" for row in [
+                    {"type": "session_meta", "payload": {"id": "sanitized-session-1", "cwd": str(new_cwd)}},
+                    {"type": "event_msg", "payload": {"type": "user_message", "message": "new cwd after header read"}},
+                ]), encoding="utf-8")
+            return result
+
+        with patch.object(SCOUT, "_read_session_header_metadata", side_effect=rewrite_after_header), \
+             patch("sys.stderr", new_callable=__import__("io").StringIO) as stderr:
+            self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 2)
+        self.assertIn("changed while reading metadata", stderr.getvalue())
+        code, records, diagnostic = self.captured_list("--cwd", new_cwd.name)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["id"] for row in records], ["sanitized-session-1"])
+        self.assertIn("metadata coverage is incomplete; raw metadata scan used", diagnostic)
+
+    def test_metadata_filtered_list_rejects_complete_outside_root_candidate(self):
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+        outside = self.root / "outside-codex-home" / "candidate.jsonl"
+        outside.parent.mkdir()
+        outside.write_text("".join(json.dumps(row) + "\n" for row in [
+            {"type": "session_meta", "payload": {"id": "outside-candidate-id", "cwd": str(self.repo)}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "outside root"}},
+        ]), encoding="utf-8")
+        fingerprint = SCOUT._stat_fingerprint(outside)
+        db = SCOUT._open_metadata_index(self.db)
+        try:
+            db.execute("DELETE FROM session_metadata WHERE profile='default' AND source_id='live'")
+            db.execute(
+                "INSERT INTO session_metadata VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("default", "live", str(outside), "outside-candidate-id", str(self.repo), "", *fingerprint),
+            )
+            db.commit()
+        finally:
+            db.close()
+        code, records, diagnostic = self.captured_list("--cwd", self.repo.name)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["id"] for row in records], ["sanitized-session-1"])
+        self.assertIn("outside its selected source root; raw metadata scan used", diagnostic)
+
+    def test_metadata_filtered_list_treats_invalid_candidate_path_as_raw_fallback(self):
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+        db = SCOUT._open_metadata_index(self.db)
+        try:
+            db.execute("UPDATE session_metadata SET source_path=NULL WHERE profile='default' AND source_id='live'")
+            db.commit()
+        finally:
+            db.close()
+        code, records, diagnostic = self.captured_list("--cwd", self.repo.name)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["id"] for row in records], ["sanitized-session-1"])
+        self.assertIn("invalid path; raw metadata scan used", diagnostic)
+
+    def test_metadata_filtered_list_treats_invalid_directory_path_as_raw_fallback(self):
+        for bad_path in (None, "\0invalid"):
+            self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+            db = SCOUT._open_metadata_index(self.db)
+            try:
+                db.execute(
+                    "INSERT INTO session_directories VALUES(?,?,?,?,?,?,?,?)",
+                    ("default", "live", bad_path, None, None, None, None, None),
+                )
+                db.commit()
+            finally:
+                db.close()
+            code, records, diagnostic = self.captured_list("--cwd", self.repo.name)
+            self.assertEqual(code, 0)
+            self.assertEqual([row["id"] for row in records], ["sanitized-session-1"])
+            self.assertIn("directory manifest contains an invalid path; raw metadata scan used", diagnostic)
+
+    def test_metadata_filtered_list_treats_nonstring_cwd_repo_as_raw_fallback(self):
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+        for field, query_flag, warning in (
+            ("cwd", "--cwd", "invalid cwd"),
+            ("repo", "--repo", "invalid repo"),
+        ):
+            db = SCOUT._open_metadata_index(self.db)
+            try:
+                db.execute(
+                    f"UPDATE session_metadata SET {field}=? WHERE profile='default' AND source_id='live'",
+                    (sqlite3.Binary(b"malformed"),),
+                )
+                db.commit()
+            finally:
+                db.close()
+            code, records, diagnostic = self.captured_list(query_flag, self.repo.name)
+            self.assertEqual(code, 0)
+            self.assertEqual([row["id"] for row in records], ["sanitized-session-1"], f"{field}: {diagnostic}")
+            self.assertIn(f"{warning}; raw metadata scan used", diagnostic)
+            self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+
+    def test_exact_lookup_skips_invalid_metadata_path_and_uses_compatibility_scan(self):
+        session_id = "018f0000-0000-7000-8000-000000000007"
+        custom = self.sessions / "invalid-metadata-path-target.jsonl"
+        custom.write_text(json.dumps({"type": "session_meta", "payload": {"id": session_id, "cwd": str(self.repo)}}) + "\n", encoding="utf-8")
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+        db = SCOUT._open_metadata_index(self.db)
+        try:
+            db.execute("UPDATE session_metadata SET source_path=NULL WHERE profile='default' AND session_id=?", (session_id,))
+            db.commit()
+        finally:
+            db.close()
+        original_iter = SCOUT.iter_session_paths
+        with patch.object(SCOUT, "iter_session_paths", wraps=original_iter) as iter_paths:
+            self.assertEqual(SCOUT.find_session_by_id("live", session_id, index_file=str(self.db)), custom)
+            self.assertGreater(iter_paths.call_count, 0)
+
+    def test_metadata_filtered_list_detects_directory_addition_and_deletion(self):
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+        added = self.sessions / "added.jsonl"
+        added.write_text("".join(json.dumps(row) + "\n" for row in [
+            {"type": "session_meta", "payload": {"id": "sanitized-session-added", "cwd": str(self.repo)}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "added"}},
+        ]), encoding="utf-8")
+        code, records, diagnostic = self.captured_list("--cwd", self.repo.name)
+        self.assertEqual(code, 0)
+        self.assertEqual({row["id"] for row in records}, {"sanitized-session-1", "sanitized-session-added"})
+        self.assertIn("directory freshness changed; raw metadata scan used", diagnostic)
+        added.unlink()
+        code, records, diagnostic = self.captured_list("--cwd", self.repo.name)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["id"] for row in records], ["sanitized-session-1"])
+        self.assertIn("directory freshness changed; raw metadata scan used", diagnostic)
+
+    def test_metadata_list_rechecks_directories_after_candidate_selection(self):
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+        added = self.sessions / "arrived-during-validation.jsonl"
+        original_stat = SCOUT._stat_fingerprint
+        inserted = []
+
+        def add_after_first_directory_stat(path):
+            value = original_stat(path)
+            if Path(path) == self.sessions and not inserted:
+                inserted.append(True)
+                added.write_text("".join(json.dumps(row) + "\n" for row in [
+                    {"type": "session_meta", "payload": {"id": "sanitized-session-race-add", "cwd": str(self.repo)}},
+                    {"type": "event_msg", "payload": {"type": "user_message", "message": "arrived"}},
+                ]), encoding="utf-8")
+            return value
+
+        with patch.object(SCOUT, "_stat_fingerprint", side_effect=add_after_first_directory_stat):
+            code, records, diagnostic = self.captured_list("--cwd", self.repo.name)
+        self.assertEqual(code, 0)
+        self.assertEqual({row["id"] for row in records}, {"sanitized-session-1", "sanitized-session-race-add"})
+        self.assertIn("directory changed during validation; raw metadata scan used", diagnostic)
+
+    def test_metadata_list_rechecks_nonhit_files_after_candidate_selection(self):
+        nonhit = self.sessions / "a-nonhit.jsonl"
+        nonhit.write_text("".join(json.dumps(row) + "\n" for row in [
+            {"type": "session_meta", "payload": {"id": "sanitized-session-race-file", "cwd": str(self.root / "elsewhere")}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "initial"}},
+        ]), encoding="utf-8")
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+        original_stat = SCOUT._stat_fingerprint
+        changed = []
+
+        def mutate_after_first_file_stat(path):
+            value = original_stat(path)
+            if Path(path) == nonhit and not changed:
+                changed.append(True)
+                nonhit.write_text("".join(json.dumps(row) + "\n" for row in [
+                    {"type": "session_meta", "payload": {"id": "sanitized-session-race-file", "cwd": str(self.repo)}},
+                    {"type": "event_msg", "payload": {"type": "user_message", "message": "now matching"}},
+                ]), encoding="utf-8")
+            return value
+
+        with patch.object(SCOUT, "_stat_fingerprint", side_effect=mutate_after_first_file_stat):
+            code, records, diagnostic = self.captured_list("--cwd", self.repo.name)
+        self.assertEqual(code, 0)
+        self.assertEqual({row["id"] for row in records}, {"sanitized-session-1", "sanitized-session-race-file"})
+        self.assertIn("metadata file changed during validation; raw metadata scan used", diagnostic)
+
+    def test_metadata_update_reconciles_moved_and_deleted_sessions(self):
+        moving = self.sessions / "moving.jsonl"
+        moving.write_text("".join(json.dumps(row) + "\n" for row in [
+            {"type": "session_meta", "payload": {"id": "sanitized-session-move", "cwd": str(self.repo)}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "moving"}},
+        ]), encoding="utf-8")
+        deleted = self.sessions / "deleted.jsonl"
+        deleted.write_text("".join(json.dumps(row) + "\n" for row in [
+            {"type": "session_meta", "payload": {"id": "sanitized-session-delete", "cwd": str(self.repo)}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "deleted"}},
+        ]), encoding="utf-8")
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "all"), 0)
+        archived_move = self.archive / moving.name
+        moving.rename(archived_move)
+        deleted.unlink()
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "all"), 0)
+        code, records, diagnostic = self.captured_list("--source", "all", "--cwd", self.repo.name)
+        self.assertEqual(code, 0)
+        self.assertEqual({row["id"] for row in records}, {"sanitized-session-1", "sanitized-session-move"})
+        moved_record = next(row for row in records if row["id"] == "sanitized-session-move")
+        self.assertEqual(moved_record["source"], "archived")
+        self.assertIn("metadata index used", diagnostic)
+
+    def test_metadata_filtered_list_falls_back_when_index_missing_or_corrupt(self):
+        code, records, diagnostic = self.captured_list("--cwd", self.repo.name)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["id"] for row in records], ["sanitized-session-1"])
+        self.assertIn("raw metadata scan used", diagnostic)
+
+    def test_zero_byte_and_index_only_metadata_preserve_unknown_cwd_behavior(self):
+        zero_id = "018f0000-0000-7000-8000-000000000002"
+        only_id = "018f0000-0000-7000-8000-000000000003"
+        zero_path = self.sessions / f"rollout-{zero_id}.jsonl"
+        zero_path.write_bytes(b"")
+        index_entries = self.sessions.parent / "session_index.jsonl"
+        updated = datetime.now(timezone.utc).isoformat()
+        index_entries.write_text("".join(json.dumps(row) + "\n" for row in [
+            {"id": zero_id, "thread_name": "Zero byte title", "updated_at": updated},
+            {"id": only_id, "thread_name": "Index only title", "updated_at": updated},
+        ]), encoding="utf-8")
+        with patch("sys.stderr", new_callable=__import__("io").StringIO) as stderr:
+            self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 2)
+        self.assertIn("Partial metadata coverage", stderr.getvalue())
+
+        code, records, diagnostic = self.captured_list("--cwd", self.repo.name)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["id"] for row in records], ["sanitized-session-1"])
+        self.assertIn("coverage is incomplete; raw metadata scan used", diagnostic)
+
+        code, all_records, _ = self.captured_list("--all-history")
+        self.assertEqual(code, 0)
+        by_id = {row["id"]: row for row in all_records}
+        self.assertIn(zero_id, by_id)
+        self.assertIn(only_id, by_id)
+        self.assertEqual(by_id[zero_id]["cwd"], "")
+        self.assertEqual(by_id[only_id]["cwd"], "")
+        self.assertEqual(by_id[zero_id]["recovery_kind"], "zero_byte")
+        self.assertEqual(by_id[only_id]["recovery_kind"], "index_only")
+        self.db.write_bytes(b"not a sqlite index")
+        code, records, diagnostic = self.captured_list("--cwd", self.repo.name)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["id"] for row in records], ["sanitized-session-1"])
+        self.assertIn("raw metadata scan used", diagnostic)
+
+    def test_exact_session_lookup_probes_direct_paths_without_tree_enumeration(self):
+        session_id = "018f0000-0000-7000-8000-000000000001"
+        exact = self.sessions / f"rollout-{session_id}.jsonl"
+        exact.write_text(json.dumps({"type": "session_meta", "payload": {"id": session_id}}) + "\n", encoding="utf-8")
+        with patch.object(Path, "rglob", side_effect=AssertionError("broad enumeration is forbidden")):
+            self.assertEqual(SCOUT.find_session_by_id("live", session_id), exact)
+
+    def test_exact_session_lookup_uses_fresh_metadata_path_without_enumeration(self):
+        session_id = "018f0000-0000-7000-8000-000000000004"
+        custom = self.sessions / "nonstandard-layout-name.jsonl"
+        custom.write_text("".join(json.dumps(row) + "\n" for row in [
+            {"type": "session_meta", "payload": {"id": session_id, "cwd": str(self.repo)}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "custom path"}},
+        ]), encoding="utf-8")
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+        with patch.object(Path, "rglob", side_effect=AssertionError("broad enumeration is forbidden")), \
+             patch.object(SCOUT, "iter_session_paths", side_effect=AssertionError("compatibility enumeration is forbidden")):
+            self.assertEqual(
+                SCOUT.find_session_by_id("live", session_id, profile="default", index_file=str(self.db)), custom
+            )
+
+        # A stale indexed candidate must fall through to the compatibility scan.
+        custom.write_text(custom.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        original_iter = SCOUT.iter_session_paths
+        with patch.object(SCOUT, "iter_session_paths", wraps=original_iter) as iter_paths:
+            self.assertEqual(
+                SCOUT.find_session_by_id("live", session_id, profile="default", index_file=str(self.db)), custom
+            )
+            self.assertGreater(iter_paths.call_count, 0)
+
+    def test_exact_session_lookup_rejects_metadata_path_outside_selected_root(self):
+        session_id = "018f0000-0000-7000-8000-000000000005"
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+        external = self.root / "other-codex-home" / "nonstandard.jsonl"
+        external.parent.mkdir()
+        external.write_text(json.dumps({"type": "session_meta", "payload": {"id": session_id, "cwd": str(self.repo)}}) + "\n", encoding="utf-8")
+        fingerprint = SCOUT._stat_fingerprint(external)
+        db = SCOUT._open_metadata_index(self.db)
+        try:
+            db.execute(
+                "INSERT OR REPLACE INTO session_metadata VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("default", "live", str(external), session_id, str(self.repo), "", *fingerprint),
+            )
+            db.commit()
+        finally:
+            db.close()
+        original_iter = SCOUT.iter_session_paths
+        with patch.object(SCOUT, "iter_session_paths", wraps=original_iter) as iter_paths:
+            self.assertIsNone(SCOUT.find_session_by_id("live", session_id, index_file=str(self.db)))
+            self.assertGreater(iter_paths.call_count, 0)
+
+    def test_exact_session_lookup_keeps_in_root_symlink_alias(self):
+        session_id = "018f0000-0000-7000-8000-000000000006"
+        external = self.root / "external-target.jsonl"
+        external.write_text(json.dumps({"type": "session_meta", "payload": {"id": session_id, "cwd": str(self.repo)}}) + "\n", encoding="utf-8")
+        alias = self.sessions / "nonstandard-symlink-alias.jsonl"
+        alias.symlink_to(external)
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+        with patch.object(SCOUT, "iter_session_paths", side_effect=AssertionError("compatibility enumeration is forbidden")):
+            self.assertEqual(SCOUT.find_session_by_id("live", session_id, index_file=str(self.db)), alias)
+
+    def test_metadata_candidate_read_pins_snapshot_during_concurrent_update(self):
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+        journal_db = sqlite3.connect(self.db)
+        try:
+            journal_db.execute("PRAGMA journal_mode=WAL")
+        finally:
+            journal_db.close()
+        writer_ready = threading.Event()
+        writer_done = threading.Event()
+        writer_errors = []
+        class ReadProxy:
+            def __init__(self, db, db_path):
+                self.db = db
+                self.db_path = db_path
+                self.started_writer = False
+            def execute(self, query, params=()):
+                cursor = self.db.execute(query, params)
+                if "SELECT scope,status,files_seen FROM metadata_coverage" in query and not self.started_writer:
+                    self.started_writer = True
+                    def write_update():
+                        writer_db = sqlite3.connect(self.db_path, timeout=5)
+                        try:
+                            writer_db.execute("BEGIN IMMEDIATE")
+                            writer_ready.set()
+                            writer_db.execute("UPDATE metadata_coverage SET status='partial' WHERE scope='sessions:live'")
+                            writer_db.execute("DELETE FROM session_metadata WHERE source_id='live'")
+                            writer_db.commit()
+                        except Exception as exc:
+                            writer_errors.append(exc)
+                        finally:
+                            writer_db.close()
+                            writer_done.set()
+                    self.thread = threading.Thread(target=write_update)
+                    self.thread.start()
+                    if not writer_ready.wait(2):
+                        raise TimeoutError("writer did not reach commit")
+                return cursor
+            def close(self):
+                self.db.close()
+                if hasattr(self, "thread"):
+                    self.thread.join(3)
+
+        def open_proxy(path, *, readonly=False):
+            # Use a normal connection for this WAL concurrency fixture so the
+            # writer can commit while the reader retains its stable snapshot.
+            return ReadProxy(sqlite3.connect(path), self.db)
+
+        with patch.object(SCOUT, "_open_index", side_effect=open_proxy):
+            candidates, diagnostic, _ = SCOUT.load_fresh_metadata_candidates(
+                [("live", self.sessions)], self.repo.name, [], None, [], index_file=str(self.db)
+            )
+        self.assertIsNotNone(candidates, diagnostic)
+        self.assertEqual([row[2] for row in candidates], ["sanitized-session-1"])
+        self.assertIn("metadata index used", diagnostic)
+        self.assertTrue(writer_done.wait(3))
+        self.assertFalse(writer_errors)
+
     def test_update_indexes_gzipped_session(self):
         compressed_path = self.sessions / "rollout-compressed-session.jsonl.gz"
         records = [
@@ -114,11 +556,223 @@ class LocalIndexTests(unittest.TestCase):
             stream.write("".join(json.dumps(record) + "\n" for record in records))
 
         self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
         with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
             self.invoke("search", "compressed session search marker", "--source", "sessions")
             results = json.loads(stream.getvalue())
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]["session_id"], "compressed-session-1")
+
+    def test_raw_search_bypasses_index_and_matches_gzip_session_source(self):
+        compressed_path = self.sessions / "rollout-compressed-raw.jsonl.gz"
+        records = [
+            {"type": "session_meta", "payload": {"id": "compressed-raw-1", "cwd": str(self.repo)}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "raw parity compressed marker"}},
+        ]
+        with gzip.open(compressed_path, "wt", encoding="utf-8") as stream:
+            stream.write("".join(json.dumps(record) + "\n" for record in records))
+        with patch.object(SCOUT, "_open_index", side_effect=AssertionError("raw search opened index")):
+            code, results, stderr = self.captured_search("raw parity compressed marker", "--raw", "--source", "sessions")
+        self.assertEqual(code, 0)
+        self.assertEqual(results[0]["session_id"], "compressed-raw-1")
+        self.assertIn("indexes_bypassed=true", stderr)
+
+    def test_raw_code_search_matches_explicitly_indexed_repo(self):
+        self.assertEqual(self.invoke("index", "update", "--source", "code", "--repo", str(self.repo)), 0)
+        raw_code, raw, raw_coverage = self.captured_search(
+            "unique code needle path", "--raw", "--source", "code", "--repo", str(self.repo)
+        )
+        indexed_code, indexed, indexed_coverage = self.captured_search(
+            "unique code needle path", "--source", "code", "--repo", self.repo.name
+        )
+        self.assertEqual(raw_code, 0)
+        self.assertEqual(indexed_code, 0)
+        self.assertEqual([(x["path"], x["line"]) for x in raw], [(x["path"], x["line"]) for x in indexed])
+        self.assertIn("indexes_bypassed=true", raw_coverage)
+        self.assertIn("complete_snapshot", indexed_coverage)
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd CLI is required for supported .jsonl.zst parity")
+    def test_raw_index_parity_includes_zstd_session_source(self):
+        zstd_path = self.sessions / "rollout-zstd-parity.jsonl.zst"
+        content = "\n".join((
+            json.dumps({"type": "session_meta", "payload": {"id": "zstd-parity-1", "cwd": str(self.repo)}}),
+            json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "zstd parity source marker"}}),
+        )) + "\n"
+        encoded = subprocess.run(["zstd", "-q", "-c"], input=content.encode(), capture_output=True, check=True).stdout
+        zstd_path.write_bytes(encoded)
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        raw_code, raw, _ = self.captured_search("zstd parity source marker", "--raw", "--source", "sessions")
+        indexed_code, indexed, _ = self.captured_search("zstd parity source marker", "--source", "sessions")
+        self.assertEqual(raw_code, 0)
+        self.assertEqual(indexed_code, 0)
+        self.assertEqual([(x["path"], x["line"], x["session_id"]) for x in raw],
+                         [(x["path"], x["line"], x["session_id"]) for x in indexed])
+
+    def test_raw_index_parity_includes_symlinked_plain_and_gzip_logs(self):
+        external = self.root / "external-session-targets"
+        external.mkdir()
+        plain_target = external / "rollout-symlink-plain.jsonl"
+        gzip_target = external / "rollout-symlink-gzip.jsonl.gz"
+        plain_records = [
+            {"type": "session_meta", "payload": {"id": "symlink-plain-1", "cwd": str(self.repo)}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "symlink parity marker"}},
+        ]
+        gzip_records = [
+            {"type": "session_meta", "payload": {"id": "symlink-gzip-1", "cwd": str(self.repo)}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "symlink parity marker"}},
+        ]
+        plain_target.write_text("".join(json.dumps(row) + "\n" for row in plain_records), encoding="utf-8")
+        with gzip.open(gzip_target, "wt", encoding="utf-8") as stream:
+            stream.write("".join(json.dumps(row) + "\n" for row in gzip_records))
+        alias_dir = self.sessions / "linked"
+        alias_dir.mkdir()
+        plain_link = alias_dir / plain_target.name
+        gzip_link = alias_dir / gzip_target.name
+        plain_link.symlink_to(plain_target)
+        gzip_link.symlink_to(gzip_target)
+
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "live"), 0)
+        raw_code, raw, _ = self.captured_search("symlink parity marker", "--raw", "--source", "sessions")
+        indexed_code, indexed, _ = self.captured_search("symlink parity marker", "--source", "sessions")
+        self.assertEqual(raw_code, 0)
+        self.assertEqual(indexed_code, 0)
+        self.assertEqual({row["path"] for row in raw}, {str(plain_link), str(gzip_link)})
+        self.assertEqual(sorted((row["path"], row["line"], row["session_id"]) for row in raw),
+                         sorted((row["path"], row["line"], row["session_id"]) for row in indexed))
+        list_code, listed, list_diagnostic = self.captured_list("--cwd", self.repo.name)
+        self.assertEqual(list_code, 0)
+        self.assertTrue({"symlink-plain-1", "symlink-gzip-1"}.issubset({row["id"] for row in listed}))
+        self.assertIn("metadata index used", list_diagnostic)
+
+    def test_rebuild_live_scope_preserves_archived_index_entries(self):
+        archived = self.archive / "rollout-archived-scope.jsonl"
+        archived.write_text("\n".join((
+            json.dumps({"type": "session_meta", "payload": {"id": "archived-scope-1", "cwd": str(self.repo)}}),
+            json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "archived scope marker"}}),
+        )) + "\n", encoding="utf-8")
+        self.assertEqual(self.invoke("index", "metadata-update", "--sessions", "all"), 0)
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions", "--sessions", "all"), 0)
+        self.assertEqual(self.invoke("index", "rebuild", "--source", "sessions", "--sessions", "live"), 0)
+        db = SCOUT._open_metadata_index(self.db)
+        try:
+            metadata_ids = {row[0] for row in db.execute(
+                "SELECT session_id FROM session_metadata WHERE source_id='archived'"
+            )}
+            self.assertIn("archived-scope-1", metadata_ids)
+        finally:
+            db.close()
+        code, results, stderr = self.captured_search("archived scope marker", "--source", "sessions")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["session_id"], "archived-scope-1")
+        self.assertIn('"scope":"sessions:archived"', stderr)
+
+    def test_indexed_coverage_warns_that_source_freshness_is_unverified(self):
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions", "--sessions", "all"), 0)
+        code, results, stderr = self.captured_search("unique session needle phrase", "--source", "sessions")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(results), 1)
+        self.assertIn('"status":"complete_snapshot"', stderr)
+        self.assertIn('"scope":"sessions:live"', stderr)
+        self.assertIn('"freshness":"unverified_since_last_explicit_refresh"', stderr)
+        self.assertIn("search --raw", stderr)
+
+    def test_stale_index_warning_and_explicit_refresh_restore_raw_parity_across_changes(self):
+        self.write_session("parity marker original")
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions", "--sessions", "all"), 0)
+
+        added = self.sessions / "rollout-added-parity.jsonl"
+        added.write_text("\n".join((
+            json.dumps({"type": "session_meta", "payload": {"id": "added-parity-1", "cwd": str(self.repo)}}),
+            json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "parity marker addition"}}),
+        )) + "\n", encoding="utf-8")
+        self.write_session("parity marker edited")
+        raw_code, raw_before, raw_stderr = self.captured_search("parity marker", "--raw", "--source", "sessions", "--sessions", "all")
+        indexed_code, indexed_before, indexed_stderr = self.captured_search("parity marker", "--source", "sessions")
+        self.assertEqual(raw_code, 0)
+        self.assertEqual(indexed_code, 0)
+        self.assertEqual(len(raw_before), 2)
+        self.assertEqual(len(indexed_before), 1)
+        self.assertIn("unverified_since_last_explicit_refresh", indexed_stderr)
+        self.assertIn("indexes_bypassed=true", raw_stderr)
+
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions", "--sessions", "all"), 0)
+        raw_code, raw_after, _ = self.captured_search("parity marker", "--raw", "--source", "sessions", "--sessions", "all")
+        indexed_code, indexed_after, _ = self.captured_search("parity marker", "--source", "sessions")
+        identity = lambda rows: sorted((row["path"], row["line"], row["session_id"]) for row in rows)
+        self.assertEqual(raw_code, 0)
+        self.assertEqual(indexed_code, 0)
+        self.assertEqual(identity(raw_after), identity(indexed_after))
+
+        moved = self.archive / "rollout-moved-parity.jsonl"
+        self.session.rename(moved)
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions", "--sessions", "all"), 0)
+        raw_code, raw_moved, _ = self.captured_search("parity marker", "--raw", "--source", "sessions", "--sessions", "all")
+        indexed_code, indexed_moved, _ = self.captured_search("parity marker", "--source", "sessions")
+        self.assertEqual(raw_code, 0)
+        self.assertEqual(indexed_code, 0)
+        self.assertEqual(identity(raw_moved), identity(indexed_moved))
+        self.assertEqual(len(raw_moved), 2)
+
+        added.unlink()
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions", "--sessions", "all"), 0)
+        raw_code, raw_deleted, _ = self.captured_search("parity marker", "--raw", "--source", "sessions", "--sessions", "all")
+        indexed_code, indexed_deleted, _ = self.captured_search("parity marker", "--source", "sessions")
+        self.assertEqual(raw_code, 0)
+        self.assertEqual(indexed_code, 0)
+        self.assertEqual(identity(raw_deleted), identity(indexed_deleted))
+        self.assertEqual(len(raw_deleted), 1)
+
+    def test_missing_and_corrupt_index_fail_visibly_while_raw_remains_available(self):
+        code, results, stderr = self.captured_search("unique session needle phrase", "--source", "sessions")
+        self.assertEqual(code, 2)
+        self.assertEqual(results, [])
+        self.assertIn("index update", stderr)
+        self.assertIn("search --raw", stderr)
+        self.assertEqual(self.captured_search("unique session needle phrase", "--raw", "--source", "sessions")[0], 0)
+
+        self.db.write_bytes(b"not sqlite data")
+        code, results, stderr = self.captured_search("unique session needle phrase", "--source", "sessions")
+        self.assertEqual(code, 2)
+        self.assertEqual(results, [])
+        self.assertIn("corrupt", stderr)
+        self.assertIn("index rebuild", stderr)
+        with patch("sys.stderr", new_callable=__import__("io").StringIO) as rebuild_err:
+            self.assertEqual(self.invoke("index", "rebuild", "--source", "sessions"), 2)
+        self.assertIn("index clear", rebuild_err.getvalue())
+        self.assertIn("index rebuild", rebuild_err.getvalue())
+        self.assertEqual(self.db.read_bytes(), b"not sqlite data")
+        self.assertEqual(self.captured_search("unique session needle phrase", "--raw", "--source", "sessions")[0], 0)
+
+    def test_partial_update_persists_degraded_coverage_for_indexed_search(self):
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        original_read_bytes = Path.read_bytes
+        def guarded_read(path):
+            if path == self.session:
+                raise PermissionError("injected partial update")
+            return original_read_bytes(path)
+        with patch.object(Path, "read_bytes", guarded_read), patch("sys.stderr", new_callable=__import__("io").StringIO):
+            self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 2)
+        code, results, stderr = self.captured_search("unique session needle phrase", "--source", "sessions")
+        self.assertEqual(code, 2)
+        self.assertTrue(results)
+        self.assertIn('"status":"partial"', stderr)
+        self.assertIn('"warning_count":1', stderr)
+        self.assertIn("coverage is incomplete or unknown", stderr)
+        self.assertIn("search --raw", stderr)
+
+    def test_unknown_coverage_fails_visibly_instead_of_claiming_success(self):
+        self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
+        db = SCOUT.sqlite3.connect(self.db)
+        db.execute("DROP TABLE index_coverage")
+        db.commit(); db.close()
+        code, results, stderr = self.captured_search("unique session needle phrase", "--source", "sessions")
+        self.assertEqual(code, 2)
+        self.assertTrue(results)
+        self.assertIn('"status":"unknown_or_unrecorded"', stderr)
+        self.assertIn("coverage is incomplete or unknown", stderr)
+        self.assertIn("search --raw", stderr)
 
     def test_malformed_compressed_session_update_preserves_existing_index(self):
         self.assertEqual(self.invoke("index", "update", "--source", "sessions"), 0)
@@ -152,7 +806,7 @@ class LocalIndexTests(unittest.TestCase):
             self.assertIn("1 source metadata warning(s)", err.getvalue())
 
         with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
-            self.assertEqual(self.invoke("search", "readable metadata fallback marker", "--source", "sessions"), 0)
+            self.assertEqual(self.invoke("search", "readable metadata fallback marker", "--source", "sessions"), 2)
             result = json.loads(stream.getvalue())
         self.assertEqual(len(result), 1)
         self.assertIsNone(result[0]["session_id"])
@@ -199,7 +853,7 @@ class LocalIndexTests(unittest.TestCase):
                     self.assertIn("Partial index coverage", err.getvalue())
                     self.assertIn("source metadata warning(s)", err.getvalue())
                 with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
-                    self.assertEqual(self.invoke("search", query, "--source", "sessions"), 0)
+                    self.assertEqual(self.invoke("search", query, "--source", "sessions"), 2)
                     results = json.loads(stream.getvalue())
                 self.assertEqual(len(results), 1)
                 self.assertEqual(results[0]["session_id"], expected_id)
@@ -232,7 +886,7 @@ class LocalIndexTests(unittest.TestCase):
                     self.assertIn("Partial index coverage", err.getvalue())
                     self.assertIn("source metadata warning(s)", err.getvalue())
                 with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
-                    self.assertEqual(self.invoke("search", query, "--source", "sessions"), 0)
+                    self.assertEqual(self.invoke("search", query, "--source", "sessions"), 2)
                     results = json.loads(stream.getvalue())
                 self.assertEqual(len(results), 1)
                 self.assertIsNone(results[0]["session_id"])
@@ -292,7 +946,7 @@ class LocalIndexTests(unittest.TestCase):
         self.assertEqual(metadata, ("", ""))
         self.assertEqual(digest_after, digest_before)
         with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
-            self.assertEqual(self.invoke("search", query, "--source", "sessions"), 0)
+            self.assertEqual(self.invoke("search", query, "--source", "sessions"), 2)
             results = json.loads(stream.getvalue())
         self.assertEqual(len(results), 1)
         self.assertIsNone(results[0]["session_id"])
@@ -409,7 +1063,9 @@ class LocalIndexTests(unittest.TestCase):
             def close(self): pass
         fake = FakeDb()
         parsed = SCOUT.build_parser().parse_args(["search", "commonword", "--limit", "2", "--index-file", str(self.db)])
-        with patch.object(SCOUT, "_open_index", return_value=fake), patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
+        with patch.object(SCOUT, "_open_index", return_value=fake), \
+             patch.object(SCOUT, "_report_index_coverage", return_value="complete_snapshot"), \
+             patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
             self.assertEqual(parsed.func(parsed), 0)
             results = json.loads(stream.getvalue())
         self.assertEqual([row["path"] for row in results], ["/same", "/other"])
@@ -434,6 +1090,52 @@ class LocalIndexTests(unittest.TestCase):
         with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
             self.invoke("search", "unique session needle phrase", "--source", "sessions")
             self.assertTrue(json.loads(stream.getvalue()))
+
+    def test_clear_waits_for_inflight_update_and_leaves_index_absent(self):
+        update_entered_open = threading.Event()
+        release_update = threading.Event()
+        clear_started = threading.Event()
+        clear_finished = threading.Event()
+        update_result = []
+        clear_result = []
+        original_open_index = SCOUT._open_index
+
+        def delayed_open_index(path, *, readonly=False):
+            update_entered_open.set()
+            if not release_update.wait(5):
+                raise TimeoutError("test did not release updater")
+            return original_open_index(path, readonly=readonly)
+
+        update_args = SCOUT.build_parser().parse_args([
+            "index", "update", "--source", "sessions", "--index-file", str(self.db)
+        ])
+        clear_args = SCOUT.build_parser().parse_args(["index", "clear", "--index-file", str(self.db)])
+
+        def update():
+            update_result.append(update_args.func(update_args))
+
+        def clear():
+            clear_started.set()
+            clear_result.append(clear_args.func(clear_args))
+            clear_finished.set()
+
+        with patch.object(SCOUT, "_open_index", delayed_open_index):
+            updater = threading.Thread(target=update)
+            updater.start()
+            self.assertTrue(update_entered_open.wait(3), "update did not enter the index open phase")
+            clearer = threading.Thread(target=clear)
+            clearer.start()
+            self.assertTrue(clear_started.wait(3), "clear thread did not start")
+            self.assertFalse(clear_finished.wait(0.1), "clear must wait for the in-flight update lock")
+            release_update.set()
+            updater.join(5)
+            clearer.join(5)
+
+        self.assertFalse(updater.is_alive())
+        self.assertFalse(clearer.is_alive())
+        self.assertEqual(update_result, [0])
+        self.assertEqual(clear_result, [0])
+        self.assertFalse(self.db.exists())
 
     def test_schema_migration_invalidates_digests_and_reindexes(self):
         db = SCOUT.sqlite3.connect(self.db)
@@ -484,7 +1186,7 @@ class LocalIndexTests(unittest.TestCase):
     def test_profiles_are_isolated_and_source_files_remain_readonly(self):
         before = self.session.read_bytes()
         self.assertEqual(self.invoke("index", "update", "--profile", "one", "--source", "sessions"), 0)
-        self.assertEqual(self.invoke("search", "needle", "--profile", "default"), 0)
+        self.assertEqual(self.invoke("search", "needle", "--profile", "default"), 2)
         with patch("sys.stdout", new_callable=__import__("io").StringIO) as stream:
             self.invoke("search", "needle", "--profile", "one")
             self.assertTrue(json.loads(stream.getvalue()))

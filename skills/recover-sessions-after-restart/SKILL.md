@@ -14,11 +14,40 @@ identified. Expand the time window or directory scope only if no relevant
 results are found, retaining a bound. Use full-file search only when explicitly
 requested and appropriate.
 
+## Resolve bundled tools
+
+Resolve this loaded skill's directory first. The Scout executable is at the
+relative sibling path `../codex-session-scout/scripts/codex-session-scout`; the
+launch helper is at `scripts/launch_locked.py`. Claude Code plugin skills expand
+`${CLAUDE_SKILL_DIR}` in skill markdown. Codex does not document a
+skill-directory environment variable, so use the actual source path of this
+loaded skill shown in the active skill entry/context and set `SKILL_DIR` to its
+containing directory. Do not assume Claude substitutions work in Codex, and do
+not guess a home/cache/version path.
+
+```sh
+SKILL_DIR="${CLAUDE_SKILL_DIR:-}"
+# On Codex, set SKILL_DIR from the exact active skill source path in context.
+SCOUT_SCRIPT="$SKILL_DIR/../codex-session-scout/scripts/codex-session-scout"
+LAUNCH_SCRIPT="$SKILL_DIR/scripts/launch_locked.py"
+if [ -z "$SKILL_DIR" ] || [ ! -x "$SCOUT_SCRIPT" ] || [ ! -f "$LAUNCH_SCRIPT" ]; then
+  printf 'Cannot find the bundled Scout or recovery helper relative to the loaded skill; resolve this installed skill root and check the plugin installation.\n' >&2
+  exit 2
+fi
+```
+
+Every command example below is a fragment. Prepend this resolver block in the
+same shell invocation; shell variables do not carry between separate tool
+calls. Do not run a fragment by itself.
+For host substitution details, see the
+[Claude Code skill directory variables](https://code.claude.com/docs/en/skills#available-string-substitutions)
+and [Codex plugin resource layout](https://developers.openai.com/plugins/build/plugins#path-rules).
+
 ## Find roots and show candidates
 
 1. Discover sessions with Codex Session Scout:
    ~~~sh
-   uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --view ops --active-within 24h --cwd /relevant/project --format json
+   uv run "$SCOUT_SCRIPT" list --view ops --active-within 24h --cwd /relevant/project --format json
    ~~~
    For each possible root, keep the full ID, session path, recorded cwd, runtime, and latest task/turn status. Run recovery-evidence FULL_ID --format json. If evidence is partial or a failure detail is missing, inspect a bounded tail of the exact session log. Use full fetch only when explicitly requested and appropriate.
 
@@ -59,7 +88,7 @@ A latest-turn HTTP 403 or positively evidenced, non-quoted/non-negated exhausted
 - State the recorded cwd before launch. Launch from that exact existing directory. Do not pass -w or create a worktree.
 - Use the Desktop app's own resume route for Desktop. For CLI/OMX, use the repository helper with the exact ID, session path, and cwd:
   ~~~sh
-  python3 ~/.agents/skills/recover-sessions-after-restart/scripts/launch_locked.py \
+  python3 "$LAUNCH_SCRIPT" \
     --session-id FULL_ID \
     --session-path /exact/session/path/FULL_ID.jsonl \
     --cwd /exact/recorded/session/cwd \

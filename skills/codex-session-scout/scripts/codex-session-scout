@@ -19,9 +19,10 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 from collections import deque
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 __version__ = "2.7.1"
@@ -97,11 +98,11 @@ def open_session_text(path: Path):
             finally:
                 try:
                     proc.terminate()
-                except Exception:
+                except (OSError, subprocess.SubprocessError):
                     pass
                 try:
                     proc.wait(timeout=1)
-                except Exception:
+                except (OSError, subprocess.SubprocessError):
                     pass
         return
 
@@ -355,6 +356,43 @@ def iter_session_paths(source_roots: list[tuple[str, Path]]):
                     yield source_name, path
 
 
+def iter_exact_session_paths(source_roots: list[tuple[str, Path]], session_ids: set[str]):
+    """Probe finite direct ID-derived Codex paths without enumerating directories.
+
+    Codex's dated rollout layout uses UUIDv7 timestamps in the ID. Flat logs are
+    also supported for older and synthetic stores. Other layouts stay unresolved.
+    """
+    suffixes = (".jsonl", ".jsonl.gz", ".jsonl.zst")
+    for source_name, root in source_roots:
+        if not root.exists():
+            continue
+        for session_id in session_ids:
+            if not session_id:
+                continue
+            names = {f"rollout-{session_id}{suffix}" for suffix in suffixes}
+            date_stamps = []
+            try:
+                parsed_id = uuid.UUID(session_id)
+                if parsed_id.version == 7:
+                    timestamp = (parsed_id.int >> 80) / 1000
+                    date_stamps = [datetime.fromtimestamp(timestamp, timezone.utc),
+                                   datetime.fromtimestamp(timestamp).astimezone()]
+            except (ValueError, OverflowError, OSError):
+                pass
+            candidates = {root / name for name in names}
+            for stamp in date_stamps:
+                for second_offset in range(-2, 3):
+                    local_stamp = stamp + timedelta(seconds=second_offset)
+                    date_root = root / local_stamp.strftime("%Y") / local_stamp.strftime("%m") / local_stamp.strftime("%d")
+                    dated_prefix = "rollout-" + local_stamp.strftime("%Y-%m-%dT%H-%M-%S") + "-" + session_id
+                    for suffix in suffixes:
+                        candidates.add(date_root / f"rollout-{session_id}{suffix}")
+                        candidates.add(date_root / f"{dated_prefix}{suffix}")
+            for path in candidates:
+                if path.is_file() and extract_id_from_filename(path.name) == session_id:
+                    yield source_name, path
+
+
 def iter_index_session_paths(source_name: str, root: Path):
     """Strict enumeration for indexing; unlike legacy scans, surface errors."""
     pending = [root]
@@ -367,14 +405,157 @@ def iter_index_session_paths(source_name: str, root: Path):
                     path = Path(entry.path)
                     if entry.is_dir(follow_symlinks=False):
                         pending.append(path)
-                    elif entry.name.endswith(suffixes) and entry.is_file(follow_symlinks=False):
+                    elif entry.name.endswith(suffixes) and entry.is_file(follow_symlinks=True):
                         yield source_name, path
+        except OSError as exc:
+            raise OSError(f"unable to enumerate {directory}: {exc}") from exc
+
+
+def _stat_fingerprint(path: Path) -> tuple[int, int, int, int, int]:
+    info = path.stat()
+    return (int(info.st_dev), int(info.st_ino), int(info.st_size), int(info.st_mtime_ns), int(info.st_ctime_ns))
+
+
+def iter_index_session_tree(source_name: str, root: Path):
+    """Yield source files and capture every traversed directory for freshness checks."""
+    pending = [root]
+    suffixes = (".jsonl", ".jsonl.gz", ".jsonl.zst")
+    while pending:
+        directory = pending.pop()
+        try:
+            before = _stat_fingerprint(directory)
+            found = []
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif entry.name.endswith(suffixes) and entry.is_file(follow_symlinks=True):
+                        found.append(path)
+            after = _stat_fingerprint(directory)
+            if before != after:
+                raise OSError(f"directory changed while being indexed: {directory}")
+            yield ("directory", source_name, directory, after)
+            for path in found:
+                yield ("session", source_name, path, _stat_fingerprint(path))
         except OSError as exc:
             raise OSError(f"unable to enumerate {directory}: {exc}") from exc
 
 
 def _index_db_path(raw: str | None) -> Path:
     return Path(raw).expanduser() if raw else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "scout-search.sqlite3"
+
+
+def load_fresh_metadata_candidates(source_roots, cwd_query, cwd_regexes, repo_query, repo_regexes, *, profile="default", index_file=None):
+    """Return filtered metadata paths only when every selected source snapshot is fresh."""
+    index_path = _index_db_path(index_file)
+    stat_count = 0
+    try:
+        db = _open_index(index_path, readonly=True)
+    except (RuntimeError, OSError, sqlite3.DatabaseError) as exc:
+        return None, f"metadata index unavailable ({exc}); raw metadata scan used", stat_count
+    try:
+        db.execute("BEGIN")
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"session_metadata", "session_directories", "metadata_coverage"}.issubset(tables):
+            return None, "metadata snapshot unavailable; raw metadata scan used", stat_count
+        source_ids = [name for name, _ in source_roots]
+        freshness_checks = []
+        coverage = {row[0]: (row[1], row[2]) for row in db.execute(
+            "SELECT scope,status,files_seen FROM metadata_coverage WHERE profile=?", (profile,)
+        ).fetchall()}
+        if any(coverage.get(f"sessions:{source_id}", (None, None))[0] != "complete" for source_id in source_ids):
+            return None, "metadata coverage is incomplete; raw metadata scan used", stat_count
+        for source_id, root in source_roots:
+            dir_rows = db.execute(
+                "SELECT dir_path,dev,ino,size,mtime_ns,ctime_ns FROM session_directories WHERE profile=? AND source_id=?",
+                (profile, source_id),
+            ).fetchall()
+            if not any(row[0] == str(root) for row in dir_rows):
+                return None, "metadata directory manifest is incomplete; raw metadata scan used", stat_count
+            for dir_path, dev, ino, size, mtime_ns, ctime_ns in dir_rows:
+                if not isinstance(dir_path, str) or not dir_path.strip() or "\0" in dir_path:
+                    return None, "metadata directory manifest contains an invalid path; raw metadata scan used", stat_count
+                stat_count += 1
+                try:
+                    current = _stat_fingerprint(Path(dir_path))
+                except (OSError, ValueError, TypeError):
+                    current = None
+                stored = None if dev is None else (dev, ino, size, mtime_ns, ctime_ns)
+                if current != stored:
+                    return None, "metadata directory freshness changed; raw metadata scan used", stat_count
+                freshness_checks.append((Path(dir_path), stored, "directory"))
+            metadata_rows = db.execute(
+                "SELECT source_path,session_id,cwd,repo,dev,ino,size,mtime_ns,ctime_ns FROM session_metadata WHERE profile=? AND source_id=?",
+                (profile, source_id),
+            ).fetchall()
+            if len(metadata_rows) != coverage[f"sessions:{source_id}"][1]:
+                return None, "metadata file manifest is incomplete; raw metadata scan used", stat_count
+            for source_path, session_id, cwd, repo, dev, ino, size, mtime_ns, ctime_ns in metadata_rows:
+                if not isinstance(source_path, str) or not source_path.strip():
+                    return None, "metadata file manifest contains an invalid path; raw metadata scan used", stat_count
+                if session_id is not None and not isinstance(session_id, str):
+                    return None, "metadata file manifest contains an invalid session id; raw metadata scan used", stat_count
+                if cwd is not None and not isinstance(cwd, str):
+                    return None, "metadata file manifest contains an invalid cwd; raw metadata scan used", stat_count
+                if repo is not None and not isinstance(repo, str):
+                    return None, "metadata file manifest contains an invalid repo; raw metadata scan used", stat_count
+                stat_count += 1
+                try:
+                    current = _stat_fingerprint(Path(source_path))
+                except (OSError, ValueError, TypeError):
+                    current = None
+                if current != (dev, ino, size, mtime_ns, ctime_ns):
+                    return None, "metadata file freshness changed; raw metadata scan used", stat_count
+                freshness_checks.append((Path(source_path), (dev, ino, size, mtime_ns, ctime_ns), "file"))
+        rows = db.execute(
+            "SELECT source_id,source_path,session_id,cwd,repo FROM session_metadata WHERE profile=? ORDER BY source_id,source_path",
+            (profile,),
+        ).fetchall()
+        candidates = []
+        root_by_source = {name: Path(os.path.abspath(root)) for name, root in source_roots}
+        for source_id, source_path, session_id, cwd, repo in rows:
+            if source_id not in source_ids:
+                continue
+            if not isinstance(source_path, str) or not source_path.strip():
+                return None, "metadata candidate has an invalid path; raw metadata scan used", stat_count
+            if session_id is not None and not isinstance(session_id, str):
+                return None, "metadata candidate has an invalid session id; raw metadata scan used", stat_count
+            if cwd is not None and not isinstance(cwd, str):
+                return None, "metadata candidate has an invalid cwd; raw metadata scan used", stat_count
+            if repo is not None and not isinstance(repo, str):
+                return None, "metadata candidate has an invalid repo; raw metadata scan used", stat_count
+            candidate_path = Path(os.path.abspath(source_path))
+            try:
+                candidate_path.relative_to(root_by_source[source_id])
+            except ValueError:
+                return None, "metadata candidate path is outside its selected source root; raw metadata scan used", stat_count
+            cwd_value = cwd or ""
+            repo_value = repo or ""
+            if cwd_query and cwd_query.casefold() not in cwd_value.casefold():
+                continue
+            if cwd_regexes and not any(pattern.search(cwd_value) for pattern in cwd_regexes):
+                continue
+            if repo_query and repo_query.casefold() not in repo_value.casefold():
+                continue
+            if repo_regexes and not any(pattern.search(repo_value) for pattern in repo_regexes):
+                continue
+            candidates.append((source_id, candidate_path, session_id or ""))
+        # Recheck the whole snapshot after candidate selection so writes/additions
+        # occurring during the first validation pass cannot silently stale results.
+        for checked_path, expected, object_kind in freshness_checks:
+            stat_count += 1
+            try:
+                current = _stat_fingerprint(checked_path)
+            except (OSError, ValueError, TypeError):
+                current = None
+            if current != expected:
+                return None, f"metadata {object_kind} changed during validation; raw metadata scan used", stat_count
+        return candidates, f"metadata index used; freshness verified ({stat_count} file/directory stats)", stat_count
+    except (sqlite3.DatabaseError, OSError) as exc:
+        return None, f"metadata index could not be verified ({exc}); raw metadata scan used", stat_count
+    finally:
+        db.close()
 
 
 def _secure_index_file(path: Path) -> bool:
@@ -442,6 +623,7 @@ def _open_index(path: Path, *, readonly: bool = False):
             db.execute("PRAGMA journal_mode=DELETE")
             db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(profile,kind,source_id,source_path,session_id,repo_root,line,column_offset,body)")
             db.execute("CREATE TABLE IF NOT EXISTS sources(profile TEXT,kind TEXT,source_id TEXT,source_path TEXT,digest TEXT, PRIMARY KEY(profile,kind,source_id,source_path))")
+            db.execute("CREATE TABLE IF NOT EXISTS index_coverage(profile TEXT,scope TEXT,status TEXT,updated_at TEXT,files_seen INTEGER,warning_count INTEGER,PRIMARY KEY(profile,scope))")
             columns = {row[1] for row in db.execute("PRAGMA table_info(docs)")}
             if "column_offset" not in columns:
                 # Preserve all profiles and kinds while upgrading the row shape.
@@ -453,11 +635,14 @@ def _open_index(path: Path, *, readonly: bool = False):
                 db.execute("ALTER TABLE docs_migrated RENAME TO docs")
                 db.execute("DELETE FROM sources")
             db.commit()
-        except sqlite3.OperationalError as exc:
+        except sqlite3.DatabaseError as exc:
             db.close()
             if "no such module: fts5" in str(exc).lower():
                 raise RuntimeError("SQLite FTS5 is unavailable; existing scan-based list --fulltext remains available") from exc
-            raise RuntimeError(f"Unable to initialize local search index {path}: {exc}") from exc
+            raise RuntimeError(
+                f"Unable to initialize local search index {path}; it may be corrupt: {exc}. "
+                "Use 'index clear', then 'index rebuild' (or 'index update'), or use 'search --raw'."
+            ) from exc
     return db
 
 
@@ -497,7 +682,147 @@ def _index_source_file(db, profile: str, kind: str, source_id: str, path: Path, 
     return True
 
 
-def run_index(args) -> int:
+def _open_metadata_index(path: Path):
+    """Open only metadata tables; this path never creates or writes FTS docs."""
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(f"Unable to create local metadata index directory {path.parent}: {exc}") from exc
+    _secure_index_file(path)
+    db = None
+    try:
+        db = sqlite3.connect(path)
+        db.execute("PRAGMA journal_mode=DELETE")
+        db.execute("CREATE TABLE IF NOT EXISTS metadata_coverage(profile TEXT,scope TEXT,status TEXT,updated_at TEXT,files_seen INTEGER,warning_count INTEGER,PRIMARY KEY(profile,scope))")
+        db.execute("CREATE TABLE IF NOT EXISTS session_metadata(profile TEXT,source_id TEXT,source_path TEXT,session_id TEXT,cwd TEXT,repo TEXT,dev INTEGER,ino INTEGER,size INTEGER,mtime_ns INTEGER,ctime_ns INTEGER,PRIMARY KEY(profile,source_id,source_path))")
+        db.execute("CREATE TABLE IF NOT EXISTS session_directories(profile TEXT,source_id TEXT,dir_path TEXT,dev INTEGER,ino INTEGER,size INTEGER,mtime_ns INTEGER,ctime_ns INTEGER,PRIMARY KEY(profile,source_id,dir_path))")
+        db.commit()
+        return db
+    except sqlite3.DatabaseError as exc:
+        try:
+            db.close()
+        except Exception:
+            pass
+        raise RuntimeError(f"Unable to initialize metadata index {path}: {exc}") from exc
+
+
+def _read_session_header_metadata(path: Path) -> tuple[str, str, str]:
+    """Read just the initial session_meta record, never the transcript body."""
+    with open_session_text(path) as stream:
+        first = json.loads(next(stream, "{}"))
+    if not isinstance(first, dict) or first.get("type") != "session_meta":
+        raise ValueError("first record is not session metadata")
+    payload = first.get("payload")
+    if not isinstance(payload, dict):
+        raise ValueError("session metadata payload is not an object")
+    raw_id = payload.get("id")
+    session_id = raw_id.strip() if isinstance(raw_id, str) else ""
+    raw_cwd = payload.get("cwd")
+    cwd = raw_cwd.strip() if isinstance(raw_cwd, str) else ""
+    return session_id, cwd, derive_repo_hint(cwd, payload.get("git"))
+
+
+def _run_metadata_update_locked(args) -> int:
+    if args.source != "sessions":
+        print("metadata-update supports only --source sessions", file=sys.stderr)
+        return 2
+    path = _index_db_path(args.index_file)
+    try:
+        db = _open_metadata_index(path)
+    except (RuntimeError, OSError, sqlite3.DatabaseError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    source_ids = ("live",) if args.sessions == "live" else ("live", "archived")
+    roots = build_source_roots("all" if args.sessions == "all" else "live")
+    state_by_source = {}
+    rows_by_source = {}
+    dirs_by_source = {}
+    errors = []
+    try:
+        for source_id, root in roots:
+            state_by_source[source_id] = {"status": "complete", "files_seen": 0, "warning_count": 0}
+            rows_by_source[source_id] = []
+            dirs_by_source[source_id] = []
+            if not root.exists():
+                dirs_by_source[source_id].append((str(root), None))
+                continue
+            try:
+                for item_kind, item_source, item_path, fingerprint in iter_index_session_tree(source_id, root):
+                    if item_kind == "directory":
+                        dirs_by_source[item_source].append((str(item_path), fingerprint))
+                        continue
+                    state_by_source[source_id]["files_seen"] += 1
+                    try:
+                        sid, cwd, repo = _read_session_header_metadata(item_path)
+                        if not sid or not cwd:
+                            raise ValueError("session metadata is missing id or cwd")
+                        file_fingerprint = _stat_fingerprint(item_path)
+                        if file_fingerprint != fingerprint:
+                            state_by_source[source_id]["status"] = "partial"
+                            state_by_source[source_id]["warning_count"] += 1
+                            errors.append(f"session file changed while reading metadata: {item_path}")
+                        rows_by_source[source_id].append((str(item_path), sid, cwd, repo, file_fingerprint))
+                    except (OSError, EOFError, ValueError, json.JSONDecodeError) as exc:
+                        state_by_source[source_id]["status"] = "partial"
+                        state_by_source[source_id]["warning_count"] += 1
+                        errors.append(f"unable to read session header {item_path}: {exc}")
+            except OSError as exc:
+                state_by_source[source_id]["status"] = "partial"
+                state_by_source[source_id]["warning_count"] += 1
+                errors.append(f"unable to enumerate session root {root}: {exc}")
+        # Validate collected metadata against the scan fingerprints before commit.
+        for source_id in source_ids:
+            for directory, expected in dirs_by_source[source_id]:
+                try:
+                    actual = _stat_fingerprint(Path(directory))
+                except OSError:
+                    actual = None
+                if actual != expected:
+                    state_by_source[source_id]["status"] = "partial"
+                    state_by_source[source_id]["warning_count"] += 1
+                    errors.append(f"session directory changed during metadata update: {directory}")
+            for source_path, _, _, _, expected in rows_by_source[source_id]:
+                try:
+                    actual = _stat_fingerprint(Path(source_path))
+                except OSError:
+                    actual = None
+                if actual != expected:
+                    state_by_source[source_id]["status"] = "partial"
+                    state_by_source[source_id]["warning_count"] += 1
+                    errors.append(f"session file changed during metadata update: {source_path}")
+        refreshed_at = datetime.now(timezone.utc).isoformat()
+        db.execute("BEGIN")
+        for source_id in source_ids:
+            # Enumeration errors preserve the old rows but mark them unusable.
+            if state_by_source[source_id]["warning_count"] == 0 or rows_by_source[source_id] or dirs_by_source[source_id]:
+                db.execute("DELETE FROM session_metadata WHERE profile=? AND source_id=?", (args.profile, source_id))
+                db.execute("DELETE FROM session_directories WHERE profile=? AND source_id=?", (args.profile, source_id))
+                for source_path, sid, cwd, repo, fingerprint in rows_by_source[source_id]:
+                    db.execute("INSERT INTO session_metadata VALUES(?,?,?,?,?,?,?,?,?,?,?)", (args.profile, source_id, source_path, sid, cwd, repo, *fingerprint))
+                for directory, fingerprint in dirs_by_source[source_id]:
+                    db.execute("INSERT INTO session_directories VALUES(?,?,?,?,?,?,?,?)", (args.profile, source_id, directory, *(fingerprint or (None, None, None, None, None))))
+            state = state_by_source[source_id]
+            db.execute("INSERT OR REPLACE INTO metadata_coverage VALUES(?,?,?,?,?,?)", (args.profile, f"sessions:{source_id}", state["status"], refreshed_at, state["files_seen"], state["warning_count"]))
+        db.commit()
+        files_seen = sum(state["files_seen"] for state in state_by_source.values())
+        print(f"Refreshed session metadata for {files_seen} source files in profile {args.profile!r} ({path}); transcript bodies were not indexed")
+        if errors:
+            for error in errors:
+                print(f"Warning: {error}", file=sys.stderr)
+            print("Partial metadata coverage; filtered list will use raw scans until refresh succeeds.", file=sys.stderr)
+            return 2
+        return 0
+    except (OSError, sqlite3.DatabaseError) as exc:
+        db.rollback()
+        print(f"Unable to refresh session metadata: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        db.close()
+
+
+def _run_index_locked(args) -> int:
+    if args.index_action == "metadata-update":
+        return _run_metadata_update_locked(args)
     if args.index_action in ("update", "rebuild") and args.source in ("code", "all") and not args.repo:
         print("Code indexing requires at least one explicit --repo; use --source sessions for session-only indexing.", file=sys.stderr)
         return 2
@@ -526,47 +851,66 @@ def run_index(args) -> int:
                     for root in roots:
                         db.execute("DELETE FROM docs WHERE profile=? AND kind='code' AND source_id=?", (args.profile,root))
                         db.execute("DELETE FROM sources WHERE profile=? AND kind='code' AND source_id=?", (args.profile,root))
+                        db.execute("DELETE FROM index_coverage WHERE profile=? AND scope=?", (args.profile, f"code:{root}"))
                 else:
-                    db.execute("DELETE FROM docs WHERE profile=? AND kind=?", (args.profile,kind))
-                    db.execute("DELETE FROM sources WHERE profile=? AND kind=?", (args.profile,kind))
+                    session_source_ids = ("live",) if args.sessions == "live" else ("live", "archived")
+                    for source_id in session_source_ids:
+                        db.execute("DELETE FROM docs WHERE profile=? AND kind='session' AND source_id=?", (args.profile,source_id))
+                        db.execute("DELETE FROM sources WHERE profile=? AND kind='session' AND source_id=?", (args.profile,source_id))
+                        db.execute("DELETE FROM index_coverage WHERE profile=? AND scope=?", (args.profile, f"sessions:{source_id}"))
         scopes = []
         errors = []
         metadata_warnings = []
+        coverage_state = {}
         incomplete_sessions = set()
         incomplete_repos = set()
         if args.source in ("sessions", "all"):
             roots = build_source_roots("all" if args.sessions == "all" else "live")
             for name, root in roots:
+                coverage_state[f"sessions:{name}"] = {"status": "complete", "files_seen": 0, "warning_count": 0}
                 try:
+                    if not root.exists():
+                        continue
                     for source_name, file in iter_index_session_paths(name,root):
                         scopes.append(("session",source_name,file,""))
+                        coverage_state[f"sessions:{source_name}"]["files_seen"] += 1
                 except OSError as exc:
                     if isinstance(exc.__cause__, FileNotFoundError) and str(exc).startswith(f"unable to enumerate {root}:"):
                         continue
                     errors.append(f"unable to enumerate session root {root}: {exc}")
                     incomplete_sessions.add(name)
+                    coverage_state[f"sessions:{name}"]["status"] = "partial"
+                    coverage_state[f"sessions:{name}"]["warning_count"] += 1
         if args.source in ("code", "all"):
             for repo_arg in args.repo:
                 repo = Path(repo_arg).expanduser().resolve()
                 root = _index_repo_root(repo) or str(repo)
+                scope_key = f"code:{root}"
+                coverage_state.setdefault(scope_key, {"status": "complete", "files_seen": 0, "warning_count": 0})
                 try:
                     files = subprocess.run(["git","-C",root,"ls-files","-z"],capture_output=True,timeout=20,env=_readonly_git_environment(),check=True).stdout.split(b"\0")
                 except (OSError, subprocess.SubprocessError) as exc:
                     errors.append(f"unable to enumerate tracked files in repository {root}: {exc}")
                     incomplete_repos.add(root)
+                    coverage_state[scope_key]["status"] = "partial"
+                    coverage_state[scope_key]["warning_count"] += 1
                     continue
                 for rel in files:
                     if rel:
                         file = Path(root) / os.fsdecode(rel)
                         try:
                             info = file.lstat()
-                            if not file.is_symlink() and file.is_file(): scopes.append(("code",root,file,root))
+                            if not file.is_symlink() and file.is_file():
+                                scopes.append(("code",root,file,root))
+                                coverage_state[scope_key]["files_seen"] += 1
                         except FileNotFoundError:
                             # A tracked file removed from disk is a genuine deletion.
                             continue
                         except OSError as exc:
                             errors.append(f"unable to inspect tracked source {file}: {exc}")
                             incomplete_repos.add(root)
+                            coverage_state[scope_key]["status"] = "partial"
+                            coverage_state[scope_key]["warning_count"] += 1
         selected = set()
         indexed_count = 0
         unchanged_count = 0
@@ -600,11 +944,21 @@ def run_index(args) -> int:
                             metadata_warnings.append(
                                 f"session metadata for {file} has missing or invalid {', '.join(invalid_fields)}"
                             )
+                            state = coverage_state.setdefault(f"sessions:{source_id}", {"status": "complete", "files_seen": 0, "warning_count": 0})
+                            state["status"] = "partial"
+                            state["warning_count"] += 1
                 except (OSError, EOFError, ValueError, subprocess.SubprocessError) as exc:
                     metadata_warnings.append(f"unable to read session metadata for {file}: {exc}")
+                    state = coverage_state.setdefault(f"sessions:{source_id}", {"status": "complete", "files_seen": 0, "warning_count": 0})
+                    state["status"] = "partial"
+                    state["warning_count"] += 1
             result = _index_source_file(db,args.profile,kind,source_id,file,session_id=sid,repo_root=repo_root)
             if isinstance(result, str):
                 errors.append(result)
+                state_key = f"sessions:{source_id}" if kind == "session" else f"code:{source_id}"
+                state = coverage_state.setdefault(state_key, {"status": "complete", "files_seen": 0, "warning_count": 0})
+                state["status"] = "partial"
+                state["warning_count"] += 1
             elif result:
                 indexed_count += 1
             else:
@@ -620,6 +974,12 @@ def run_index(args) -> int:
                 if (kind,source_id,source_path) not in selected and (kind=="session" or scoped_code or not Path(source_path).exists()):
                     db.execute("DELETE FROM docs WHERE profile=? AND kind=? AND source_id=? AND source_path=?",(args.profile,kind,source_id,source_path))
                     db.execute("DELETE FROM sources WHERE profile=? AND kind=? AND source_id=? AND source_path=?",(args.profile,kind,source_id,source_path))
+        refreshed_at = datetime.now(timezone.utc).isoformat()
+        for scope_key, state in coverage_state.items():
+            db.execute(
+                "INSERT OR REPLACE INTO index_coverage(profile,scope,status,updated_at,files_seen,warning_count) VALUES(?,?,?,?,?,?)",
+                (args.profile, scope_key, state["status"], refreshed_at, state["files_seen"], state["warning_count"]),
+            )
         if errors and args.index_action == "rebuild":
             db.rollback()
         else:
@@ -636,6 +996,203 @@ def run_index(args) -> int:
     finally: db.close()
 
 
+@contextmanager
+def _index_lifecycle_lock(index_path: Path):
+    """Serialize update, rebuild, and clear across processes for one index path."""
+    lock_path = Path(str(index_path) + ".lock")
+    try:
+        lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(f"Unable to create local search index directory {lock_path.parent}: {exc}") from exc
+    try:
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(lock_path, flags, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(descriptor, 0o600)
+        else:
+            os.chmod(lock_path, 0o600)
+    except OSError as exc:
+        raise RuntimeError(f"Unable to open local index lifecycle lock {lock_path}: {exc}") from exc
+    try:
+        try:
+            import fcntl
+        except ImportError:
+            import msvcrt
+            if os.fstat(descriptor).st_size == 0:
+                os.write(descriptor, b"\0")
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
+def run_index(args) -> int:
+    try:
+        with _index_lifecycle_lock(_index_db_path(args.index_file)):
+            return _run_index_locked(args)
+    except (RuntimeError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
+def _raw_search_line_matches(line: str, query: str, terms: list[str], mode: str) -> bool:
+    query_tokens = re.findall(r"\w+", query.casefold())
+    line_tokens = re.findall(r"\w+", line.casefold())
+    if not query_tokens:
+        return False
+    if mode == "exact":
+        width = len(query_tokens)
+        return any(line_tokens[offset:offset + width] == query_tokens
+                   for offset in range(0, len(line_tokens) - width + 1))
+    keyword_tokens = [token for term in terms for token in re.findall(r"\w+", term.casefold())]
+    return bool(keyword_tokens) and all(term in line_tokens for term in keyword_tokens)
+
+
+def run_raw_search(args, terms: list[str]) -> int:
+    if args.limit == 0:
+        print("[]")
+        print("Raw search coverage: status=not_scanned; files_scanned=0; indexes_bypassed=true", file=sys.stderr)
+        return 0
+    if args.source in ("code", "all") and not args.repo:
+        print("Raw code search requires an explicit --repo path; use --source sessions for session-only search.", file=sys.stderr)
+        return 2
+    results = []
+    warnings = []
+    files_scanned = 0
+    roots = build_source_roots("all" if args.sessions == "all" else "live")
+    if args.source in ("sessions", "all"):
+        for source_name, root in roots:
+            if not root.exists():
+                continue
+            try:
+                for candidate_source, path in iter_index_session_paths(source_name, root):
+                    files_scanned += 1
+                    try:
+                        session_id = read_session_header(path, candidate_source).get("id") or extract_id_from_filename(path.name)
+                        with open_session_text(path) as stream:
+                            for line_number, line in enumerate(stream, 1):
+                                if _raw_search_line_matches(line, args.query, terms, args.mode):
+                                    result = {"kind": "session", "path": str(path),
+                                              "session_id": session_id or None,
+                                              "repo_root": None, "line": line_number, "text": line.rstrip()[:500]}
+                                    if args.mode == "exact":
+                                        result["column"] = line.casefold().find(args.query.casefold()) + 1
+                                    results.append(result)
+                                    if args.limit > 0 and len(results) >= args.limit:
+                                        break
+                    except (OSError, EOFError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+                        warnings.append(f"Unable to read raw session source {path}: {redact_log_detail(exc, 200)}")
+            except OSError as exc:
+                warnings.append(f"Unable to enumerate raw session source root {root}: {redact_log_detail(exc, 200)}")
+    if args.source in ("code", "all"):
+        repo = Path(args.repo).expanduser().resolve()
+        repo_root = _index_repo_root(repo) or str(repo)
+        try:
+            tracked = subprocess.run(["git", "-C", repo_root, "ls-files", "-z"], capture_output=True,
+                                     timeout=20, env=_readonly_git_environment(), check=True).stdout.split(b"\0")
+        except (OSError, subprocess.SubprocessError) as exc:
+            warnings.append(f"Unable to enumerate raw code sources for {repo_root}: {redact_log_detail(exc, 200)}")
+            tracked = []
+        for relative in tracked:
+            if not relative:
+                continue
+            path = Path(repo_root) / os.fsdecode(relative)
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                files_scanned += 1
+                with path.open("r", encoding="utf-8", errors="replace") as stream:
+                    for line_number, line in enumerate(stream, 1):
+                        if _raw_search_line_matches(line, args.query, terms, args.mode):
+                            result = {"kind": "code", "path": str(path), "session_id": None,
+                                      "repo_root": repo_root, "line": line_number, "text": line.rstrip()[:500]}
+                            if args.mode == "exact":
+                                result["column"] = line.casefold().find(args.query.casefold()) + 1
+                            results.append(result)
+                            if args.limit > 0 and len(results) >= args.limit:
+                                break
+            except OSError as exc:
+                warnings.append(f"Unable to read raw code source {path}: {redact_log_detail(exc, 200)}")
+    results.sort(key=lambda result: (result["path"], result["line"]))
+    if args.limit > 0:
+        results = results[:args.limit]
+    print(json.dumps(results, indent=2))
+    print(f"Raw search coverage: status={'partial' if warnings else 'complete'}; files_scanned={files_scanned}; indexes_bypassed=true", file=sys.stderr)
+    for warning in warnings:
+        print("Coverage warning: " + warning, file=sys.stderr)
+    return 2 if warnings else 0
+
+
+def _report_index_coverage(db, profile: str, source: str, repo_filter: str | None) -> str:
+    scopes = []
+    try:
+        index_state_available = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='index_coverage'", ()
+        ).fetchone()
+        coverage_rows = db.execute(
+            "SELECT scope,status,updated_at,files_seen,warning_count FROM index_coverage WHERE profile=? ORDER BY scope",
+            (profile,),
+        ).fetchall() if index_state_available else []
+    except (sqlite3.OperationalError, AttributeError, TypeError) as exc:
+        print("Index coverage: " + json.dumps({
+            "status": "unknown_or_unrecorded", "scopes": [], "source_freshness": "unverified",
+            "warning": redact_log_detail(exc, 160),
+            "next_step": "run index update or use search --raw",
+        }, ensure_ascii=False, separators=(",", ":")), file=sys.stderr)
+        return "unknown_or_unrecorded"
+    if index_state_available:
+        for row in coverage_rows:
+            scope = str(row[0])
+            if source == "sessions" and not scope.startswith("sessions:"):
+                continue
+            if source == "code" and not scope.startswith("code:"):
+                continue
+            if repo_filter and scope.startswith("code:") and repo_filter.casefold() not in scope.casefold():
+                continue
+            scopes.append({"scope": scope, "status": row[1], "updated_at": row[2],
+                           "files_seen": row[3], "warning_count": row[4]})
+    requested_kinds = ("session",) if source == "sessions" else ("code",) if source == "code" else ("session", "code")
+    counts = {}
+    try:
+        for kind in requested_kinds:
+            counts[kind] = db.execute(
+                "SELECT COUNT(*) FROM sources WHERE profile=? AND kind=?", (profile, kind)
+            ).fetchone()[0]
+    except (sqlite3.OperationalError, AttributeError, TypeError) as exc:
+        print("Index coverage: " + json.dumps({
+            "status": "unknown_or_unrecorded", "scopes": scopes, "source_freshness": "unverified",
+            "warning": redact_log_detail(exc, 160),
+            "next_step": "run index update or use search --raw",
+        }, ensure_ascii=False, separators=(",", ":")), file=sys.stderr)
+        return "unknown_or_unrecorded"
+    missing_kinds = [kind for kind, count in counts.items() if count and not any(
+        item["scope"].startswith("sessions:" if kind == "session" else "code:") for item in scopes
+    )]
+    if not scopes or missing_kinds:
+        state = "unknown_or_unrecorded"
+    elif any(item["status"] != "complete" for item in scopes):
+        state = "partial"
+    else:
+        state = "complete_snapshot"
+    print("Index coverage: " + json.dumps({
+        "status": state, "scopes": scopes, "indexed_source_counts": counts,
+        "freshness": "unverified_since_last_explicit_refresh",
+        "next_step": "run index update or use search --raw",
+    }, ensure_ascii=False, separators=(",", ":")), file=sys.stderr)
+    return state
+
+
 def run_search(args) -> int:
     if args.limit < 0:
         print("--limit must be zero or greater.",file=sys.stderr)
@@ -643,14 +1200,22 @@ def run_search(args) -> int:
     if len(args.query) > 2000:
         print("Query is longer than the 2000-character index search limit",file=sys.stderr)
         return 2
+    terms = [part for part in re.findall(r"[\w.-]+", args.query) if part]
+    if not terms: print("Query must contain searchable words",file=sys.stderr); return 2
+    if getattr(args, "raw", False):
+        return run_raw_search(args, terms)
     try: db = _open_index(_index_db_path(args.index_file),readonly=True)
-    except RuntimeError as exc: print(str(exc),file=sys.stderr); return 2
+    except RuntimeError as exc:
+        detail = str(exc)
+        if "Index does not exist" in detail:
+            detail += "; use 'search --raw' for source-derived results"
+        print(detail,file=sys.stderr)
+        return 2
     try:
-        terms = [part for part in re.findall(r"[\w.-]+", args.query) if part]
-        if not terms: print("Query must contain searchable words",file=sys.stderr); return 2
+        coverage_state = _report_index_coverage(db, args.profile, args.source, args.repo)
         if args.limit == 0:
             print("[]")
-            return 0
+            return 0 if coverage_state == "complete_snapshot" else 2
         match = '"' + args.query.replace('"','""') + '"' if args.mode=="exact" else " AND ".join('"'+w.replace('"','""')+'"' for w in terms)
         sql = "SELECT kind,source_path,session_id,repo_root,line,column_offset,body FROM docs WHERE docs MATCH ? AND profile=?"
         params = [match,args.profile]
@@ -682,9 +1247,12 @@ def run_search(args) -> int:
             if args.limit > 0 and len(results) >= args.limit:
                 break
         print(json.dumps(results,indent=2))
+        if coverage_state != "complete_snapshot":
+            print("Indexed result coverage is incomplete or unknown; use 'index update' or 'search --raw' before treating results as complete.", file=sys.stderr)
+            return 2
         return 0
-    except sqlite3.OperationalError as exc:
-        print(f"Index search unavailable: {exc}",file=sys.stderr); return 2
+    except sqlite3.DatabaseError as exc:
+        print(f"Index search unavailable or corrupt: {exc}; run 'index rebuild' or use 'search --raw' for source-derived results.",file=sys.stderr); return 2
     finally: db.close()
 
 
@@ -1169,11 +1737,25 @@ def collect_sessions(
     active_within_seconds: int | None = None,
     fulltext_timeout: int | None = None,
     on_match=None,
+    metadata_profile: str = "default",
+    metadata_index_file: str | None = None,
+    metadata_diagnostic: list[str] | None = None,
 ) -> list[dict]:
     bounded_all_search = source == "all" and bool(fulltext_query or fulltext_regexes)
     deadline = time.monotonic() + fulltext_timeout if bounded_all_search and fulltext_timeout is not None else None
     source_roots = build_source_roots(source)
     index_entries = load_session_index_entries(source_roots, deadline=deadline)
+    metadata_candidates = None
+    metadata_candidate_ids = None
+    if not (fulltext_query or fulltext_regexes) and any((cwd_query, cwd_regexes, repo_query, repo_regexes)):
+        metadata_candidates, notice, _ = load_fresh_metadata_candidates(
+            source_roots, cwd_query, cwd_regexes, repo_query, repo_regexes,
+            profile=metadata_profile, index_file=metadata_index_file,
+        )
+        if metadata_diagnostic is not None:
+            metadata_diagnostic.append(notice)
+        if metadata_candidates is not None:
+            metadata_candidate_ids = {row[2] for row in metadata_candidates if row[2]}
     # All-source full-text searches must not wait for a corpus-wide matcher:
     # enumerate local session paths, then exact-check them one at a time.
     # Scoped searches apply metadata filters before reading full content.
@@ -1193,6 +1775,8 @@ def collect_sessions(
         }
         if matched_ids:
             indexed_candidate_ids = matched_ids
+    if metadata_candidate_ids is not None:
+        indexed_candidate_ids = metadata_candidate_ids if indexed_candidate_ids is None else indexed_candidate_ids & metadata_candidate_ids
     records: list[dict] = []
     seen_ids: set[str] = set()
     session_paths = None
@@ -1202,12 +1786,19 @@ def collect_sessions(
         conservative_full_scan = session_paths is None
     if bounded_all_search:
         session_paths = iter_newest_first_session_paths(source_roots, deadline)
-    for source_name, path in (
+    elif metadata_candidates is not None:
+        session_paths = iter(metadata_candidates)
+    for candidate in (
         session_paths if session_paths is not None else iter_session_paths(source_roots)
     ):
+        if len(candidate) == 3:
+            source_name, path, candidate_session_id = candidate
+        else:
+            source_name, path = candidate
+            candidate_session_id = ""
         if deadline is not None and time.monotonic() >= deadline:
             raise FullTextTimeout
-        session_id_from_name = extract_id_from_filename(path.name)
+        session_id_from_name = candidate_session_id or extract_id_from_filename(path.name)
         try:
             file_stat = path.stat()
         except OSError:
@@ -1390,8 +1981,44 @@ def print_tsv(records: list[dict], columns: tuple[str, ...], max_title: int) -> 
         )
 
 
-def find_session_by_id(source: str, session_id: str) -> Path | None:
+def find_session_by_id(source: str, session_id: str, *, profile: str = "default", index_file: str | None = None) -> Path | None:
     source_roots = build_source_roots(source)
+    root_by_source = {name: Path(os.path.abspath(root)) for name, root in source_roots}
+    # UUIDv7 rollout IDs can be resolved by a finite direct-path probe without
+    # enumerating the session tree. Keep the compatibility scan for older layouts.
+    for _, path in iter_exact_session_paths(source_roots, {session_id}):
+        return path
+    allowed_sources = {name for name, _ in source_roots}
+    try:
+        db = _open_index(_index_db_path(index_file), readonly=True)
+    except (RuntimeError, OSError, sqlite3.DatabaseError):
+        db = None
+    if db is not None:
+        try:
+            db.execute("BEGIN")
+            rows = db.execute(
+                "SELECT source_id,source_path,dev,ino,size,mtime_ns,ctime_ns FROM session_metadata WHERE profile=? AND session_id=?",
+                (profile, session_id),
+            ).fetchall()
+            for source_id, source_path, dev, ino, size, mtime_ns, ctime_ns in rows:
+                if source_id not in allowed_sources or source_id not in root_by_source:
+                    continue
+                if not isinstance(source_path, str) or not source_path.strip():
+                    continue
+                candidate_path = Path(os.path.abspath(source_path))
+                try:
+                    candidate_path.relative_to(root_by_source[source_id])
+                except ValueError:
+                    continue
+                try:
+                    if _stat_fingerprint(candidate_path) == (dev, ino, size, mtime_ns, ctime_ns):
+                        return candidate_path
+                except (OSError, ValueError, TypeError):
+                    continue
+        except sqlite3.DatabaseError:
+            pass
+        finally:
+            db.close()
     for _, path in iter_session_paths(source_roots):
         if extract_id_from_filename(path.name) == session_id:
             return path
@@ -4943,6 +5570,555 @@ def collect_conversation(
     return report
 
 
+def _normalized_cwd(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    try:
+        return str(Path(value).expanduser().resolve(strict=False))
+    except (OSError, RuntimeError):
+        return os.path.normcase(os.path.normpath(value))
+
+
+def _current_session_record(path: Path, source_name: str, now: datetime, running_window_seconds: int) -> dict:
+    """Project a live/archive log without consulting either local index."""
+    record = session_info(path, source_name, index_entries={})
+    _, record["completed"] = tail_session_event(path)
+    record["status"] = session_status(record, now, running_window_seconds)
+    record["age"] = format_age(record["started_at"], now)
+    record["live_age"] = format_age(record["last_activity_at"], now)
+    return record
+
+
+def lookup_current_session_identity(
+    *, session_id: str | None = None, thread_id: str | None = None,
+    cwd: str | None = None, source: str = "all", now: datetime | None = None,
+    running_window_seconds: int = 300,
+) -> dict:
+    """Resolve exact environment IDs and, for missing IDs, a raw cwd Leader candidate.
+
+    This intentionally does not read Codex's session index or Scout's optional FTS index.
+    The only filesystem evidence is the recorded session logs and their mtimes.
+    """
+    started = time.monotonic()
+    root_id = (session_id if session_id is not None else os.environ.get("CODEX_SESSION_ID", "")).strip()
+    active_thread_id = (thread_id if thread_id is not None else os.environ.get("CODEX_THREAD_ID", "")).strip()
+    invocation_cwd = cwd if cwd is not None else os.getcwd()
+    normalized_cwd = _normalized_cwd(invocation_cwd)
+    current_time = now or datetime.now(timezone.utc)
+    exact_ids = {value for value in (root_id, active_thread_id) if value}
+    needs_fallback = not root_id or not active_thread_id
+    exact_headers: dict[str, dict] = {}
+    leader_header = None
+    coverage = {"live": {"scanned": 0, "readable": 0, "warnings": []},
+                "archived": {"scanned": 0, "readable": 0, "warnings": []}}
+    source_roots = build_source_roots(source)
+    exact_candidates = []
+    seen_paths: set[str] = set()
+    missing_source_roots: set[str] = set()
+    for source_name, root in source_roots:
+        source_coverage = coverage.setdefault(source_name, {"scanned": 0, "readable": 0, "warnings": []})
+        if not root.exists():
+            source_coverage["warnings"].append("Session source directory is absent locally.")
+            missing_source_roots.add(source_name)
+            continue
+        try:
+            for candidate_source, path in iter_exact_session_paths([(source_name, root)], exact_ids):
+                resolved_key = str(path.resolve(strict=False))
+                if resolved_key in seen_paths:
+                    continue
+                seen_paths.add(resolved_key)
+                source_coverage["scanned"] += 1
+                exact_candidates.append((candidate_source, path))
+        except (OSError, EOFError, subprocess.SubprocessError) as exc:
+            source_coverage["warnings"].append(f"Could not enumerate local session records: {redact_log_detail(exc, 160)}")
+
+    def inspect_header(pair: tuple[str, Path]) -> tuple[str, Path, os.stat_result | None, dict | None, str | None]:
+        candidate_source, path = pair
+        try:
+            path_stat = path.stat()
+            header = read_session_header(path, candidate_source)
+            return candidate_source, path, path_stat, header, None
+        except (OSError, EOFError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+            return candidate_source, path, None, None, redact_log_detail(exc, 160)
+
+    for candidate_source, path in exact_candidates:
+        candidate_source, path, path_stat, header, error = inspect_header((candidate_source, path))
+        source_coverage = coverage[candidate_source]
+        if error or header is None or path_stat is None:
+            source_coverage["warnings"].append(f"Unreadable local session record {path.name}: {error or 'metadata unavailable'}")
+            continue
+        source_coverage["readable"] += 1
+        header["last_activity_at"] = datetime.fromtimestamp(path_stat.st_mtime, tz=timezone.utc)
+        if header.get("id") in exact_ids:
+            existing = exact_headers.get(header["id"])
+            if existing is None or header["last_activity_at"] > existing["last_activity_at"]:
+                exact_headers[header["id"]] = header
+    fallback_headers_read = 0
+    fallback_status = "not_needed"
+    if needs_fallback:
+        # Keep the full identity command within the five-second identity budget, with
+        # room to project exact records and render the result after this scan.
+        fallback_deadline = started + 4.25
+        fallback_status = "incomplete_coverage" if missing_source_roots else "complete"
+        enumeration_errors = []
+        header_read_incomplete = False
+        def capture_enumeration_error(path: Path, exc: OSError) -> None:
+            enumeration_errors.append(f"{path}: {exc}")
+        try:
+            for candidate_source, path in iter_newest_first_session_paths(
+                source_roots, fallback_deadline, capture_enumeration_error
+            ):
+                fallback_headers_read += 1
+                source_coverage = coverage.setdefault(candidate_source, {"scanned": 0, "readable": 0, "warnings": []})
+                try:
+                    path_stat = path.stat()
+                    header = read_session_header(path, candidate_source)
+                except (OSError, EOFError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+                    source_coverage["warnings"].append(f"Unreadable local session record {path.name}: {redact_log_detail(exc, 160)}")
+                    header_read_incomplete = True
+                    continue
+                source_coverage["readable"] += 1
+                header["last_activity_at"] = datetime.fromtimestamp(path_stat.st_mtime, tz=timezone.utc)
+                recorded_cwd = _normalized_cwd(header.get("cwd"))
+                if (header.get("agent_type") == "user" and not header.get("parent_thread_id")
+                        and recorded_cwd and recorded_cwd == normalized_cwd):
+                    leader_header = header
+                    break
+        except FullTextTimeout:
+            fallback_status = "incomplete_timeout"
+        if (enumeration_errors or header_read_incomplete) and fallback_status == "complete":
+            fallback_status = "incomplete_coverage"
+        for detail in enumeration_errors:
+            coverage.setdefault("live", {"scanned": 0, "readable": 0, "warnings": []})["warnings"].append(
+                "Could not fully enumerate local session records: " + redact_log_detail(detail, 200)
+            )
+    leader = (_current_session_record(Path(leader_header["path"]), leader_header["source"], current_time,
+                                      running_window_seconds) if leader_header else None)
+    if leader and leader_header:
+        leader["last_activity_at"] = leader_header["last_activity_at"]
+        leader["live_age"] = format_age(leader["last_activity_at"], current_time)
+        leader["status"] = session_status(leader, current_time, running_window_seconds)
+    def exact_entry(value: str, label: str) -> dict:
+        header = exact_headers.get(value)
+        record = (_current_session_record(Path(header["path"]), header["source"], current_time,
+                                          running_window_seconds) if header else None)
+        if record and header:
+            record["last_activity_at"] = header["last_activity_at"]
+            record["live_age"] = format_age(record["last_activity_at"], current_time)
+            record["status"] = session_status(record, current_time, running_window_seconds)
+        return {
+            "id": value,
+            "provenance": label,
+            "found_locally": record is not None,
+            "path_lookup_status": "resolved" if record is not None else "unresolved_no_supported_direct_path",
+            "record": record_json(record) if record is not None else None,
+            "is_leader": bool(record and record.get("agent_type") == "user" and not record.get("parent_thread_id")),
+            "restorable_target": label == "CODEX_SESSION_ID" and bool(record),
+        }
+
+    root_entry = exact_entry(root_id, "CODEX_SESSION_ID") if root_id else None
+    thread_entry = exact_entry(active_thread_id, "CODEX_THREAD_ID") if active_thread_id else None
+    fallback_entry = ({
+        "id": leader["id"],
+        "provenance": "cwd-latest Leader fallback",
+        "found_locally": True,
+        "record": record_json(leader),
+        "is_leader": True,
+        "restorable_target": not bool(root_id) and fallback_status == "complete",
+    } if leader else None)
+    elapsed_ms = round((time.monotonic() - started) * 1000, 3)
+    missing = []
+    if not root_id:
+        missing.append("CODEX_SESSION_ID is missing; exact root identity is unknown.")
+    elif root_entry and not root_entry["found_locally"]:
+        missing.append("CODEX_SESSION_ID is recorded, but no supported direct local path resolved; session details remain unknown and no full scan was performed.")
+    if not active_thread_id:
+        missing.append("CODEX_THREAD_ID is missing; exact active-thread identity is unknown.")
+    elif thread_entry and not thread_entry["found_locally"]:
+        missing.append("CODEX_THREAD_ID is recorded, but no supported direct local path resolved; session details remain unknown and no full scan was performed.")
+    if (not root_id or not active_thread_id) and not fallback_entry and fallback_status == "complete":
+        missing.append("No local agent_type=user Leader session with a recorded cwd matching the command cwd was found.")
+    elif (not root_id or not active_thread_id) and not fallback_entry and fallback_status == "incomplete_timeout":
+        missing.append("The cwd Leader fallback scan timed out before it could determine a match; no absence is inferred.")
+    elif (not root_id or not active_thread_id) and not fallback_entry and fallback_status == "incomplete_coverage":
+        missing.append("The cwd Leader fallback scan had incomplete source coverage from missing roots or unreadable records; no absence is inferred.")
+    elif (not root_id or not active_thread_id) and fallback_entry and fallback_status == "incomplete_coverage":
+        missing.append("A cwd Leader candidate was found, but incomplete source coverage prevents confirming it is the newest eligible session.")
+
+    return {
+        "root": root_entry,
+        "active_thread": thread_entry,
+        "cwd_leader_candidate": fallback_entry,
+        "restorable_target": (root_entry if root_entry and root_entry["found_locally"] else
+                              fallback_entry if not root_id and fallback_status == "complete" else None),
+        "missing_or_unknown": missing,
+        "lookup": {
+            "cwd": normalized_cwd,
+            "source": source,
+            "fallback_used": bool((not root_id or not active_thread_id) and fallback_entry),
+            "optional_index_used": False,
+            "exact_path_lookup_status": ("not_requested" if not exact_ids else
+                                          "resolved" if all(exact_headers.get(value) for value in exact_ids) else
+                                          "incomplete_unresolved"),
+            "elapsed_ms": elapsed_ms,
+            "candidate_files_scanned": sum(item["scanned"] for item in coverage.values()),
+            "fallback_headers_read": fallback_headers_read,
+            "fallback_status": fallback_status,
+            "coverage_by_source": coverage,
+            "coverage_note": "Identity is derived from readable local session logs and file mtimes only; this does not prove process liveness or server-side absence.",
+        },
+    }
+
+
+_CURRENT_URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
+_CURRENT_BEADS_ID_RE = re.compile(r"\b[A-Z][A-Z0-9_]*-[0-9]+(?:\.[0-9]+)?\b", re.IGNORECASE)
+def _current_reference_candidates(text: str) -> list[tuple[str, str, str | None]]:
+    found: list[tuple[str, str, str | None]] = []
+    clean_text = str(text or "")
+    for match in _CURRENT_URL_RE.finditer(clean_text):
+        url = match.group(0).rstrip(".,;:!?)]}")
+        if not url:
+            continue
+        github = re.match(r"https?://(?:www\.)?github\.com/([^/]+)/([^/]+)/(issues|pull|commit)/([^/?#]+)", url, re.IGNORECASE)
+        if github:
+            _, _, family, object_id = github.groups()
+            kind = "issue" if family.casefold() == "issues" else "pull_request" if family.casefold() == "pull" else "commit"
+            found.append((kind, object_id, url))
+        else:
+            found.append(("url", url, url))
+    for match in _CURRENT_BEADS_ID_RE.finditer(clean_text):
+        found.append(("beads_issue", match.group(0), None))
+    for match in re.finditer(r"\bPR\s*#?([0-9]+)\b", clean_text, re.IGNORECASE):
+        found.append(("pull_request", match.group(1), None))
+    for match in re.finditer(r"\bissue\s*#?([0-9]+)\b", clean_text, re.IGNORECASE):
+        found.append(("issue", match.group(1), None))
+    for match in re.finditer(r"\b(?:commit|sha)\s+([0-9a-f]{7,40})\b", clean_text, re.IGNORECASE):
+        found.append(("commit", match.group(1).lower(), None))
+    return found
+
+
+def _current_recorded_actions(records: list[dict]) -> list[dict]:
+    actions = []
+    for record in records:
+        if record.get("record_kind") != "tool_trace":
+            continue
+        call = record.get("function_call") if isinstance(record.get("function_call"), dict) else {}
+        tool_name = call.get("name") or record.get("tool_name")
+        arguments = call.get("arguments", record.get("arguments"))
+        action = None
+        if isinstance(tool_name, str) and _connector_name(tool_name):
+            connector_action = _GITHUB_TOOL_ACTIONS.get(_connector_name(tool_name))
+            if connector_action:
+                artifact_kind, operation, mutating = connector_action
+                parsed_arguments = _tool_arguments(arguments)
+                object_id = next((str(parsed_arguments[key]) for key in (
+                    "issue_number", "pull_number", "pr_number", "number", "commit_sha", "sha"
+                ) if parsed_arguments.get(key) not in (None, "")), None)
+                url = next((str(parsed_arguments[key]) for key in ("url", "issue_url", "pull_request_url", "commit_url")
+                            if isinstance(parsed_arguments.get(key), str) and parsed_arguments[key]), None)
+                action = {"service": "github_connector", "artifact_kind": artifact_kind,
+                          "operation": operation, "mutating": mutating, "id": object_id, "url": url}
+        else:
+            command = _tool_input_command(arguments, tool_name)
+            raw_command, argv, _ = _shell_invocation(command)
+            if argv:
+                beads = _beads_cli_activity(argv)
+                github = _github_cli_activity(argv)
+                if beads:
+                    beads_positionals = _beads_positionals(argv)
+                    beads_id = beads.get("task_id")
+                    if not beads_id and beads.get("operation") == "show" and len(beads_positionals) > 1:
+                        beads_id = beads_positionals[1]
+                    action = {"service": "beads", "artifact_kind": "issue",
+                              "operation": beads["operation"], "mutating": beads["mutating"],
+                              "id": beads_id}
+                elif github:
+                    action = {"service": "github_cli", "artifact_kind": github.get("artifact_kind"),
+                              "operation": github.get("operation"), "mutating": github.get("mutating"),
+                              "id": github.get("object_id"), "url": github.get("url")}
+        if not action:
+            continue
+        action["evidence"] = record.get("source_refs", [])
+        action["invocation_recorded"] = True
+        action["outcome"] = "not_inferred"
+        actions.append(action)
+    return actions
+
+
+def current_session_brief(root_session_id: str | None, source: str = "all", running_window_seconds: int = 300) -> dict:
+    if not root_session_id:
+        return {"status": "unavailable", "coverage_note": "No exact or fallback Leader root was available to summarize.",
+                "messages": {"first_user": None, "first_main_agent_reply": None,
+                             "latest_main_agent_message": None, "final_answer": None},
+                "references": [], "links": [], "actions": [], "coverage": {"status": "unavailable", "sessions": [], "warnings": []}}
+    report = collect_conversation(root_session_id, source=source, running_window_seconds=running_window_seconds)
+    if report is None:
+        return {"status": "unavailable", "coverage_note": "The selected root session has no readable local conversation tree.",
+                "messages": {"first_user": None, "first_main_agent_reply": None,
+                             "latest_main_agent_message": None, "final_answer": None},
+                "references": [], "links": [], "actions": [], "coverage": {"status": "unavailable", "sessions": [], "warnings": []}}
+    warnings = list(report.get("warnings", []))
+    messages = [item for item in report.get("messages", []) if item.get("record_kind") == "message"]
+    user_messages = [item for item in messages if item.get("speaker_kind") == "user" and conversation_search_text(item).strip()]
+    main_messages = [item for item in messages if item.get("speaker_kind") == "main_agent" and conversation_search_text(item).strip()]
+    final_answers = [item for item in main_messages if item.get("phase") == "final_answer"]
+
+    def project(item: dict | None) -> dict | None:
+        if item is None:
+            return None
+        return {"text": item.get("text") or "", "phase": item.get("phase"),
+                "source_kind": item.get("source_kind"), "source_refs": item.get("source_refs", []),
+                "recording_session": item.get("recording_session"),
+                "speaker_session": item.get("speaker_session")}
+
+    tree = conversation_session_tree(root_session_id, source)
+    headers = tree[1] if tree else {}
+    evidence: dict[tuple[str, int, str], dict] = {}
+    actions = []
+    local_coverage = []
+    warnings.extend(tree[2] if tree else [])
+
+    def recorded_texts(value: object, key_hint: str = "") -> list[str]:
+        if isinstance(value, str):
+            if key_hint in {"encrypted_content", "token", "authorization", "api_key", "password"}:
+                return []
+            return [value] if value else []
+        if isinstance(value, list):
+            return [text for item in value for text in recorded_texts(item, key_hint)]
+        if isinstance(value, dict):
+            result = []
+            for key, item in value.items():
+                if key == "encrypted_content":
+                    continue
+                result.extend(recorded_texts(item, str(key)))
+            return result
+        return []
+
+    def action_from_event(event: dict, session_id: str, line_number: int) -> dict | None:
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        item = payload.get("item") if isinstance(payload.get("item"), dict) else payload
+        if item.get("type") != "function_call":
+            return None
+        tool_name = item.get("name")
+        arguments = item.get("arguments")
+        action = None
+        connector = _connector_name(tool_name)
+        if connector:
+            connector_action = _GITHUB_TOOL_ACTIONS.get(connector)
+            if connector_action:
+                artifact_kind, operation, mutating = connector_action
+                parsed_arguments = _tool_arguments(arguments)
+                object_id = next((str(parsed_arguments[key]) for key in (
+                    "issue_number", "pull_number", "pr_number", "number", "commit_sha", "sha"
+                ) if parsed_arguments.get(key) not in (None, "")), None)
+                url = next((str(parsed_arguments[key]) for key in ("url", "issue_url", "pull_request_url", "commit_url")
+                            if isinstance(parsed_arguments.get(key), str) and parsed_arguments[key]), None)
+                action = {"service": "github_connector", "artifact_kind": artifact_kind,
+                          "operation": operation, "mutating": mutating, "id": object_id, "url": url}
+        else:
+            command = _tool_input_command(arguments, tool_name)
+            _, argv, _ = _shell_invocation(command)
+            if argv:
+                beads = _beads_cli_activity(argv)
+                github = _github_cli_activity(argv)
+                if beads:
+                    positional = _beads_positionals(argv)
+                    object_id = beads.get("task_id")
+                    if not object_id and beads.get("operation") == "show" and len(positional) > 1:
+                        object_id = positional[1]
+                    action = {"service": "beads", "artifact_kind": "issue",
+                              "operation": beads["operation"], "mutating": beads["mutating"], "id": object_id}
+                elif github:
+                    action = {"service": "github_cli", "artifact_kind": github.get("artifact_kind"),
+                              "operation": github.get("operation"), "mutating": github.get("mutating"),
+                              "id": github.get("object_id"), "url": github.get("url")}
+        if action is None:
+            return None
+        event_id = str(item.get("id") or item.get("call_id") or f"line:{line_number}")
+        action["evidence"] = [{"session_id": session_id, "line": line_number,
+                               "event_id": event_id, "source_kind": "function_call"}]
+        action["invocation_recorded"] = True
+        action["outcome"] = "not_inferred"
+        return action
+
+    for session in report.get("sessions", []):
+        session_id = str(session.get("id") or "")
+        header = headers.get(session_id)
+        path = Path(header["path"]) if header and header.get("path") else None
+        record_kind_counts = {"message_text": 0, "tool_invocation": 0, "tool_result": 0,
+                              "opaque_record": 0, "unreadable_record": 0}
+        record_source = str((header or {}).get("source") or "unknown")
+        if path is None or not path.is_file():
+            record_kind_counts["unreadable_record"] += 1
+            local_coverage.append({"session_id": session_id, "source": record_source, "status": "unavailable",
+                                   "records_read": 0, "malformed_records": 0,
+                                   "record_kind_counts": record_kind_counts})
+            continue
+        events, malformed, error = read_conversation_events(path)
+        record_kind_counts["unreadable_record"] += malformed
+        if error:
+            record_kind_counts["unreadable_record"] += 1
+        local_coverage.append({"session_id": session_id, "source": record_source,
+                               "status": "unreadable" if error else "partial" if malformed else "readable",
+                               "records_read": len(events), "malformed_records": malformed,
+                               "record_kind_counts": record_kind_counts,
+                               "error": redact_log_detail(error, 200) if error else None})
+        if error:
+            warnings.append(f"Reference/tool-event coverage unavailable for session {session_id}: {redact_log_detail(error, 200)}")
+            continue
+        if malformed:
+            warnings.append(f"Reference/tool-event coverage partial for session {session_id}: skipped {malformed} malformed record(s).")
+        for line_number, event in events:
+            payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+            item = payload.get("item") if isinstance(payload.get("item"), dict) else payload
+            event_id = str(item.get("id") or item.get("call_id") or payload.get("id") or f"line:{line_number}")
+            source_kind = str(item.get("type") or payload.get("type") or "event")
+            normalized_kind = source_kind.casefold().replace("-", "_")
+            if normalized_kind in {"function_call", "tool_call", "tool_use"}:
+                record_kind = "tool_invocation"
+            elif normalized_kind in {"function_call_output", "tool_result", "tool_output"}:
+                record_kind = "tool_result"
+            elif (normalized_kind in {"message", "usermessage", "assistantmessage", "user_message", "assistant_message"}
+                  or payload.get("type") in {"user_message", "assistant_message"}):
+                record_kind = "message_text"
+            else:
+                record_kind = "opaque_record"
+            record_kind_counts[record_kind] += 1
+            key = (session_id, line_number, event_id)
+            combined = "\n".join(recorded_texts(event))
+            evidence[key] = {"session_id": session_id, "line": line_number,
+                             "event_id": event_id, "source_kind": source_kind,
+                             "text": combined, "record_kind": "local_event"}
+            action = action_from_event(event, session_id, line_number)
+            if action:
+                actions.append(action)
+    refs: dict[tuple[str, str, str | None], dict] = {}
+    links: dict[str, dict] = {}
+    for ref_source in evidence.values():
+        for kind, object_id, url in _current_reference_candidates(ref_source["text"]):
+            if kind == "url":
+                links.setdefault(object_id, {"url": object_id, "classification": "mention_or_link",
+                                              "evidence": []})
+                target = links[object_id]
+            else:
+                key = (kind, object_id.casefold(), url)
+                refs.setdefault(key, {"kind": kind, "id": object_id, "url": url,
+                                      "classification": "mention", "evidence": [], "actions": []})
+                target = refs[key]
+            source_marker = {key: ref_source[key] for key in ("session_id", "line", "event_id", "source_kind", "record_kind")}
+            if source_marker not in target["evidence"]:
+                target["evidence"].append(source_marker)
+    for action in actions:
+        kind = str(action.get("artifact_kind") or "")
+        action_id = str(action.get("id") or "")
+        ref_kind = "beads_issue" if action.get("service") == "beads" else "pull_request" if "pull_request" in kind else "issue" if "issue" in kind else ""
+        if action_id and ref_kind:
+            key = (ref_kind, action_id.casefold(), action.get("url"))
+            refs.setdefault(key, {"kind": ref_kind, "id": action_id, "url": action.get("url"),
+                                  "classification": "recorded_action", "evidence": [], "actions": []})
+            target = refs[key]
+            target["classification"] = "recorded_action"
+            target["actions"].append({key: action.get(key) for key in ("service", "operation", "mutating", "outcome")})
+            for source_ref in action.get("evidence", []):
+                marker = {key: source_ref.get(key) for key in ("session_id", "line", "event_id", "source_kind")}
+                if marker not in target["evidence"]:
+                    target["evidence"].append(marker)
+
+    session_coverage = [{key: session.get(key) for key in ("id", "kind", "agent_type", "available", "depth")}
+                        for session in report.get("sessions", [])]
+    final_answer = project(final_answers[-1]) if final_answers else None
+    latest = project(main_messages[-1]) if main_messages else None
+    message_summary = {
+        "first_user": project(user_messages[0]) if user_messages else None,
+        "first_main_agent_reply": project(main_messages[0]) if main_messages else None,
+        "latest_main_agent_message": latest,
+        "final_answer": final_answer,
+        "latest_answer": final_answer or latest,
+        "no_final_answer_recorded": not bool(final_answer),
+    }
+    return {
+        "status": "partial" if report.get("coverage") == "partial" else "recorded_local_logs",
+        "coverage_note": report.get("coverage_note"),
+        "messages": message_summary,
+        "references": list(refs.values()),
+        "links": list(links.values()),
+        "actions": actions,
+        "coverage": {"status": report.get("coverage"), "sessions": session_coverage,
+                     "message_and_tool_sources": local_coverage,
+                     "malformed_by_session": report.get("malformed_by_session", {}), "warnings": warnings},
+    }
+
+
+def collect_current_session_report(
+    *, source: str = "all", session_id: str | None = None, thread_id: str | None = None,
+    cwd: str | None = None, running_window_seconds: int = 300,
+) -> dict:
+    identity = lookup_current_session_identity(session_id=session_id, thread_id=thread_id,
+                                               cwd=cwd, source=source,
+                                               running_window_seconds=running_window_seconds)
+    root = identity.get("root")
+    selected_id = (root.get("id") if root else None) if (root and root.get("found_locally")) else None
+    if not (root and root.get("id")):
+        fallback = identity.get("cwd_leader_candidate")
+        selected_id = fallback.get("id") if fallback else None
+    brief = current_session_brief(selected_id, source, running_window_seconds)
+    identity["selected_brief_root"] = ({"id": selected_id,
+                                        "provenance": "CODEX_SESSION_ID" if root and root.get("found_locally") else "cwd-latest Leader fallback"}
+                                       if selected_id else None)
+    return {"identity": identity, "brief": brief}
+
+
+def render_current_session(report: dict) -> str:
+    identity = report["identity"]
+    rows = []
+    for label, item in (("Exact root", identity.get("root")), ("Exact active thread", identity.get("active_thread")),
+                        ("cwd Leader fallback", identity.get("cwd_leader_candidate"))):
+        if item is None:
+            rows.append((label, "", "unknown", "unknown", "unknown", "unknown", "unknown"))
+            continue
+        record = item.get("record") or {}
+        rows.append((label + " [" + item["provenance"] + "]", item["id"], record.get("agent_type") or "unknown",
+                     record.get("live_age") or "unknown", record.get("status") or "unknown",
+                     record.get("cwd") or "unknown", record.get("title") or "unknown"))
+    headers = ("Identity", "ID", COLUMN_LABELS["agent_type"], COLUMN_LABELS["live"], COLUMN_LABELS["status"],
+               COLUMN_LABELS["cwd"], COLUMN_LABELS["title"])
+    widths = [max(len(headers[index]), *(len(row[index]) for row in rows)) for index in range(len(headers))]
+    lines = ["  ".join(headers[index].ljust(widths[index]) for index in range(len(headers)))]
+    lines.extend("  ".join(row[index].ljust(widths[index]) for index in range(len(headers))) for row in rows)
+    lines.extend(["", "Identity lookup: " + json.dumps(identity["lookup"], ensure_ascii=False, separators=(",", ":"))])
+    for missing in identity.get("missing_or_unknown", []):
+        lines.append("Missing/unknown: " + missing)
+    selected = identity.get("selected_brief_root")
+    if selected:
+        lines.extend(["", f"Brief root: {selected['id']} ({selected['provenance']})"])
+    brief = report.get("brief") or {}
+    lines.extend(["", "First user message: " + ((brief.get("messages", {}).get("first_user") or {}).get("text") or "unknown")])
+    lines.append("First main-agent reply: " + ((brief.get("messages", {}).get("first_main_agent_reply") or {}).get("text") or "unknown"))
+    latest = brief.get("messages", {}).get("latest_answer")
+    lines.append("Latest main-agent answer: " + (latest.get("text") if latest else "unknown"))
+    if brief.get("messages", {}).get("no_final_answer_recorded"):
+        lines.append("Hint: no final answer is recorded; showing the latest recorded user-visible main-agent message.")
+    lines.append(f"References: {len(brief.get('references', []))}; general links: {len(brief.get('links', []))}; recorded actions: {len(brief.get('actions', []))}")
+    if brief.get("coverage_note"):
+        lines.append("Coverage: " + brief["coverage_note"])
+    for warning in brief.get("coverage", {}).get("warnings", []):
+        lines.append("Coverage warning: " + warning)
+    return "\n".join(lines)
+
+
+def run_current_session(args: argparse.Namespace) -> int:
+    try:
+        report = collect_current_session_report(source=args.source, running_window_seconds=args.running_window)
+    except (OSError, EOFError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+        print(f"Failed to inspect current session: {redact_log_detail(exc, 200)}", file=sys.stderr)
+        return 1
+    if args.format == "json":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(render_current_session(report))
+    return 0
+
+
 def filter_conversation_child_results(
     report: dict, all_sessions: list[dict], source: str, filters: dict,
     running_window_seconds: int, attribution_gap_warning_entries: int,
@@ -6565,23 +7741,32 @@ def build_parser() -> argparse.ArgumentParser:
     index_parser = subparsers.add_parser("index", help="Explicitly update, rebuild, or clear the optional local search index.")
     index_actions = index_parser.add_subparsers(dest="index_action", required=True)
     for action in ("update", "rebuild"):
-        ip = index_actions.add_parser(action, help=f"{action.capitalize()} the local index.")
+        ip = index_actions.add_parser(action, help=("Incrementally refresh changed and removed sources." if action == "update"
+                                                   else "Clear the selected scope and fully rebuild it."))
         ip.add_argument("--index-file", help="Local SQLite index path (default: CODEX_HOME/scout-search.sqlite3).")
         ip.add_argument("--profile", default="default", help="Separate named local index profile.")
         ip.add_argument("--source", choices=("sessions", "code", "all"), default="all")
         ip.add_argument("--sessions", choices=("live", "all"), default="all", help="Session roots to include.")
         ip.add_argument("--repo", action="append", default=[], help="Git repository to index; repeatable.")
         ip.set_defaults(func=run_index)
+    metadata_ip = index_actions.add_parser("metadata-update", help="Refresh only session cwd/repo candidate metadata; never index transcript bodies.")
+    metadata_ip.add_argument("--index-file", help="Local SQLite metadata path (default: CODEX_HOME/scout-search.sqlite3).")
+    metadata_ip.add_argument("--profile", default="default", help="Separate named local index profile.")
+    metadata_ip.add_argument("--source", choices=("sessions",), default="sessions")
+    metadata_ip.add_argument("--sessions", choices=("live", "all"), default="all", help="Session roots to include.")
+    metadata_ip.set_defaults(func=run_index)
     cp = index_actions.add_parser("clear", help="Remove the local index and SQLite sidecars.")
     cp.add_argument("--index-file", help="Local SQLite index path (default: CODEX_HOME/scout-search.sqlite3).")
     cp.set_defaults(func=run_index)
 
-    search_parser = subparsers.add_parser("search", help="Search an existing local index (read-only; never creates one).")
+    search_parser = subparsers.add_parser("search", help="Search an indexed snapshot or explicitly scan raw sources.")
     search_parser.add_argument("query")
     search_parser.add_argument("--index-file")
     search_parser.add_argument("--profile", default="default")
     search_parser.add_argument("--source", choices=("sessions", "code", "all"), default="all")
-    search_parser.add_argument("--repo", help="Filter results to repository path/name substring.")
+    search_parser.add_argument("--repo", help="Filter indexed results by repository substring; raw code search requires a repository path.")
+    search_parser.add_argument("--sessions", choices=("live", "all"), default="all", help="Session roots included by --raw.")
+    search_parser.add_argument("--raw", action="store_true", help="Strictly scan source files and bypass all indexes.")
     search_parser.add_argument("--mode", choices=("exact", "keywords"), default="exact")
     search_parser.add_argument("--limit", type=int, default=50)
     search_parser.set_defaults(func=run_search)
@@ -6605,6 +7790,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="live",
         help="Read only live sessions or include archived sessions as well.",
     )
+    list_parser.add_argument("--index-file", help="Optional metadata index path; default: CODEX_HOME/scout-search.sqlite3.")
+    list_parser.add_argument("--profile", default="default", help="Metadata index profile to use for filtered candidate lookup.")
     list_parser.add_argument(
         "--query",
         help="Case-insensitive substring match against title, preview, or session id.",
@@ -6765,6 +7952,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="jsonl",
         help="Output format for the fetched session.",
     )
+    fetch_parser.add_argument("--index-file", help="Optional metadata index path for exact-ID path lookup.")
+    fetch_parser.add_argument("--profile", default="default", help="Metadata index profile for exact-ID path lookup.")
     fetch_parser.set_defaults(func=run_fetch)
 
     recovery_parser = subparsers.add_parser(
@@ -6853,6 +8042,16 @@ def build_parser() -> argparse.ArgumentParser:
                                 help="Compare selected session IDs with read-only Entire checkpoint inventory and confirmed `entire import codex --dry-run`; requires explicit --repo and never imports.")
     changes_parser.add_argument("--format", choices=("text", "json"), default="text")
     changes_parser.set_defaults(func=run_changes)
+
+    conversation_parser = subparsers.add_parser(
+        "current-session",
+        help="Resolve exact Codex IDs and show a local current-session brief (timed-out cwd fallback is reported as unknown).",
+        description="Use CODEX_SESSION_ID/CODEX_THREAD_ID first, then an explicitly labelled cwd-latest Leader fallback for missing IDs. The cacheless fallback scan is time-bounded; a timeout reports unresolved coverage, not absence. Uses local logs only; does not establish process liveness.",
+    )
+    conversation_parser.add_argument("--source", choices=SOURCE_CHOICES, default="all")
+    conversation_parser.add_argument("--running-window", type=parse_duration, default=parse_duration("5m"), metavar="DURATION")
+    conversation_parser.add_argument("--format", choices=("text", "json"), default="text")
+    conversation_parser.set_defaults(func=run_current_session)
 
     conversation_parser = subparsers.add_parser(
         "conversation",
@@ -6978,6 +8177,7 @@ def run_list(args: argparse.Namespace) -> int:
     status_filter = set(args.status) if args.status else None
     stream_all_fulltext = args.source == "all" and bool(args.fulltext or args.fulltext_regex)
     emitted = 0
+    metadata_diagnostic = []
     if stream_all_fulltext and args.format == "json":
         print("[", flush=True)
 
@@ -7018,6 +8218,9 @@ def run_list(args: argparse.Namespace) -> int:
             active_within_seconds=active_within_seconds,
             fulltext_timeout=args.fulltext_timeout,
             on_match=emit_match if stream_all_fulltext else None,
+            metadata_profile=args.profile,
+            metadata_index_file=args.index_file,
+            metadata_diagnostic=metadata_diagnostic,
         )
     except FullTextTimeout:
         if stream_all_fulltext and args.format == "json":
@@ -7038,6 +8241,9 @@ def run_list(args: argparse.Namespace) -> int:
         if args.format == "json":
             print("\n]", flush=True)
         return 0
+
+    if metadata_diagnostic:
+        print(metadata_diagnostic[0], file=sys.stderr)
 
     if args.status:
         allowed = set(args.status)
@@ -7066,7 +8272,7 @@ def run_list(args: argparse.Namespace) -> int:
 
 
 def run_fetch(args: argparse.Namespace) -> int:
-    path = find_session_by_id(args.source, args.session_id)
+    path = find_session_by_id(args.source, args.session_id, profile=args.profile, index_file=args.index_file)
     if path:
         return fetch_session(path, args.format, source=args.source)
     record = index_only_session_by_id(args.source, args.session_id)
