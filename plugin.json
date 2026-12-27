@@ -1,6 +1,6 @@
 {
   "name": "codex-session-scout",
-  "version": "2.7.1",
+  "version": "2.7.2",
   "description": "Skills for inspecting local Codex session history, live activity and event streams: session scout, session recovery, stalled-turn resume, OMX lane starter, close-session handoff.",
   "skills": "./skills"
 }

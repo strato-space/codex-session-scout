@@ -1,3 +1,13 @@
+## v2.7.2
+
+### FEATURES
+- Add current-session lookup with identity provenance and a decision brief.
+- Add metadata index safety checks and the Codex/OMX safe update skill.
+- Resolve bundled skill resources relative to their installed plugin root.
+
+### RELEASE
+- Align the CLI and Codex, Claude, ZCode and root plugin manifests so hosts detect the updated content.
+
 ## v2.7.1
 
 ### FIXED
