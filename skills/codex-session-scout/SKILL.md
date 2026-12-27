@@ -39,11 +39,71 @@ require OMX.
 
 ## Commands
 
+### Resolve bundled tools
+
+The Scout executable lives in this skill's bundled `scripts/` directory. Resolve
+the directory of the currently loaded `SKILL.md`, then build the executable path
+relative to it. Quote the variable so plugin installs with spaces work.
+
+- Claude Code plugin skills expand `${CLAUDE_SKILL_DIR}` inside skill markdown;
+  use it as `SKILL_DIR`.
+- Codex does not document a skill-directory environment variable. Use the actual
+  source path of this loaded skill shown in the active skill entry/context and
+  set `SKILL_DIR` to its containing directory. Do not treat Claude substitutions
+  as Codex variables, and do not infer a path from a home directory, cache, or
+  cache version. Codex's `PLUGIN_ROOT` is documented for plugin hook commands,
+  not as a skill-call variable.
+
+Resolve and validate the path once for each shell invocation:
+
+```bash
+SKILL_DIR="${CLAUDE_SKILL_DIR:-}"
+# On Codex, set SKILL_DIR from the exact active skill source path in context.
+SCOUT_SCRIPT="$SKILL_DIR/scripts/codex-session-scout"
+if [ -z "$SKILL_DIR" ] || [ ! -x "$SCOUT_SCRIPT" ]; then
+  printf 'Cannot find the bundled Scout script beside the loaded skill; resolve this installed skill root and check the plugin installation.\n' >&2
+  exit 2
+fi
+```
+
+The code blocks below are command fragments. Before running each fragment,
+prepend this resolver block in the same shell invocation; shell variables do not
+carry between separate tool calls. Do not run a fragment by itself. The file
+reference `scripts/codex-session-scout` is relative to this skill root.
+This follows the [Agent Skills file-reference rules](https://agentskills.io/specification#file-references)
+and the [Codex plugin skills layout](https://developers.openai.com/plugins/build/skills).
+Codex documents plugin-root variables for hook commands, while this guidance
+uses the source path shown for the loaded skill itself.
+
 Run the bundled tool directly:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --view ops --active-within 24h
+uv run "$SCOUT_SCRIPT" list --view ops --active-within 24h
 ```
+
+### Resolve the current session
+
+`current-session` reads exact `CODEX_SESSION_ID` (root) and
+`CODEX_THREAD_ID` (active thread) values first. If either is missing, it also
+selects the newest locally recorded `agent_type=user` session whose recorded
+cwd matches the command cwd. Output keeps exact IDs and the cwd-selected Leader
+candidate separately labeled; a subagent is never used as the Leader fallback.
+Only the Leader is a restore target. Results come from local records and do not
+prove process liveness.
+
+These are command fragments; prepend the resolver block in the same shell
+invocation as described above:
+
+```bash
+uv run "$SCOUT_SCRIPT" current-session
+uv run "$SCOUT_SCRIPT" current-session --format json
+uv run "$SCOUT_SCRIPT" current-session --source live --running-window 24h
+```
+
+If the cwd fallback exceeds its time budget, JSON reports
+`lookup.fallback_status=incomplete_timeout` and says no absence is inferred.
+Treat that as unknown/incomplete coverage, not as “no Leader session found.”
+Any exact ID records and their provenance remain available in the result.
 
 ### Find recorded commands across sessions
 
@@ -53,11 +113,11 @@ opt-in and repeatable. Widen time with `--lookback 60d`, or explicitly request
 all history with `--all-history`:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands --contains 'nvm install 24.22.1'
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands --install-only --limit 1
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands --lookback 60d --codex-home ~/.codex --codex-home ~/.codex2 --format json
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout commands --all-history --limit 50
+uv run "$SCOUT_SCRIPT" commands
+uv run "$SCOUT_SCRIPT" commands --contains 'nvm install 24.22.1'
+uv run "$SCOUT_SCRIPT" commands --install-only --limit 1
+uv run "$SCOUT_SCRIPT" commands --lookback 60d --codex-home ~/.codex --codex-home ~/.codex2 --format json
+uv run "$SCOUT_SCRIPT" commands --all-history --limit 50
 ```
 
 This reports exact recorded tool inputs and any paired results with profile,
@@ -87,20 +147,20 @@ Known filter limitation: filters run before session IDs are marked as seen. `--s
 Filter by a title fragment or id:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --query build --view ops
+uv run "$SCOUT_SCRIPT" list --query build --view ops
 ```
 
 Use regex matching:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --regex 'review|worker' --view ops
+uv run "$SCOUT_SCRIPT" list --regex 'review|worker' --view ops
 ```
 
 Use path-aware filtering:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --view paths --cwd /home/strato-space/copilot
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --columns live,age,status,agent_type,id,cwd,repo,title --repo strato-space/copilot
+uv run "$SCOUT_SCRIPT" list --view paths --cwd /home/strato-space/copilot
+uv run "$SCOUT_SCRIPT" list --columns live,age,status,agent_type,id,cwd,repo,title --repo strato-space/copilot
 ```
 
 For session discovery, recovery, and active-session checks, start with the
@@ -114,7 +174,7 @@ scoped even then.
 Use full-text matching across raw session JSONL within that scope:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --source all --active-within 24h --cwd /path/to/project --fulltext 'codex-plugin-session-repair-2026-03-21.md' --columns id,title
+uv run "$SCOUT_SCRIPT" list --source all --active-within 24h --cwd /path/to/project --fulltext 'codex-plugin-session-repair-2026-03-21.md' --columns id,title
 ```
 
 Use a distinctive URL, identifier, or phrase to locate candidate sessions,
@@ -122,8 +182,8 @@ then inspect a match with `transcript`, `conversation`, or `fetch` depending on
 whether you need the authored exchange, child-tree evidence, or raw events:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --source all --active-within 24h --cwd /path/to/project --fulltext 'https://github.com/openai/codex/issues/28058' --columns id,title
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --source live --active-within 24h --cwd /path/to/project --fulltext 'scout-9' --status completed --columns id,title
+uv run "$SCOUT_SCRIPT" list --source all --active-within 24h --cwd /path/to/project --fulltext 'https://github.com/openai/codex/issues/28058' --columns id,title
+uv run "$SCOUT_SCRIPT" list --source live --active-within 24h --cwd /path/to/project --fulltext 'scout-9' --status completed --columns id,title
 ```
 
 `--fulltext` is a case-insensitive literal substring; `--fulltext-regex` is
@@ -146,19 +206,73 @@ Optional repeated-search index (explicit commands only; search never creates it)
 
 ```bash
 codex-session-scout index update --source all --sessions all --repo ~/src/project
+codex-session-scout index metadata-update --sessions all
 codex-session-scout search 'connection refused' --mode keywords --source all --repo project
 codex-session-scout index rebuild --profile work --source sessions --sessions live
 codex-session-scout index clear
+codex-session-scout search 'connection refused' --raw --source sessions --sessions all
 ```
 
-Only `index update` / `index rebuild` write the local SQLite FTS5 index; existing
-`list --fulltext` and `--fulltext-regex` remain index-free. Code sources must be
-explicitly selected with `--repo`. Session/repository sources remain read-only,
-the index stays local, and `index clear` removes its database and sidecars. Use
-`--profile` and `--index-file` to isolate or relocate local storage. Results
-include source path/line and session/repository references when recorded. If
-FTS5 is unavailable, scan-based search remains supported. Indexed queries are
-limited to 2,000 characters; longer queries return an explicit error.
+`index update` / `index rebuild` write the local SQLite FTS5 content index;
+session content is read to index full-text search. `index metadata-update`
+refreshes only session header and filesystem metadata for filtered list queries;
+it never calls the content indexer or writes FTS docs. Existing `list --fulltext`
+and `--fulltext-regex` remain index-free. `search --raw` reads
+the selected source files directly and bypasses every index. Session raw search
+accepts `--sessions live|all`; raw code search requires an explicit `--repo`
+path. Raw search reports partial coverage when source enumeration or reads fail.
+Raw and indexed session searches include supported file symlinks to `.jsonl`,
+`.jsonl.gz`, and `.jsonl.zst` logs; symlinked directories are not traversed.
+Code sources for index update/rebuild must also be explicitly selected with
+`--repo`. Session/repository sources remain read-only, the index stays local,
+and `index clear` removes its database, coverage manifest, and SQLite sidecars.
+Use `--profile` and `--index-file` to isolate or relocate local storage.
+
+`index update` incrementally refreshes changed/new sources and removes deleted
+or moved entries inside the selected scope. `index rebuild` invalidates that
+profile/source scope and rebuilds it; a failed rebuild rolls back to the prior
+index. `--sessions live` rebuilds only live session entries and preserves
+archived entries; `--sessions all` rebuilds both. Update, rebuild, and clear
+serialize on a per-index sidecar lock. `index clear` removes the whole selected
+database while retaining its small lock file for cross-process coordination.
+Indexed search reports
+the last refresh time, per-scope file counts, and any partial/degraded coverage.
+Because indexed search does not rescan source directories, source freshness is
+always reported as unverified since the last explicit refresh. Run `index
+update` to refresh it or `search --raw` to get source-derived results. Missing
+or corrupt indexes fail visibly with those recovery options. Indexed queries
+are limited to 2,000 characters; longer queries return an explicit error.
+For a local comparison, refresh once with `index update`, then time the same
+query with `search --raw` and indexed `search`, keeping `--source`, `--sessions`,
+`--repo`, `--mode`, and `--limit` identical. Record selected source-file and
+indexed-scope counts alongside elapsed time; raw scans and indexed snapshots
+have different freshness guarantees.
+
+`list --cwd` and `list --repo` use the metadata snapshot created by an explicit
+`index metadata-update --sessions live|all`.
+The snapshot stores session header metadata and file/directory fingerprints,
+not transcript bodies. Before filtering, Scout validates every selected file
+and traversed directory fingerprint, including nonmatching sessions; changed,
+missing, incomplete, or unavailable metadata triggers the normal raw list scan
+and prints `raw metadata scan used`. Stable snapshots print `metadata index
+used` and the number of freshness stat checks. The filesystem stat pass still
+scales with the selected snapshot, while avoiding transcript header reads for
+nonmatching candidates. Added, deleted, moved, or edited sessions therefore
+fall back to raw data until the next metadata update. Metadata refresh is
+independent of full-text `index update` and `index rebuild`; those commands do
+not create or refresh the list metadata snapshot. `list` accepts
+`--index-file` and `--profile` to select this local snapshot. Exact session-ID
+fetches use finite direct path probes, then fingerprint-verified metadata-index
+paths for nonstandard filenames, before using the compatibility scan. Metadata
+reads use one SQLite read snapshot so concurrent index updates cannot mix
+coverage and candidate rows.
+
+Reproduce the metadata-list comparison with `python3
+benchmarks/bench_metadata_list.py` (defaults: 2,000 generated sessions, 10
+matches, five timed queries per mode). It measures `--cwd` and `--repo` through
+the `collect_sessions` implementation used by the CLI and checks exact result-ID
+parity. The recorded command, counts, timings, platform, and fixture limits are
+in [`benchmarks/scout-24-metadata-list-2026-12-27.md`](../../benchmarks/scout-24-metadata-list-2026-12-27.md).
 
 For `--source all`, matches stream newest-first by session-file modification
 time (path breaks ties), with a 180-second default timeout. Override it with
@@ -171,19 +285,19 @@ against the timeout, then exact matching and output stream sequentially.
 Use regex matching across raw session JSONL:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list --source all --fulltext-regex 'Update File: .*codex-plugin-session-repair' --columns id,title
+uv run "$SCOUT_SCRIPT" list --source all --fulltext-regex 'Update File: .*codex-plugin-session-repair' --columns id,title
 ```
 
 Fetch one session:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout fetch <session-id>
+uv run "$SCOUT_SCRIPT" fetch <session-id>
 ```
 
 Inspect structured terminal/failure evidence for one exact session:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout recovery-evidence FULL_SESSION_ID --format json
+uv run "$SCOUT_SCRIPT" recovery-evidence FULL_SESSION_ID --format json
 ```
 
 `recovery-evidence` is a read-only local-log projection. It returns the exact
@@ -218,14 +332,14 @@ enforcement.
 Follow one session in streaming mode (tail -f style):
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout follow <session-id>
+uv run "$SCOUT_SCRIPT" follow <session-id>
 ```
 
 Diagnose a visible hook failure such as `Hook failed / hook exited with code 1`:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout diagnose SESSION_ID --tmux-pane '%0' --since 30m
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout diagnose SESSION_ID --since 30m --format json
+uv run "$SCOUT_SCRIPT" diagnose SESSION_ID --tmux-pane '%0' --since 30m
+uv run "$SCOUT_SCRIPT" diagnose SESSION_ID --since 30m --format json
 ```
 
 `diagnose` correlates the exact session with recent OMX native-hook records in
@@ -291,14 +405,14 @@ An installed skill is only as current as the copy or symlink Hermes points at, a
 ## Inspect user requests and recorded final replies
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --message MESSAGE_ID --format json
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --format compact
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --git-commands all --repository-activity none
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --beads-commands all
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --session-header none
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID --comment-text none
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcript SESSION_ID OTHER_SESSION_ID
+uv run "$SCOUT_SCRIPT" transcript SESSION_ID
+uv run "$SCOUT_SCRIPT" transcript SESSION_ID --message MESSAGE_ID --format json
+uv run "$SCOUT_SCRIPT" transcript SESSION_ID --format compact
+uv run "$SCOUT_SCRIPT" transcript SESSION_ID --git-commands all --repository-activity none
+uv run "$SCOUT_SCRIPT" transcript SESSION_ID --beads-commands all
+uv run "$SCOUT_SCRIPT" transcript SESSION_ID --session-header none
+uv run "$SCOUT_SCRIPT" transcript SESSION_ID --comment-text none
+uv run "$SCOUT_SCRIPT" transcript SESSION_ID OTHER_SESSION_ID
 ```
 
 ## Link sessions to local commits
@@ -306,10 +420,10 @@ uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout transcri
 Use the read-only `changes` view for exact session/commit evidence:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout changes SESSION_ID
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout changes SESSION_ID OTHER_SESSION_ID --format json
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout changes SESSION_ID --commit FULL_OR_ABBREVIATED_SHA --repo /path/to/repo
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout changes SESSION_ID --repo /path/to/repo --entire
+uv run "$SCOUT_SCRIPT" changes SESSION_ID
+uv run "$SCOUT_SCRIPT" changes SESSION_ID OTHER_SESSION_ID --format json
+uv run "$SCOUT_SCRIPT" changes SESSION_ID --commit FULL_OR_ABBREVIATED_SHA --repo /path/to/repo
+uv run "$SCOUT_SCRIPT" changes SESSION_ID --repo /path/to/repo --entire
 ```
 
 `direct` links require a recognized exact session trailer in local commit history
@@ -340,23 +454,23 @@ Use `overview` when the user wants the first/final pair for a main session and
 its direct or nested subagents in one result:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout overview SESSION_ID
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout overview SESSION_ID --format json
+uv run "$SCOUT_SCRIPT" overview SESSION_ID
+uv run "$SCOUT_SCRIPT" overview SESSION_ID --format json
 ```
 
 Use `conversation` when the user wants the recorded, attributed exchange across
 the main session and its discoverable subagent tree:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout conversation SESSION_ID
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout conversation SESSION_ID --source live --max-chars 500
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout conversation SESSION_ID --format json
+uv run "$SCOUT_SCRIPT" conversation SESSION_ID
+uv run "$SCOUT_SCRIPT" conversation SESSION_ID --source live --max-chars 500
+uv run "$SCOUT_SCRIPT" conversation SESSION_ID --format json
 ```
 
 For a focused search of exact child assignment/result text, add filters:
 
 ```bash
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout conversation ROOT_SESSION_ID \
+uv run "$SCOUT_SCRIPT" conversation ROOT_SESSION_ID \
   --keyword 'auth timeout' --keyword 'retry' --role executor \
   --session-id CHILD_SESSION_ID --status completed
 ```

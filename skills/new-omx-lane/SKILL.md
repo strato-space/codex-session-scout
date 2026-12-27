@@ -7,6 +7,33 @@ description: Start an OMX task in a dedicated tmux window; use the interactive C
 
 Run the user's task in a dedicated tmux window. Default to the interactive Codex TUI. Use batch mode only when the request includes `--exec`, for example `$new-omx-lane --exec <task>`. The flag selects the mode; the remaining text is the task. Do not silently switch modes.
 
+## Resolve the bundled Scout tool
+
+The Scout executable is a sibling skill resource. Resolve the directory of this
+loaded `SKILL.md`, then join the relative path
+`../codex-session-scout/scripts/codex-session-scout`. Claude Code plugin skills
+expand `${CLAUDE_SKILL_DIR}` in skill markdown. Codex does not document a
+skill-directory environment variable; use the actual source path of this loaded
+skill shown in the active skill entry/context and set `SKILL_DIR` to its
+containing directory. Do not use Claude substitutions as Codex variables or
+guess a home/cache/version path.
+
+```sh
+SKILL_DIR="${CLAUDE_SKILL_DIR:-}"
+# On Codex, set SKILL_DIR from the exact active skill source path in context.
+SCOUT_SCRIPT="$SKILL_DIR/../codex-session-scout/scripts/codex-session-scout"
+if [ -z "$SKILL_DIR" ] || [ ! -x "$SCOUT_SCRIPT" ]; then
+  printf 'Cannot find the bundled Scout script relative to the loaded skill; resolve this installed skill root and check the plugin installation.\n' >&2
+  exit 2
+fi
+```
+
+The command example below is a fragment. Prepend this resolver block in the
+same shell invocation; shell variables do not carry between separate tool
+calls. Do not run the fragment by itself.
+See the [Claude Code skill directory variables](https://code.claude.com/docs/en/skills#available-string-substitutions)
+and [Codex plugin path rules](https://developers.openai.com/plugins/build/plugins#path-rules).
+
 ## Prepare the task
 
 1. Inspect immediate children of `~/tools`; identify the relevant Git repository from its root and remote. Do not use Codex Session Scout to locate repositories. If the task names a directory inside the repository, use it as `DIR`; otherwise use the repository root. Confirm and report `DIR`.
@@ -83,7 +110,7 @@ Load and verify this exact command in a fresh tmux buffer before pasting/submitt
 After successful launch evidence, list recent sessions:
 
 ```sh
-uv run ~/.agents/skills/codex-session-scout/scripts/codex-session-scout list \
+uv run "$SCOUT_SCRIPT" list \
   --view ops --active-within 10m --format json
 ```
 

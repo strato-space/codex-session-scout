@@ -1,0 +1,4 @@
+interface:
+  display_name: "Codex OMX Update"
+  short_description: "Safely update Codex and OMX while preserving sessions"
+  default_prompt: "Use $codex-omx-update to coordinate the requested Codex and OMX updates with verified session stops and exact resumption."
