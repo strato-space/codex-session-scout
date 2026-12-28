@@ -1,5 +1,9 @@
 # Repository workflow
 
+## Git data safety
+
+Do not run `git reset` to resolve sync conflicts, update a checkout, or remove local changes unless the user explicitly approves that specific reset. Never use it to discard or overwrite uncommitted local work.
+
 ## Launch Autopilot in the existing tmux session
 
 When starting an Autopilot run from the existing `omx-review` tmux session, open a dedicated window rather than reusing another pane. Use a unique issue-specific worktree name; do not pass a generic name such as `feat` alone. Keep the Autopilot invocation single-quoted inside the shell command so `$oh-my-codex` reaches Codex literally instead of being expanded by the shell.
