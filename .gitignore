@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 .beads/last-touched
 .gjc/
+.omx-state-locks.identity.json
+.omx-state-locks/
