@@ -637,7 +637,20 @@ This repository includes six installable Codex skills:
 - `skills/resume-stalled-sessions` — inspect evidence and safely recover a stalled turn.
 - `skills/recover-sessions-after-restart` — find and safely relaunch eligible sessions after restart.
 - `skills/new-omx-lane` — start an interactive OMX task in a dedicated tmux window.
-- `skills/new-omx-lane-exec` — run non-interactive OMX tasks in a dedicated tmux window.
+- `skills/codex-omx-update` — update the Codex OMX plugin through the supported host workflow.
+
+The `new-omx-lane` skill is TUI-first and supports explicit `--exec` for a non-interactive batch run.
+
+For the structured one-call interface, pass a UTF-8 JSON file (or `-` to read
+stdin) and require JSON output:
+
+```sh
+codex-session-scout launch-lane --input-json lane.json --json
+```
+
+The input selects exactly one of `repository` or `directory`, and includes a
+nonempty `task`, exact 8–18 character lowercase kebab-case `slug`, and explicit
+`mode` (`tui` or `exec`). The caller's slug is never changed automatically.
 
 Codex and dcodex both include `~/.agents/skills` as a shared skill root. Link the skills there once; per-`CODEX_HOME` copies are unnecessary.
 
@@ -649,7 +662,6 @@ ln -sfn "$PWD/skills/close-session" "$skills_dir/close-session"
 ln -sfn "$PWD/skills/resume-stalled-sessions" "$skills_dir/resume-stalled-sessions"
 ln -sfn "$PWD/skills/recover-sessions-after-restart" "$skills_dir/recover-sessions-after-restart"
 ln -sfn "$PWD/skills/new-omx-lane" "$skills_dir/new-omx-lane"
-ln -sfn "$PWD/skills/new-omx-lane-exec" "$skills_dir/new-omx-lane-exec"
 ```
 
 Hermes does not read `~/.agents/skills`, so link the skills into its own tree when using them there:
@@ -662,7 +674,6 @@ ln -sfn "$PWD/skills/close-session" "$hermes_dir/close-session"
 ln -sfn "$PWD/skills/resume-stalled-sessions" "$hermes_dir/resume-stalled-sessions"
 ln -sfn "$PWD/skills/recover-sessions-after-restart" "$hermes_dir/recover-sessions-after-restart"
 ln -sfn "$PWD/skills/new-omx-lane" "$hermes_dir/new-omx-lane"
-ln -sfn "$PWD/skills/new-omx-lane-exec" "$hermes_dir/new-omx-lane-exec"
 ```
 
 After installing `codex-session-scout`, Codex can use the tool to:
@@ -694,7 +705,9 @@ After installing `recover-sessions-after-restart`, Codex can identify eligible s
 - [`skills/resume-stalled-sessions/SKILL.md`](./skills/resume-stalled-sessions/SKILL.md): inspect evidence and safely recover a stalled turn
 - [`skills/recover-sessions-after-restart/SKILL.md`](./skills/recover-sessions-after-restart/SKILL.md): find and safely relaunch eligible sessions after restart
 - [`skills/new-omx-lane/SKILL.md`](./skills/new-omx-lane/SKILL.md): start an interactive OMX task in a dedicated tmux window
-- [`skills/new-omx-lane-exec/SKILL.md`](./skills/new-omx-lane-exec/SKILL.md): run non-interactive OMX tasks in a dedicated tmux window
+- [`skills/codex-omx-update/SKILL.md`](./skills/codex-omx-update/SKILL.md): update the Codex OMX plugin through the supported host workflow
+- `new-omx-lane` is TUI-first; pass `--exec` explicitly for batch mode.
+- `launch-lane` requires the exact caller slug and fails on collisions without suffix retry. The manual skill flow may choose a numeric suffix after checking collisions.
 
 ## Development
 
