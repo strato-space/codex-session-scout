@@ -7,6 +7,48 @@ description: Start an OMX task in a dedicated tmux window; use the interactive C
 
 Run the user's task in a dedicated tmux window. Default to the interactive Codex TUI. Use batch mode only when the request includes `--exec`, for example `$new-omx-lane --exec <task>`. The flag selects the mode; the remaining text is the task. Do not silently switch modes.
 
+This remains the TUI-first skill; `--exec` is its explicit batch mode. The `codex-session-scout launch-lane --input-json ... --json` API uses the exact caller-provided slug and fails on collisions without trying a suffix. This manual workflow may select a numeric suffix after checking every collision.
+
+## One-call `launch-lane` interface
+
+Use the structured command when the caller provides a repository or directory,
+an exact slug, and a requested mode. Feed JSON through stdin with a quoted
+heredoc (or save it to a UTF-8 file and pass that path); JSON task text is data
+and is never shell source:
+
+```sh
+codex-session-scout launch-lane --input-json - --json <<'JSON'
+{
+  "repository": "/absolute/path/to/repository",
+  "task": "Implement this task exactly, including $() and backticks as literal text.",
+  "slug": "scout-task-43",
+  "mode": "exec",
+  "beads": {"title": "Implement Scout task 43", "type": "feature", "priority": "P2"}
+}
+JSON
+```
+
+Input requires exactly one nonempty `repository` or `directory`, a nonempty
+`task`, a lowercase kebab-case `slug` of 8–18 characters, and an explicit
+`mode` of `tui` or `exec`. Optional `beads` accepts exactly one of `id` or
+`title`, plus optional `type`, `priority` and `description`; configured Beads
+must be resolved in the selected repository. `--json` is required. Stdout is
+one JSON result object with `ok`, `stage`, `completed_stages`, canonical repo
+and worktree paths, branch, issue/session IDs, tmux target, mode, accepted and
+started flags, and a structured failure object. Stable failure stages are
+`input`, `repository`, `beads`, `preflight`, `worktree`, `tmux`, `launch`,
+`tui_acceptance`, `session_correlation`, and `marker`; success uses
+`stage: "complete"`.
+
+For `mode: "exec"`, Scout runs `OMX_AUTO_UPDATE=0 omx exec --json -` in the
+verified shell-only tmux window and verifies its start, result, root-session
+identity, and marker before reporting success. For `mode: "tui"`, Scout
+currently fails closed at `tui_acceptance`: this CLI has no supported pane
+observation interface to verify hook review, exact submitted content, a cleared
+composer, and assistant activity. It reports that limitation without claiming
+task acceptance or start. Use the existing manual flow below for interactive
+TUI submission and its visible acceptance checks.
+
 ## Resolve the bundled Scout tool
 
 The Scout executable is a sibling skill resource. Resolve the directory of this

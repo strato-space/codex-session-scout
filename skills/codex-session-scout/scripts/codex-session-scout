@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-__version__ = "2.7.2"
+__version__ = "2.7.3"
 
 _DEFAULT_CODEX_HOME = os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
 DEFAULT_SESSIONS_DIR = str(Path(_DEFAULT_CODEX_HOME) / "sessions")
@@ -1392,6 +1392,7 @@ def session_info(
     index_entries: dict[str, dict[str, str]] | None = None,
 ) -> dict:
     started_at = None
+    start_time_source = None
     session_id = ""
     preview = ""
     cwd = ""
@@ -1421,6 +1422,8 @@ def session_info(
                         )
                     if not started_at:
                         started_at = parse_iso(payload.get("timestamp") or obj.get("timestamp") or "")
+                        if started_at is not None:
+                            start_time_source = "session_meta"
                     if not cwd:
                         cwd = find_path_hint(payload)
                     if not repo:
@@ -1456,6 +1459,7 @@ def session_info(
         last_activity_at = index_updated_at
     if not started_at:
         started_at = index_updated_at or last_activity_at
+        start_time_source = "index_updated_at" if index_updated_at is not None else "last_activity_at"
     thread_name = str(index_entry.get("thread_name") or "")
     title = thread_name or preview or "(untitled session)"
     recovery_kind = ""
@@ -1478,6 +1482,7 @@ def session_info(
         "source": source_name,
         "path": path,
         "started_at": started_at,
+        "start_time_source": start_time_source,
         "last_activity_at": last_activity_at,
         "completed": False,
         "status": "stale",
@@ -1915,6 +1920,9 @@ def record_json(record: dict) -> dict:
         "last_activity_at": record["last_activity_at"].isoformat(),
         "path": str(record["path"]) if record.get("path") is not None else "",
         "recovery_kind": record.get("recovery_kind") or "",
+        "start_time_source": record.get("start_time_source") or "last_activity_at",
+        "parent_thread_id": record.get("parent_thread_id") or None,
+        "is_subagent": bool(record.get("is_subagent", bool(record.get("parent_thread_id")))),
     }
 
 
@@ -4197,6 +4205,9 @@ def overview_record_from_header(header: dict, index_entries: dict[str, dict[str,
     if path_stat.st_size == 0 and index_updated_at is not None:
         last_activity_at = index_updated_at
     started_at = header.get("started_at") or index_updated_at or last_activity_at
+    start_time_source = header.get("start_time_source") or (
+        "index_updated_at" if index_updated_at is not None else "last_activity_at"
+    )
     _, completed = tail_session_event(path)
     agent_path = header.get("agent_path") or ""
     return {
@@ -4205,6 +4216,7 @@ def overview_record_from_header(header: dict, index_entries: dict[str, dict[str,
         "thread_name": str(index_entry.get("thread_name") or ""),
         "preview": "",
         "started_at": started_at,
+        "start_time_source": start_time_source,
         "last_activity_at": last_activity_at,
         "completed": completed,
         "status": "stale",
@@ -7718,6 +7730,437 @@ def run_diagnose(args: argparse.Namespace) -> int:
     return 0
 
 
+LAUNCH_STAGES = ("input", "repository", "beads", "preflight", "worktree", "tmux", "launch", "tui_acceptance", "session_correlation", "marker")
+LAUNCH_BEAD_TYPES = {"bug", "feature", "task", "epic", "chore", "merge-request", "molecule", "gate", "agent", "role", "rig", "convoy", "event"}
+
+
+def _launch_envelope(stage: str, completed: list[str], values: dict, code: str, message: str, limitation=None) -> dict:
+    result = {key: values.get(key) for key in (
+        "repository_path", "main_worktree_path", "issue_id", "session_id", "worktree_path",
+        "launch_cwd", "branch_name", "tmux_target", "mode", "accepted", "started",
+    )}
+    result.update(ok=False, stage=stage, completed_stages=completed,
+                  failure={"code": code, "message": message, "limitation": limitation})
+    return result
+
+
+def _validate_launch_input(value: object) -> tuple[dict | None, str | None]:
+    if not isinstance(value, dict):
+        return None, "input must be a JSON object"
+    allowed = {"repository", "directory", "task", "slug", "mode", "beads"}
+    if set(value) - allowed:
+        return None, "input contains unknown keys"
+    if ("repository" in value) == ("directory" in value):
+        return None, "exactly one of repository or directory is required"
+    for key in ("repository", "directory"):
+        if key in value and (not isinstance(value[key], str) or not value[key]):
+            return None, f"{key} must be a nonempty string"
+    if not isinstance(value.get("task"), str) or value["task"] == "":
+        return None, "task must be a nonempty string"
+    slug = value.get("slug")
+    if not isinstance(slug, str) or not 8 <= len(slug) <= 18 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug):
+        return None, "slug must be 8–18 lowercase kebab-case characters"
+    if value.get("mode") not in ("tui", "exec"):
+        return None, "mode must be exactly tui or exec"
+    if "beads" in value:
+        beads = value["beads"]
+        if not isinstance(beads, dict) or set(beads) - {"id", "title", "type", "priority", "description"}:
+            return None, "beads must be an object with only supported fields"
+        for key in ("id", "title", "type", "description"):
+            if key in beads and (not isinstance(beads[key], str) or (key != "description" and not beads[key])):
+                return None, f"beads.{key} has an invalid value"
+        if "type" in beads and beads["type"] not in LAUNCH_BEAD_TYPES | {"enhancement"}:
+            return None, "beads.type is not supported"
+        if "priority" in beads:
+            priority = beads["priority"]
+            if isinstance(priority, bool) or not (isinstance(priority, int) and 0 <= priority <= 4 or isinstance(priority, str) and re.fullmatch(r"P[0-4]", priority)):
+                return None, "beads.priority must be an integer 0–4 or P0–P4"
+    return value, None
+
+
+def _launch_failure(stage, completed, values, code, message, limitation=None):
+    print(json.dumps(_launch_envelope(stage, completed, values, code, message, limitation), ensure_ascii=False))
+    return 2
+
+
+def _launch_cmd(command, *, cwd=None, input_bytes=None, timeout=20):
+    return subprocess.run(command, cwd=cwd, input=input_bytes, capture_output=True, timeout=timeout)
+
+
+def _launch_payload(task: str, issue: dict | None) -> bytes:
+    prefix = f"{issue['id']}: {issue['title']}\n\n" if issue else ""
+    return prefix.encode("utf-8") + task.encode("utf-8")
+
+
+def _launch_paths(repository_path: str, main_worktree_path: str, selected_path: str, slug: str) -> tuple[str, str, str]:
+    worktree_path = f"{main_worktree_path}.omx-worktrees/launch-{slug}"
+    relative = os.path.relpath(selected_path, repository_path)
+    launch_cwd = worktree_path if relative == "." else str(Path(worktree_path) / relative)
+    return worktree_path, launch_cwd, f"feat/{slug}"
+
+
+def _resolve_launch_beads(root: str, data: dict) -> tuple[dict | None, str | None]:
+    config_path = Path(root) / ".beads" / "config.yaml"
+    try:
+        if not config_path.exists():
+            return (None, "beads object supplied but Beads is not configured") if "beads" in data else (None, None)
+        config = config_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        return None, f"cannot read configured Beads settings: {exc}"
+    if not re.search(r"(?m)^\s*issue-prefix:\s*['\"]?[^\s'\"]+", config):
+        return None, "Beads issue-prefix is missing or malformed"
+    prefix_match = re.search(r"(?m)^\s*issue-prefix:\s*['\"]?([^\s'\"]+)", config)
+    prefix = prefix_match.group(1).rstrip(":")
+    no_db_match = re.search(r"(?m)^\s*no-db:\s*(true|false)\b", config, re.IGNORECASE)
+    beads = data.get("beads")
+    if not isinstance(beads, dict):
+        return None, "configured Beads requires an object with exactly one of id or title"
+    if ("id" in beads) == ("title" in beads):
+        return None, "configured Beads requires exactly one of id or title"
+    try:
+        if no_db_match and no_db_match.group(1).lower() == "true":
+            issues_path = Path(root) / ".beads" / "issues.jsonl"
+            if not issues_path.is_file():
+                return None, "configured Beads JSONL issue source is unavailable"
+            issues = []
+            for line_number, line in enumerate(issues_path.read_text(encoding="utf-8").splitlines(), 1):
+                if not line.strip():
+                    continue
+                issue = json.loads(line)
+                if not isinstance(issue, dict):
+                    return None, f"configured Beads JSONL has a non-object record at line {line_number}"
+                issues.append(issue)
+        else:
+            listing = _launch_cmd(["bd", "list", "--limit", "0", "--json"], cwd=root)
+            if listing.returncode:
+                return None, "bd list failed in the selected repository"
+            issues = json.loads(listing.stdout.decode("utf-8"))
+        if not isinstance(issues, list):
+            return None, "bd list returned an invalid issue collection"
+        issues = [issue for issue in issues if isinstance(issue, dict) and str(issue.get("id", "")).startswith(prefix + "-")]
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, "cannot read the selected repository's Beads issue source"
+    wanted_type = "feature" if beads.get("type") == "enhancement" else beads.get("type")
+    priority = beads.get("priority")
+    if isinstance(priority, str):
+        priority = int(priority[1:])
+    supplied = {key: value for key, value in (("issue_type", wanted_type), ("priority", priority)) if value is not None}
+    if "id" in beads:
+        issue_id = beads["id"]
+        if not issue_id.startswith(prefix + "-"):
+            return None, "explicit Beads ID is outside the configured issue prefix"
+        matches = [issue for issue in issues if issue.get("id") == issue_id]
+        if len(matches) != 1 or any(matches[0].get(key) != value for key, value in supplied.items()) or ("title" in beads and matches[0].get("title") != beads["title"]):
+            return None, "explicit Beads ID is missing or does not match supplied fields"
+        return matches[0], None
+    title = beads["title"]
+    matches = [issue for issue in issues if issue.get("title") == title and all(issue.get(key) == value for key, value in supplied.items())]
+    if len(matches) > 1:
+        return None, "multiple Beads issues match the exact title and supplied fields"
+    if len(matches) == 1:
+        return matches[0], None
+    issue_type = wanted_type or "task"
+    priority = priority if priority is not None else 2
+    description = beads.get("description", data["task"])
+    try:
+        created = _launch_cmd(["bd", "create", title, "--repo", root, "--type", issue_type, "--priority", str(priority), "--body-file", "-", "--silent"], cwd=root, input_bytes=description.encode("utf-8"))
+        if created.returncode:
+            return None, "bd create failed in the selected repository"
+        issue_id = created.stdout.decode("utf-8").strip()
+        if not issue_id.startswith(prefix + "-"):
+            return None, "bd create did not return an ID in the configured prefix"
+        shown = _launch_cmd(["bd", "show", issue_id, "--json"], cwd=root)
+        issue = json.loads(shown.stdout.decode("utf-8")) if shown.returncode == 0 else None
+        if isinstance(issue, list):
+            issue = issue[0] if issue else None
+        if not isinstance(issue, dict) or issue.get("id") != issue_id:
+            return None, "created Beads issue could not be verified"
+        return issue, None
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, "Beads creation or post-create verification failed"
+
+
+def _launch_session_snapshot(cwd: str) -> tuple[list[dict] | None, str | None]:
+    try:
+        roots = build_source_roots("all")
+        candidates, notice, _ = load_fresh_metadata_candidates(
+            roots, cwd, [], None, [], profile="default", index_file=None,
+        )
+        if candidates is None:
+            return None, f"complete fresh Scout metadata coverage is required: {notice}"
+        index_entries = load_session_index_entries(roots)
+        rows = []
+        for source_name, path, candidate_id in candidates:
+            record = session_info(path, source_name, index_entries=index_entries)
+            if not record.get("id") or not record.get("started_at"):
+                return None, "Scout encountered incomplete session metadata during the root snapshot"
+            if record.get("cwd") == cwd and not record.get("parent_thread_id") and not record.get("is_subagent"):
+                rows.append(record_json(record))
+        return rows, None
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return None, f"Scout root-session snapshot failed: {exc}"
+
+
+def _reconcile_launch_window(session: str, slug: str) -> str | None:
+    """Bounded read-only lookup in one selected session; never a launch target."""
+    try:
+        result = _launch_cmd(["tmux", "list-windows", "-t", session, "-F", "#{window_id}\t#{window_name}"], timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    matches = []
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        window_id, sep, window_name = line.partition("\t")
+        if sep and window_name == slug and re.fullmatch(r"@[0-9]+", window_id):
+            matches.append(window_id)
+    return matches[0] if len(matches) == 1 else None
+
+
+@contextmanager
+def _launch_temp_files(payload: bytes):
+    """Keep the prompt and wrapper-only exit channel in a private directory."""
+    import tempfile
+    temp_dir = Path(tempfile.mkdtemp(prefix="codex-session-scout-launch-"))
+    payload_path = temp_dir / "prompt"
+    status_path = temp_dir / "exit-status"
+    try:
+        fd = os.open(str(payload_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+        yield payload_path, status_path
+    finally:
+        errors = []
+        for path in (payload_path, status_path):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                errors.append(f"{path.name}: {exc}")
+        try:
+            temp_dir.rmdir()
+        except OSError as exc:
+            errors.append(f"private directory: {exc}")
+        if errors:
+            raise OSError("temporary prompt/status cleanup could not be verified (" + "; ".join(errors) + ")")
+
+
+def run_launch_lane(args: argparse.Namespace) -> int:
+    values = {"issue_id": None, "session_id": None, "repository_path": None, "main_worktree_path": None,
+              "worktree_path": None, "launch_cwd": None, "branch_name": None, "tmux_target": None,
+              "mode": None, "accepted": False, "started": False}
+    try:
+        raw = sys.stdin.buffer.read() if args.input_json == "-" else Path(args.input_json).read_bytes()
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        result = _launch_envelope("input", [], values, "invalid_json", f"cannot read valid UTF-8 JSON input: {exc}")
+        print(json.dumps(result, ensure_ascii=False))
+        return 2
+    data, error = _validate_launch_input(data)
+    if error:
+        result = _launch_envelope("input", [], values, "invalid_input", error)
+        print(json.dumps(result, ensure_ascii=False))
+        return 2
+    values["mode"] = data["mode"]
+    completed = ["input"]
+    selected = Path(data.get("repository", data.get("directory"))).expanduser().resolve()
+    try:
+        root = subprocess.run(["git", "-C", str(selected), "rev-parse", "--show-toplevel"], check=True, capture_output=True, text=True, timeout=10).stdout.strip()
+        root = str(Path(root).resolve())
+        main = subprocess.run(["git", "-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"], check=True, capture_output=True, text=True, timeout=10).stdout.strip()
+        main_worktree = subprocess.run(["git", "-C", root, "worktree", "list", "--porcelain"], check=True, capture_output=True, text=True, timeout=10).stdout
+        first = next((line[len("worktree "):] for line in main_worktree.splitlines() if line.startswith("worktree ")), None)
+        if not first:
+            raise ValueError("Git did not report a main worktree")
+        main_root = str(Path(first).resolve())
+        if not Path(main_root).is_dir():
+            raise ValueError("main worktree path is inaccessible")
+        if data.get("repository") and selected != Path(root):
+            raise ValueError("repository must identify the repository root")
+        if data.get("directory") and os.path.commonpath((root, str(selected))) != root:
+            raise ValueError("directory is outside the repository")
+        values["repository_path"], values["main_worktree_path"] = root, main_root
+        values["worktree_path"], values["launch_cwd"], values["branch_name"] = _launch_paths(root, main_root, str(selected), data["slug"])
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        result = _launch_envelope("repository", completed, values, "repository_identity_invalid", str(exc))
+        print(json.dumps(result, ensure_ascii=False))
+        return 2
+    completed.append("repository")
+    issue, beads_error = _resolve_launch_beads(root, data)
+    if beads_error:
+        return _launch_failure("beads", completed, values, "beads_resolution_failed", beads_error)
+    if issue:
+        values["issue_id"] = issue["id"]
+    completed.append("beads")
+    worktree = values["worktree_path"]
+    branch = values["branch_name"]
+    try:
+        if Path(worktree).exists() or Path(worktree).is_symlink():
+            raise ValueError("exact worktree path already exists")
+        branches = _launch_cmd(["git", "-C", main_root, "branch", "--list", branch])
+        if branches.returncode or branches.stdout.strip():
+            raise ValueError("exact worktree branch already exists or could not be checked")
+        windows = _launch_cmd(["tmux", "list-windows", "-a", "-F", "#{window_name}"])
+        if windows.returncode == 0 and data["slug"] in windows.stdout.decode("utf-8").splitlines():
+            raise ValueError("exact tmux window name already exists")
+        if windows.returncode != 0 and b"no server running" not in windows.stderr.lower() and b"no server found" not in windows.stderr.lower():
+            raise ValueError("tmux window collision check failed")
+        tmux_pane = os.environ.get("TMUX_PANE")
+        tmux_env = os.environ.get("TMUX")
+        if tmux_env and not tmux_pane:
+            raise ValueError("TMUX is set without TMUX_PANE; session selection is ambiguous")
+        if tmux_pane:
+            selected = _launch_cmd(["tmux", "display-message", "-p", "-t", tmux_pane, "#{session_name}"])
+            if selected.returncode:
+                raise ValueError("cannot derive tmux session from TMUX_PANE")
+            session = selected.stdout.decode().strip()
+            create_session = False
+        else:
+            listed = _launch_cmd(["tmux", "list-sessions", "-F", "#{session_name}"])
+            if listed.returncode:
+                no_server = b"no server running" in listed.stderr.lower() or b"no server found" in listed.stderr.lower()
+                if not no_server:
+                    raise ValueError("tmux list-sessions failed for a reason other than no server/no sessions")
+                sessions = []
+            else:
+                sessions = listed.stdout.decode().splitlines()
+            session = sessions[0] if sessions else f"omx-{data['slug']}-{os.getpid()}"
+            create_session = not sessions
+        snapshot, snapshot_error = _launch_session_snapshot(values["launch_cwd"])
+        if snapshot_error:
+            raise RuntimeError(snapshot_error)
+        pre_ids = {row["id"] for row in snapshot}
+    except RuntimeError as exc:
+        return _launch_failure("preflight", completed, values, "session_snapshot_incomplete", str(exc))
+    except (OSError, subprocess.SubprocessError, ValueError, UnicodeDecodeError) as exc:
+        return _launch_failure("preflight", completed, values, "preflight_failed", str(exc))
+    completed.append("preflight")
+    try:
+        launch_time = datetime.now(timezone.utc)
+        created = _launch_cmd(["git", "-C", main_root, "worktree", "add", "-b", branch, worktree])
+        if created.returncode:
+            return _launch_failure("worktree", completed, values, "worktree_creation_failed", "git worktree add failed; no cleanup was attempted")
+        verify = _launch_cmd(["git", "-C", worktree, "rev-parse", "--show-toplevel"])
+        branch_readback = _launch_cmd(["git", "-C", worktree, "branch", "--show-current"])
+        if (verify.returncode or str(Path(verify.stdout.decode().strip()).resolve()) != str(Path(worktree).resolve()) or
+                branch_readback.returncode or branch_readback.stdout.decode().strip() != branch or
+                not Path(values["launch_cwd"]).is_dir()):
+            return _launch_failure("worktree", completed, values, "worktree_verification_failed", "created worktree root, exact branch, or mapped launch directory could not be verified; artifacts were preserved")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _launch_failure("worktree", completed, values, "worktree_creation_failed", f"worktree operation failed: {exc}")
+    completed.append("worktree")
+    try:
+        # Recheck the global exact-name collision immediately before the mutation.
+        windows = _launch_cmd(["tmux", "list-windows", "-a", "-F", "#{window_name}"])
+        if windows.returncode == 0 and data["slug"] in windows.stdout.decode().splitlines():
+            return _launch_failure("tmux", completed, values, "tmux_name_collision", "window name collided after preflight; worktree preserved")
+        if windows.returncode and (not create_session or b"no server running" not in windows.stderr.lower() and b"no server found" not in windows.stderr.lower()):
+            return _launch_failure("tmux", completed, values, "tmux_recheck_failed", "tmux window collision recheck failed; worktree preserved")
+        if create_session:
+            target_command = ["tmux", "new-session", "-d", "-s", session, "-n", data["slug"], "-c", values["launch_cwd"], "-P", "-F", "#{window_id}", "/bin/sh"]
+        else:
+            target_command = ["tmux", "new-window", "-a", "-t", f"{session}:$", "-n", data["slug"], "-c", values["launch_cwd"], "-P", "-F", "#{window_id}", "/bin/sh"]
+        try:
+            made = _launch_cmd(target_command)
+        except (OSError, subprocess.SubprocessError) as exc:
+            recovered = _reconcile_launch_window(session, data["slug"])
+            if recovered:
+                values["tmux_target"] = recovered
+            return _launch_failure("tmux", completed, values, "tmux_creation_unknown", f"tmux create dispatch outcome is ambiguous: {exc}; exact-session reconciliation completed; recovered targets are diagnostic only")
+        target = made.stdout.decode("utf-8", "replace").strip()
+        if made.returncode or not re.fullmatch(r"@[0-9]+", target):
+            recovered = _reconcile_launch_window(session, data["slug"])
+            if recovered:
+                values["tmux_target"] = recovered
+            return _launch_failure("tmux", completed, values, "tmux_creation_unknown", "tmux creation did not return an immutable window ID; exact-session reconciliation completed and any recovered target is diagnostic only; worktree preserved")
+        values["tmux_target"] = target
+        last = _launch_cmd(["tmux", "display-message", "-p", "-t", f"{session}:$", "#{window_id}"])
+        pane = _launch_cmd(["tmux", "display-message", "-p", "-t", target, "#{pane_current_path}"])
+        if last.returncode or last.stdout.decode().strip() != target or pane.returncode or str(Path(pane.stdout.decode().strip()).resolve()) != str(Path(values["launch_cwd"]).resolve()):
+            recovered = _reconcile_launch_window(session, data["slug"])
+            values["tmux_target"] = recovered
+            return _launch_failure("tmux", completed, values, "tmux_creation_unknown", "created tmux target failed post-create verification; artifact preserved")
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+        recovered = _reconcile_launch_window(session, data["slug"])
+        if recovered:
+            values["tmux_target"] = recovered
+        return _launch_failure("tmux", completed, values, "tmux_creation_unknown", f"tmux creation or verification failed: {exc}; worktree preserved")
+    completed.append("tmux")
+    payload = _launch_payload(data["task"], issue)
+    if data["mode"] == "tui":
+        try:
+            dispatched = _launch_cmd(["tmux", "send-keys", "-t", values["tmux_target"], "OMX_AUTO_UPDATE=0 omx", "Enter"])
+            if dispatched.returncode:
+                return _launch_failure("tui_acceptance", completed, values, "tui_dispatch_failed",
+                                       "tmux rejected the TUI launch command; task acceptance and start are unverified")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return _launch_failure("tui_acceptance", completed, values, "tui_dispatch_failed",
+                                   f"TUI launch command dispatch failed: {exc}; task acceptance and start are unverified")
+        return _launch_failure("tui_acceptance", completed, values, "tui_acceptance_unobservable",
+                               "TUI launch command was dispatched, but task acceptance and start cannot be proven",
+                               "No supported pane observation API proves reviewed hooks, exact submitted content, cleared composer, and assistant activity.")
+    try:
+        with _launch_temp_files(payload) as (payload_path, status_path):
+            command = (f"OMX_AUTO_UPDATE=0 omx exec --json - < {shlex.quote(str(payload_path))}; "
+                       f"status=$?; printf '%s\\n' \"$status\" > {shlex.quote(str(status_path))}")
+            launched = _launch_cmd(["tmux", "send-keys", "-t", values["tmux_target"], command, "Enter"])
+            if launched.returncode:
+                return _launch_failure("launch", completed, values, "exec_dispatch_failed", "tmux rejected the exec launch command; worktree and window preserved")
+            deadline = time.monotonic() + 1800
+            pane_text = ""
+            exit_code = None
+            while time.monotonic() < deadline:
+                try:
+                    status_text = status_path.read_text(encoding="ascii")
+                except FileNotFoundError:
+                    status_text = ""
+                if status_text:
+                    if not re.fullmatch(r"[0-9]+\n?", status_text):
+                        return _launch_failure("launch", completed, values, "exec_status_channel_invalid", "wrapper exit-status channel contained invalid data")
+                    exit_code = int(status_text.strip())
+                    break
+                capture = _launch_cmd(["tmux", "capture-pane", "-p", "-t", values["tmux_target"], "-S", "-"])
+                pane_text = capture.stdout.decode("utf-8", "replace") if capture.returncode == 0 else ""
+                time.sleep(0.5)
+            if exit_code is None:
+                return _launch_failure("launch", completed, values, "exec_result_unobserved", "wrapper completion and its private exit-status channel were not observed before timeout")
+            capture = _launch_cmd(["tmux", "capture-pane", "-p", "-t", values["tmux_target"], "-S", "-"])
+            pane_text = capture.stdout.decode("utf-8", "replace") if capture.returncode == 0 else ""
+            start = re.search(r'"type"\s*:\s*"thread\.started".{0,400}?"thread_id"\s*:\s*"([0-9a-fA-F-]{36})"', pane_text, re.S)
+            final_result = re.search(r'"type"\s*:\s*"(?:turn\.completed|thread\.completed|result)"', pane_text)
+            if not start or not final_result or exit_code != 0:
+                return _launch_failure("launch", completed, values, "exec_start_or_exit_failed", "exec did not provide thread.started, a final result, and a zero wrapper exit status")
+            values["session_id"] = start.group(1)
+            values["accepted"] = values["started"] = True
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _launch_failure("launch", completed, values, "exec_launch_failed", f"exec launch, result observation, or private temp cleanup failed: {exc}")
+    completed.append("launch")
+    try:
+        after, error = _launch_session_snapshot(values["launch_cwd"])
+        if error:
+            raise ValueError(error)
+        candidates = [row for row in after if row["id"] not in pre_ids and row["started_at"] and
+                      parse_iso(row["started_at"]) >= launch_time - timedelta(seconds=1) and
+                      row["cwd"] == values["launch_cwd"] and row["start_time_source"] == "session_meta" and
+                      not row.get("parent_thread_id") and row.get("is_subagent") is False]
+        if len(candidates) != 1 or candidates[0]["id"] != values["session_id"]:
+            return _launch_failure("session_correlation", completed, values, "root_session_not_unique", "exactly one new qualifying root session was not proven")
+    except (OSError, ValueError, TypeError) as exc:
+        return _launch_failure("session_correlation", completed, values, "root_session_snapshot_failed", str(exc))
+    completed.append("session_correlation")
+    try:
+        marked = _launch_cmd(["tmux", "set-option", "-w", "-t", values["tmux_target"], "@codex_session_id", values["session_id"]])
+        checked = _launch_cmd(["tmux", "show-options", "-w", "-t", values["tmux_target"], "-v", "@codex_session_id"])
+        marker_value = checked.stdout.decode().strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        return _launch_failure("marker", completed, values, "marker_verification_failed", f"tmux marker set/readback raised an error: {exc}")
+    if marked.returncode or checked.returncode or marker_value != values["session_id"]:
+        return _launch_failure("marker", completed, values, "marker_verification_failed", "tmux session marker set/readback did not match")
+    completed.append("marker")
+    values.update(ok=True, stage="complete", completed_stages=completed, failure=None)
+    print(json.dumps(values, ensure_ascii=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="codex-session-scout",
@@ -7737,6 +8180,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    launch_parser = subparsers.add_parser("launch-lane", help="Create and launch a verified OMX worktree lane from JSON input.")
+    launch_parser.add_argument("--input-json", required=True, metavar="-|PATH", help="UTF-8 JSON input file, or - to read stdin.")
+    launch_parser.add_argument("--json", action="store_true", required=True, help="Emit one structured JSON result.")
+    launch_parser.set_defaults(func=run_launch_lane)
 
     index_parser = subparsers.add_parser("index", help="Explicitly update, rebuild, or clear the optional local search index.")
     index_actions = index_parser.add_subparsers(dest="index_action", required=True)
